@@ -241,14 +241,14 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
         onNoteConsumed={onNoteConsumed}
         onNotesChange={onNotesChange && memberDraftKey ? handleMemberNotes : undefined}
         restore={restore?.thread === thread.id ? restore : null} onError={onError}
-        onSend={async (text, images, mentions, videos = []) => {
+        onSend={async (text, images, mentions, videos = [], _references, opts) => {
           const optTurn = thread.status !== 'running' && !timeline.running
             ? createOptimisticTurn({ threadId: thread.id, text, workMode: thread.workMode, images, videos, afterSeq: maxEventSeq(events) })
             : null;
           if (optTurn) { optimistic.add(optTurn); stick.current = true; }
           try {
             const result = await threadApi.startTurn(thread.id, text, images.map(({ data, mimeType }) => ({ data, mimeType })), {
-              queue: true, mentions, videos: await Promise.all(videos.map(async video => (await threadApi.uploadVideo(thread.id, video.file)).id)),
+              queue: true, ...(opts?.sendNow ? { sendNow: true } : {}), mentions, videos: await Promise.all(videos.map(async video => (await threadApi.uploadVideo(thread.id, video.file)).id)),
             });
             if ('turnId' in result) {
               if (optTurn) optimistic.bindTurnId(optTurn.localId, result.turnId);

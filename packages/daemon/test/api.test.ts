@@ -1982,6 +1982,38 @@ test('queue: "send now" interrupts the running turn and puts that message first'
   assert.deepEqual(ends, ['cancelled', 'end_turn', 'end_turn']);
 });
 
+test('queue: direct sendNow interrupts the running turn atomically, cuts ahead of queued items, and works when queue is full or idle', async () => {
+  const thread = await newThread({ agent: 'pi' });
+  // When idle, sendNow simply starts the turn immediately.
+  const idleRes = await post(`/api/threads/${thread.id}/turns`, { text: 'idle direct', queue: true, sendNow: true });
+  assert.equal(idleRes.status, 202);
+  assert.ok(((await idleRes.json()) as { turnId?: string }).turnId);
+  await untilIdle(thread.id);
+
+  // While running with a full queue, an invalid sendNow does not interrupt the turn,
+  // while a valid sendNow cuts to the front and preserves all waiting messages behind it.
+  await post(`/api/threads/${thread.id}/turns`, { text: 'slow start' });
+  await waitFor(async () => (await events(thread.id)).filter((e) => e.type === 'message.delta').length >= 2);
+  for (const text of ['q1', 'q2', 'q3', 'q4', 'q5']) {
+    assert.equal((await post(`/api/threads/${thread.id}/turns`, { text, queue: true })).status, 202);
+  }
+  assert.equal((await post(`/api/threads/${thread.id}/turns`, { text: '   ', queue: true, sendNow: true })).status, 400);
+  assert.equal((await viewOf(thread.id)).status, 'running', 'invalid sendNow must not interrupt the running turn');
+
+  const cut = await post(`/api/threads/${thread.id}/turns`, { text: 'cut-in now', queue: true, sendNow: true });
+  assert.equal(cut.status, 202);
+  const cutBody = (await cut.json()) as { queued?: boolean; id?: string; sendNow?: boolean };
+  assert.equal(cutBody.queued, true);
+  assert.equal(cutBody.sendNow, true);
+  assert.ok(cutBody.id);
+
+  await untilIdle(thread.id);
+  assert.deepEqual(await turnTexts(thread.id), ['idle direct', 'slow start', 'cut-in now', 'q1', 'q2', 'q3', 'q4', 'q5']);
+  const raw = await rawTurnTexts(thread.id);
+  assert.equal(raw[2].includes('Interrupted user request:\nslow start'), true);
+  assert.equal(raw[2].includes('Current user message:\ncut-in now'), true);
+});
+
 test('queue: a manual stop carries the interrupted request into the next follow-up without changing visible text', async () => {
   // The next request keeps its visible text, and a completed follow-up stops carrying old context.
   const thread = await newThread({ agent: 'pi' });

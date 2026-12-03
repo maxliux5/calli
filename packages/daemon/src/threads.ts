@@ -3064,7 +3064,7 @@ export class ThreadManager {
     reservedTurnId?: string,
     beforeStart?: (turnId: string) => void,
     personalControl?: { assistantSay: string; authorize?: () => void },
-  ): Promise<{ turnId: string } | { queued: true; id: string }> {
+  ): Promise<{ turnId: string } | { queued: true; id: string; sendNow?: true }> {
     // Setup may await discovery or an idle runtime refresh. Keep competing sends in order.
     const previous = this.startingTurns.get(threadId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(() => this.startTurnReady(threadId, input, delivery, fromQueue, reservedTurnId, beforeStart, personalControl));
@@ -3079,13 +3079,13 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; dispatchRunId?: string },
+    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; sendNow?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; dispatchRunId?: string },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
     beforeStart?: (turnId: string) => void,
     personalControl?: { assistantSay: string; authorize?: () => void },
-  ): Promise<{ turnId: string } | { queued: true; id: string }> {
+  ): Promise<{ turnId: string } | { queued: true; id: string; sendNow?: true }> {
     const thread = this.getThread(threadId);
     if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
@@ -3129,23 +3129,33 @@ export class ThreadManager {
         });
         return { turnId };
       }
-      if (input.queue !== true) throw new HttpError(409, 'a turn is already running in this thread');
+      const sendNow = input.sendNow === true;
+      if (input.queue !== true && !sendNow) throw new HttpError(409, 'a turn is already running in this thread');
       const queue = this.queues.get(threadId) ?? [];
       const tail = queue.at(-1);
       const batch = input.coalesce ? { ...input.coalesce, body: referenceBody(input.coalesce.body) } : undefined;
       const ids = [...new Set([...(tail?.references ?? []), ...reference.references.map(value => value.id)])];
-      const merged = batch && tail?.coalesce && !tail.error && ids.length <= 12 ? mergeBatches(tail.coalesce, batch) : null;
+      const merged = !sendNow && batch && tail?.coalesce && !tail.error && ids.length <= 12 ? mergeBatches(tail.coalesce, batch) : null;
       if (tail && merged) {
         const shape = batchShape(merged.parts);
         const displayText = referenceDisplay(shape.displayText, this.references.prepare(threadId, '', true, undefined, ids).references);
         this.setQueue(threadId, [...queue.slice(0, -1), { ...tail, ...shape, displayText, text: merged.body + merged.context, references: ids, coalesce: merged, fromUser: merged.parts.some(part => part.kind === 'person') }]);
         return { queued: true, id: tail.id };
       }
-      if (queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
+      // Allow one extra slot for an immediate cut-in while the cancelled turn is still settling,
+      // because the head item drains into the next turn as soon as cancellation completes.
+      const maxQueued = sendNow ? MAX_QUEUED + 1 : MAX_QUEUED;
+      if (queue.length >= maxQueued) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
       const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: randomUUID(), text: reference.displayText, ...(input.displayText !== undefined ? { displayText: referenceDisplay(input.displayText, reference.references) } : {}), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}) };
-      this.queues.set(threadId, [...queue, queued]);
+      this.queues.set(threadId, sendNow ? [queued, ...queue] : [...queue, queued]);
       this.emitThreadEvent(threadId, null, 'thread.updated', {});
+      if (sendNow) {
+        const handover = this.autoHandover.view(threadId);
+        if (handover.state === 'stopped' || handover.state === 'failed') this.autoHandover.clearNotice(threadId);
+        if (this.running.has(threadId)) await this.cancelTurn(threadId, { keepQueue: true });
+        return { queued: true, id: queued.id, sendNow: true };
+      }
       return { queued: true, id: queued.id };
     }
 

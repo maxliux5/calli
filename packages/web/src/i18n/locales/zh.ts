@@ -2290,7 +2290,7 @@ export const zh = {
   'composer.sendingEllipsis': '正在发送…',
   'composer.queueMax': (n: number) => `最多排 ${n} 条`,
   'composer.goalNow': '立即执行目标操作',
-  'composer.afterTurn': '这一轮结束后发送',
+  'composer.afterTurn': '这一轮结束后发送（⌘/Ctrl+Enter 立即插队）',
 
   // Thread actions
   'actions.forkEmpty': '还没有对话可以分叉，先发一条消息',

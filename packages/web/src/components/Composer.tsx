@@ -90,6 +90,16 @@ const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports 
 export const isImeComposing = (event: Pick<KeyboardEvent<HTMLElement>, 'nativeEvent'>): boolean =>
   event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
 
+/** Desktop Enter sends/queues; Cmd/Ctrl+Enter interrupts the running turn and sends immediately. */
+export function composerEnterAction(
+  event: Pick<KeyboardEvent<HTMLElement>, 'key' | 'shiftKey' | 'altKey' | 'metaKey' | 'ctrlKey' | 'nativeEvent'>,
+  finePointer: boolean,
+): 'none' | 'send' | 'send-now' {
+  if (event.key !== 'Enter' || event.shiftKey || event.altKey || isImeComposing(event)) return 'none';
+  if (event.metaKey || event.ctrlKey) return 'send-now';
+  return finePointer ? 'send' : 'none';
+}
+
 /**
  * While the thread's own agent is out of plan, bringing one other local instance in with @ hands it
  * the thread instead of asking the stranded agent to send it work.
@@ -246,7 +256,7 @@ interface Props {
   mentionExtra?: (mention: AgentMention) => ReactNode;
   /** The mark of the agent behind a choice, for the @ list. */
   mentionIcon?: (mention: AgentMention) => string | undefined;
-  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], references?: string[]) => Promise<void> | void;
+  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], references?: string[], opts?: { sendNow?: boolean }) => Promise<void> | void;
   onStop: () => void;
   /** Strip above the text area: which agent and which directory. */
   header: ReactNode;
@@ -995,12 +1005,14 @@ export function Composer({
   const immediate = !!goalControl && !!goal?.controls.includes(goalControl) && !images.length && !videos.length && !notes.length && !references.length && !mentions.length;
   const queueFull = running && !immediate && queued.length >= MAX_QUEUED;
   const resolvingReference = referencePaste.pending > 0 || pickingReference || attachedReferences(references, notes).some(value => value.pending);
-  const canSend = hasContent && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+  const canSendBase = hasContent && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !resolvingReference;
+  const canSend = canSendBase && !queueFull;
   const sendPress = useRef<{ pointerId: number; x: number; y: number; moved: boolean } | null>(null);
   const suppressSendClick = useRef(false);
   const sendClickReset = useRef<number | null>(null);
   const composing = useRef(false);
   const pendingImeSend = useRef(false);
+  const pendingImeSendNow = useRef(false);
   const imeSendTask = useRef<number | null>(null);
   const imeFallbackTask = useRef<number | null>(null);
   // Touch ghost-click suppression tracks the physical tap gesture, so it must survive optimistic
@@ -1029,17 +1041,22 @@ export function Composer({
     pendingImeSend.current = false;
     composing.current = false;
     const committedText = ref.current.value;
+    const sendNow = pendingImeSendNow.current;
+    pendingImeSendNow.current = false;
     flushSync(() => updateDraft({ text: committedText }));
-    void submitRef.current();
+    void submitRef.current(sendNow ? { sendNow: true } : undefined);
   };
 
-  const submit = async () => {
+  const submit = async (opts?: { sendNow?: boolean }) => {
     if (referencePending()) { onError(t('references.pending')); return; }
-    if (!canSend || sendingRef.current || pendingImeSend.current) return;
+    const sendNow = Boolean(opts?.sendNow);
+    const allowed = sendNow ? (canSendBase && (!running || immediate || queued.length < MAX_QUEUED + 1)) : canSend;
+    if (!allowed || sendingRef.current || pendingImeSend.current) return;
     if (composing.current) {
       // Keep this tap: blur asks the native IME to commit, and compositionend (or a short fallback
       // if the keyboard commits silently on blur) resumes the send without deadlocking the button.
       pendingImeSend.current = true;
+      pendingImeSendNow.current = sendNow;
       if (imeFallbackTask.current !== null) window.clearTimeout(imeFallbackTask.current);
       imeFallbackTask.current = window.setTimeout(() => {
         imeFallbackTask.current = null;
@@ -1090,6 +1107,7 @@ export function Composer({
     const slowTimer = setTimeout(() => setSlow(true), SLOW_SEND_MS);
     try {
       if (taker) await takeover!.go(taker.id, [message, taker.task?.trim()].filter(Boolean).join('\n\n'), attached);
+      else if (sendNow) await onSend(message, sent.images, sent.mentions, sent.videos, attached, { sendNow: true });
       else await onSend(message, sent.images, sent.mentions, sent.videos, attached);
       if (owner.scope === scopeRef.current) {
         if (sentFrom !== undefined && sentFrom !== keyRef.current) keepDraft(sentFrom, null);
@@ -1223,11 +1241,12 @@ export function Composer({
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); chooseMention(mentionRows[mentionActive] ?? mentionRows[0]); return; }
     }
     if (menuKeyDown(e)) return;
-    // Desktop: Enter sends, Shift+Enter inserts a newline. Touch keyboards get the send button instead.
+    // Desktop: Enter sends/queues, Cmd/Ctrl+Enter interrupts and sends now, Shift+Enter inserts a newline.
     const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
-    if (fine && e.key === 'Enter' && !e.shiftKey && !isImeComposing(e)) {
+    const action = composerEnterAction(e, fine);
+    if (action !== 'none') {
       e.preventDefault();
-      void submit();
+      void submit(action === 'send-now' ? { sendNow: true } : undefined);
     }
   };
 

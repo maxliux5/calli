@@ -1611,23 +1611,30 @@ export class Api {
     return this.request('POST', `/api/threads/${id}/coordination`, body);
   }
 
-  /** Sends a message. With `queue`, one sent while a turn is running waits for that turn to finish. */
-  startTurn(
+  /** Sends a message. With `queue`, one sent while a turn is running waits; with `sendNow`, it interrupts and runs next. */
+  async startTurn(
     threadId: string,
     text: string,
     images: OutgoingImage[] = [],
-    opts: { queue?: boolean; collaboration?: { directories?: string[]; defaults?: Record<string, MemberDefault>; permission?: string }; mentions?: AgentMention[]; videos?: string[]; workMode?: WorkMode; references?: string[] } = {},
-  ): Promise<{ turnId: string } | { queued: true; id: string }> {
-    return this.request('POST', `/api/threads/${threadId}/turns`, {
+    opts: { queue?: boolean; sendNow?: boolean; collaboration?: { directories?: string[]; defaults?: Record<string, MemberDefault>; permission?: string }; mentions?: AgentMention[]; videos?: string[]; workMode?: WorkMode; references?: string[] } = {},
+  ): Promise<{ turnId: string } | { queued: true; id: string; sendNow?: true }> {
+    const result = await this.request<{ turnId: string } | { queued: true; id: string; sendNow?: true }>('POST', `/api/threads/${threadId}/turns`, {
       text,
       ...(images.length ? { images } : {}),
       ...(opts.queue ? { queue: true } : {}),
+      ...(opts.sendNow ? { sendNow: true } : {}),
       ...(opts.collaboration ? { collaboration: opts.collaboration } : {}),
       ...(opts.mentions?.length ? { mentions: opts.mentions } : {}),
       ...(opts.videos?.length ? { videos: opts.videos } : {}),
       ...(opts.workMode ? { workMode: opts.workMode } : {}),
       ...(opts.references !== undefined ? { references: opts.references } : {}),
     });
+    // Compatibility fallback for older remote daemons that ignored `sendNow` and queued at the tail.
+    if (opts.sendNow && 'queued' in result && !result.sendNow) {
+      await this.sendQueuedNow(threadId, result.id);
+      return { ...result, sendNow: true };
+    }
+    return result;
   }
 
   /**

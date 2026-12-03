@@ -873,7 +873,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // The passage a side chat was opened for, if one is open.
   const [sideAsk, setSideAsk] = useState<{ text: string; nonce: number; source?: Thread } | null>(null);
   // A message waiting for the user to confirm sending into a session the terminal also used.
-  const [pendingSend, setPendingSend] = useState<{ text: string; images: PreparedImage[]; videos?: PreparedVideo[]; mentions?: AgentMention[]; references: string[]; resolve: () => void; reject: (e: unknown) => void } | null>(null);
+  const [pendingSend, setPendingSend] = useState<{ text: string; images: PreparedImage[]; videos?: PreparedVideo[]; mentions?: AgentMention[]; references: string[]; sendNow?: boolean; resolve: () => void; reject: (e: unknown) => void } | null>(null);
   const [pageHidden, setPageHidden] = useState(() => document.hidden);
   const baseTitle = useRef(document.title);
 
@@ -1961,14 +1961,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return id;
   };
 
-  const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = []) => {
+  const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = [], sendNow = false) => {
     setError(null);
     try {
       await runOptimisticMainSend({
         api, selectedId, selected, running, events, draftTeam, draftAgent, draftCwd, draftScratch, draftPermission, draftWorkMode,
         draftModel, draftEffort, draftSpeed, draftSectionId, draftWorktree, draftWriting, hasWorktreeOffer: Boolean(offer),
         besideThreadId: beside?.threadId, draftCollaboration, collaborationDirectories, startingDefaults, memberPermission,
-        text, images, isNewThread, mentions, videos, references, teamAttachmentsError: t('teams.attachments'), consumeDraftWarmup,
+        text, images, isNewThread, mentions, videos, references, sendNow, teamAttachmentsError: t('teams.attachments'), consumeDraftWarmup,
         setThreads, setSelectedId, setView, setDraftWriting, setDraftSectionId, setDraftWorktree, setDraftTeam,
         pinnedThreadIds, shownThread, stickToBottom, optimistic, pendingCreations, refreshThreads: () => { void refreshThreads(); },
       });
@@ -1980,14 +1980,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     }
   };
 
-  const send = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = []) => {
+  const send = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = [], opts?: { sendNow?: boolean }) => {
     // The terminal wrote to this session after the hub last did. Both sides writing the same session
     // interleaves turns, so ask before joining in again.
     // The composer keeps the draft and its pictures until this settles, so backing out loses nothing.
     if (selectedId && selected?.terminalActivity) {
-      return new Promise<void>((resolve, reject) => setPendingSend({ text, images, videos, mentions, references, resolve, reject }));
+      return new Promise<void>((resolve, reject) => setPendingSend({ text, images, videos, mentions, references, sendNow: Boolean(opts?.sendNow), resolve, reject }));
     }
-    await performSend(text, images, true, mentions, videos, references);
+    await performSend(text, images, true, mentions, videos, references, Boolean(opts?.sendNow));
   };
 
   // Stopping means stopping: messages that were waiting are not sent. Their text goes back in the box.
@@ -3676,7 +3676,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           onConfirm={() => {
             const p = pendingSend;
             setPendingSend(null);
-            performSend(p.text, p.images, false, p.mentions, p.videos, p.references).then(p.resolve, p.reject);
+            performSend(p.text, p.images, false, p.mentions, p.videos, p.references, Boolean(p.sendNow)).then(p.resolve, p.reject);
           }}
         />
       )}

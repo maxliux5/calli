@@ -240,7 +240,7 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
     } catch (e) { reportError(e); }
     finally { setModeBusy(false); }
   };
-  const sendTurn = async (text: string, images: { data: string; mimeType: string }[] = [], videos: PreparedVideo[] = [], references?: string[]) => {
+  const sendTurn = async (text: string, images: { data: string; mimeType: string }[] = [], videos: PreparedVideo[] = [], references?: string[], sendNow = false) => {
     if (!thread) return;
     const optTurn = !running
       ? createOptimisticTurn({ threadId: thread.id, text, workMode: thread.workMode, images: images.map((img, i) => ({ id: `p-${i}`, ...img })), videos, afterSeq: maxEventSeq(events) })
@@ -250,6 +250,7 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
       const uploadedVideos = videos.length ? await Promise.all(videos.map(async video => (await api.uploadVideo(thread.id, video.file)).id)) : [];
       const result = await api.startTurn(thread.id, text, images, {
         queue: true,
+        ...(sendNow ? { sendNow: true } : {}),
         ...(uploadedVideos.length ? { videos: uploadedVideos } : {}),
         ...(references !== undefined ? { references } : {}),
       });
@@ -334,8 +335,8 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
       placeholder={thread.workMode === 'plan' && !running ? t('composerMenu.planOn') : running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')}
       referenceSource={!api.demo ? { api, cwd: thread.cwd, threadId: thread.id, sourceId: thread.handover?.sourceId } : undefined}
       planMode={caps?.workModes?.includes('plan') ? { active: thread.workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
-      onSend={async (text, images, _mentions, videos = [], references) => {
-        await sendTurn(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos, references);
+      onSend={async (text, images, _mentions, videos = [], references, opts) => {
+        await sendTurn(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos, references, Boolean(opts?.sendNow));
       }}
       onStop={() => void api.cancel(thread.id).then(result => { if (result.dropped.length) setRestore({ text: result.dropped.join('\n\n'), nonce: Date.now() }); void refresh(); }).catch(reportError)} onError={setError}
       header={null} left={composerLeft} right={composerRight} commands={commands} actions={[]} hiddenCommands={hiddenCommands} onAction={() => undefined}

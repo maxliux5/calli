@@ -268,6 +268,14 @@ export function appendQueuedToThreads(threads: Thread[], threadId: string, queue
   });
 }
 
+export function prependQueuedToThreads(threads: Thread[], threadId: string, queued: QueuedMessage): Thread[] {
+  return threads.map(thread => {
+    if (thread.id !== threadId) return thread;
+    const rest = thread.queued.filter(item => item.id !== queued.id);
+    return { ...thread, queued: [queued, ...rest] };
+  });
+}
+
 /** Shared optimistic-turn state used by every conversation surface (main thread and panels). */
 export function useOptimisticTurns() {
   const [turns, setTurns] = useState<OptimisticTurn[]>([]);
@@ -338,6 +346,7 @@ export interface OptimisticMainSendArgs {
   mentions?: AgentMention[];
   videos: PreparedVideo[];
   references: string[];
+  sendNow?: boolean;
   teamAttachmentsError: string;
   consumeDraftWarmup: () => string | undefined;
   setThreads: Dispatch<SetStateAction<Thread[]>>;
@@ -366,7 +375,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
     api, selected, events, draftTeam, draftAgent, draftCwd, draftScratch, draftPermission, draftWorkMode,
     draftModel, draftEffort, draftSpeed, draftSectionId, draftWorktree, draftWriting, hasWorktreeOffer,
     besideThreadId, draftCollaboration, collaborationDirectories, startingDefaults, memberPermission,
-    text, images, isNewThread, mentions, videos, references, teamAttachmentsError, consumeDraftWarmup,
+    text, images, isNewThread, mentions, videos, references, sendNow, teamAttachmentsError, consumeDraftWarmup,
     setThreads, setSelectedId, setView, setDraftWriting, setDraftSectionId, setDraftWorktree, setDraftTeam,
     pinnedThreadIds, shownThread, stickToBottom, optimistic, pendingCreations, refreshThreads,
   } = args;
@@ -399,7 +408,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
     }
     stickToBottom.current = true;
     await api.startTurn(id, text, outgoingImages, {
-      queue: true, mentions, references,
+      queue: true, ...(sendNow ? { sendNow: true } : {}), mentions, references,
       videos: await Promise.all(videos.map(async video => (await api.uploadVideo(id!, video.file)).id)),
     });
     refreshThreads();
@@ -565,7 +574,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       ? await Promise.all(videos.map(async video => (await api.uploadVideo(id!, video.file)).id))
       : [];
     const result = await api.startTurn(id, text, outgoingImages, {
-      queue: true, mentions, collaboration, references, videos: uploadedVideos,
+      queue: true, ...(sendNow ? { sendNow: true } : {}), mentions, collaboration, references, videos: uploadedVideos,
     });
     if ('turnId' in result) {
       if (optTurn) optimistic.bindTurnId(optTurn.localId, result.turnId);
@@ -576,7 +585,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       }
     } else if ('queued' in result) {
       if (optTurn) optimistic.remove(optTurn.localId);
-      setThreads(prev => appendQueuedToThreads(prev, id!, createQueuedPreview(result.id, text, images, videos, mentions)));
+      setThreads(prev => (sendNow ? prependQueuedToThreads : appendQueuedToThreads)(prev, id!, createQueuedPreview(result.id, text, images, videos, mentions)));
     }
     refreshThreads();
   } catch (error) {

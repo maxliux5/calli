@@ -10,6 +10,7 @@ import {
   mergeOptimisticEvents,
   mergeServerThreads,
   optimisticTitle,
+  prependQueuedToThreads,
   reconcileOptimisticTurns,
   runOptimisticMainSend,
   type OptimisticTurn,
@@ -257,6 +258,11 @@ test('appendQueuedToThreads adds optimistic queued preview without duplicating',
   assert.equal(once[0].queued[0].text, 'next ask');
   const twice = appendQueuedToThreads(once, 't1', q);
   assert.equal(twice[0].queued.length, 1);
+  const cut = createQueuedPreview('q2', 'cut-in ask', [], []);
+  const prepended = prependQueuedToThreads(twice, 't1', cut);
+  assert.deepEqual(prepended[0].queued.map(item => item.id), ['q2', 'q1']);
+  const deduped = prependQueuedToThreads(prepended, 't1', q);
+  assert.deepEqual(deduped[0].queued.map(item => item.id), ['q1', 'q2']);
 });
 
 test('createThreadFeed applies earlier response that finishes first while still rejecting out-of-order stale responses', async () => {

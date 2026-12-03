@@ -206,13 +206,13 @@ export function SideChat({
     if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
   };
 
-  const send = async (text: string, images: PreparedImage[], _mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = []) => {
+  const send = async (text: string, images: PreparedImage[], _mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = [], opts?: { sendNow?: boolean }) => {
     const outgoing = images.map(({ data, mimeType }) => ({ data, mimeType }));
     if (threadId && !isOptimisticThreadId(threadId)) {
       const optTurn = !running ? createOptimisticTurn({ threadId, text, workMode: thread?.workMode, images, videos, afterSeq: maxEventSeq(events) }) : null;
       if (optTurn) { optimistic.add(optTurn); stick.current = true; }
       try {
-        const result = await api.startTurn(threadId, text, outgoing, { queue: true, references, videos: await Promise.all(videos.map(async video => (await api.uploadVideo(threadId, video.file)).id)) });
+        const result = await api.startTurn(threadId, text, outgoing, { queue: true, ...(opts?.sendNow ? { sendNow: true } : {}), references, videos: await Promise.all(videos.map(async video => (await api.uploadVideo(threadId, video.file)).id)) });
         if ('turnId' in result) {
           if (optTurn) optimistic.bindTurnId(optTurn.localId, result.turnId);
           else {

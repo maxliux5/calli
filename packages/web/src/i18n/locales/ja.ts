@@ -2288,7 +2288,7 @@ export const ja: Messages = {
   'composer.sendingEllipsis': '送信中…',
   'composer.queueMax': (n: number) => `キューは ${n} 件までです`,
   'composer.goalNow': '目標の操作をすぐに実行',
-  'composer.afterTurn': 'このターンの終了後に送信',
+  'composer.afterTurn': 'このターンの終了後に送信（⌘/Ctrl+Enter で今すぐ割り込み送信）',
 
   // Thread actions
   'actions.forkEmpty': 'まだフォークできる会話がありません。先にメッセージを送ってください',

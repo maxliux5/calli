@@ -356,7 +356,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   };
 
   const switchPromiseRef = useRef<Promise<string | null> | null>(null);
-  const send = async (text: string, images: { data: string; mimeType: string }[], rawVideos: File[]) => {
+  const send = async (text: string, images: { data: string; mimeType: string }[], rawVideos: File[], sendNow = false) => {
     let optTurn: ReturnType<typeof createOptimisticTurn> | null = null;
     let tempId: string | null = null;
     try {
@@ -386,7 +386,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
       const videos = rawVideos.length
         ? await Promise.all(rawVideos.map(async file => (await api.uploadVideo(targetId, file)).id))
         : [];
-      const result = await api.startTurn(targetId, text, images, { queue: true, videos });
+      const result = await api.startTurn(targetId, text, images, { queue: true, ...(sendNow ? { sendNow: true } : {}), videos });
       if ('turnId' in result) {
         if (optTurn) optimistic.bindTurnId(optTurn.localId, result.turnId);
         else {
@@ -630,8 +630,8 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
       onNoteConsumed={onNoteConsumed}
       onNotesChange={onNotesChange ? handleAssistantNotes : undefined}
       draftKey="assistant-home" running={running && !handingTo} placeholder={t('desk.chatPlaceholder')}
-      onSend={async (text, images, _mentions, videos = []) => {
-        await send(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos.map(video => video.file));
+      onSend={async (text, images, _mentions, videos = [], _references, opts) => {
+        await send(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos.map(video => video.file), Boolean(opts?.sendNow));
       }}
       onStop={() => threadId && void api.cancel(threadId).then(result => { if (result.dropped.length) setRestore({ text: result.dropped.join('\n\n'), nonce: Date.now() }); refresh(); }).catch(report)} onError={setError}
       header={null} left={composerLeft} right={composerRight} commands={[]} actions={[]} hiddenCommands={[]} onAction={() => undefined}
