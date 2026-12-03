@@ -1,5 +1,5 @@
 import { replaceMessageTail, type StoredEvent } from './events.js';
-import { userRequest } from './context-history.js';
+import { shellArgument, userRequest } from './context-history.js';
 
 /**
  * Lightweight 0-token context helpers:
@@ -122,6 +122,7 @@ export function buildForkAnchor(
     worktree?: { root: string; branch: string | null } | null;
   },
   events: StoredEvent[],
+  inheritedReferences: Array<{ id: string; kind: 'thread' | 'directory' | 'message'; title: string; path: string; turnId?: string }> = [],
 ): string | null {
   const turns = new Map<string, StoredEvent[]>();
   const turnOrder: string[] = [];
@@ -154,7 +155,7 @@ export function buildForkAnchor(
   const openPlan = ((plan?.data.entries ?? []) as Array<Record<string, unknown>>)
     .filter((en) => en.status !== 'completed')
     .slice(0, 5);
-  if (!realTurns.length && !files.length && !openPlan.length) return null;
+  if (!realTurns.length && !files.length && !openPlan.length && !inheritedReferences.length) return null;
 
   const place = source.worktree
     ? `${source.cwd}（worktree ${source.worktree.root}，分支 ${source.worktree.branch ?? '游离 HEAD'}）`
@@ -167,6 +168,16 @@ export function buildForkAnchor(
     `- 工作目录：${place}`,
     ...(files.length ? [`- 已改动文件（${files.length} 个）：${files.slice(0, 10).join('、')}${files.length > 10 ? ` 等 ${files.length} 个` : ''}`] : []),
     ...(openPlan.length ? [`- 未完成计划：${openPlan.map((en) => trunc(String(en.content ?? ''), 80)).join('；')}`] : []),
+    ...(inheritedReferences.length
+      ? [
+          `- 已继承外部参考（${inheritedReferences.length} 项，按需只读）：`,
+          ...inheritedReferences.slice(0, 12).map((ref) =>
+            ref.kind === 'directory'
+              ? `  - 参考目录 ${JSON.stringify(ref.path)}：只读相关文件，不切换工作目录`
+              : `  - 参考${ref.kind === 'message' ? '消息' : '会话'} ${JSON.stringify(ref.title)}：\`calli references ${ref.id}${ref.kind === 'thread' ? (ref.turnId ? ` --turn ${shellArgument(ref.turnId)}` : ' --user-inputs') : ''}\``,
+          ),
+        ]
+      : []),
   ];
   if (recent.length) {
     lines.push('', `## 最近 ${recent.length} 轮问答要点`);

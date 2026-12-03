@@ -465,3 +465,149 @@ test('lightweight fork accepts images (with text or image-only), injects 0-token
     await h.close();
   }
 });
+
+test('lightweight fork inherits parent external references (even with firstMessage) and authorizes explicit fork references', async () => {
+  const h = await setup();
+  try {
+    const externalB = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '外部方案B' });
+    await h.manager.startTurn(externalB.id, { text: '方案 B 讨论细节', fromUser: true });
+    await h.idle(externalB.id);
+
+    const externalC = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '外部方案C' });
+    await h.manager.startTurn(externalC.id, { text: '方案 C 讨论细节', fromUser: true });
+    await h.idle(externalC.id);
+
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '主线会话A' });
+    const refB = h.manager.references.create({ kind: 'thread', sourceId: externalB.id });
+    await h.manager.startTurn(root.id, { text: '参考外部方案B继续', references: [refB.id], fromUser: true });
+    await h.idle(root.id);
+
+    // 1. Invalid explicit reference ID is rejected BEFORE creating any orphan thread.
+    const countBefore = h.manager.listThreads().length;
+    const badRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      firstMessage: '带无效引用',
+      references: ['non-existent-ref-id'],
+    });
+    assert.equal(badRes.status, 404);
+    assert.equal(h.manager.listThreads().length, countBefore);
+
+    // 2. Handoff WITH firstMessage + explicit refC inherits parent refB AND authorizes refC.
+    const refC = h.manager.references.create({ kind: 'thread', sourceId: externalC.id });
+    const handoffRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      firstMessage: '结合方案 B 和方案 C 给出最终结论',
+      references: [refC.id],
+    });
+    assert.equal(handoffRes.status, 201);
+    const child = await handoffRes.json();
+    await h.idle(child.id);
+
+    // Both inherited refB and newly attached refC are readable by the child thread.
+    const readB = h.manager.references.read(child.id, { id: refB.id, userInputs: true }) as { inputs: Array<{ text: string }> };
+    assert.ok(readB.inputs.some((i) => i.text.includes('方案 B 讨论细节')));
+    const readC = h.manager.references.read(child.id, { id: refC.id, userInputs: true }) as { inputs: Array<{ text: string }> };
+    assert.ok(readC.inputs.some((i) => i.text.includes('方案 C 讨论细节')));
+
+    // The first turn prompt carries BOTH the explicit refC instruction and the inherited refB pointer inside <calli-fork-anchor>.
+    const childStart = h.store.listEventsOfType(child.id, 'turn.started')[0];
+    const prompt = String(childStart.data.text);
+    assert.match(prompt, /<calli-fork-anchor>/);
+    assert.match(prompt, new RegExp(`calli references ${refB.id} --user-inputs`));
+    assert.match(prompt, new RegExp(`calli references ${refC.id} --user-inputs`));
+  } finally {
+    await h.close();
+  }
+});
+
+test('fork validates and applies explicit thinking effort, supports resetting to null, and rejects unsupported values', async () => {
+  const h = await setup();
+  try {
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '思考程度主线', model: 'fake/think', effort: 'high' });
+    await h.manager.startTurn(root.id, { text: '主线先聊一下架构', fromUser: true });
+    await h.idle(root.id);
+
+    // 1. Explicit effort overrides default when switching agent/model in a handoff fork.
+    const highRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      model: 'fake/think',
+      effort: 'max',
+      firstMessage: '用最大思考深度继续',
+    });
+    assert.equal(highRes.status, 201);
+    const highChild = await highRes.json();
+    assert.equal(highChild.agent, 'pi-b');
+    assert.equal(highChild.model, 'fake/think');
+    assert.equal(highChild.effort, 'max');
+    await h.idle(highChild.id);
+
+    // 2. Explicit effort: null clears inherited effort even when staying on the same agent and model.
+    const resetRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-a',
+      model: 'fake/think',
+      effort: null,
+    });
+    assert.equal(resetRes.status, 201);
+    const resetChild = await resetRes.json();
+    assert.equal(resetChild.model, 'fake/think');
+    assert.equal(resetChild.effort, null);
+
+    // 3. Omitting effort keeps legacy inheritance behavior on the same agent + model.
+    const inheritedRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-a',
+      model: 'fake/think',
+    });
+    assert.equal(inheritedRes.status, 201);
+    const inheritedChild = await inheritedRes.json();
+    assert.equal(inheritedChild.effort, 'high');
+
+    // 4. Unsupported effort for a model or invalid effort type is rejected before creating any thread.
+    const countBefore = h.manager.listThreads().length;
+    const plainRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      model: 'fake/plain',
+      effort: 'high',
+    });
+    assert.equal(plainRes.status, 400);
+
+    const bogusRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      model: 'fake/think',
+      effort: 'medium',
+    });
+    assert.equal(bogusRes.status, 400);
+
+    const badTypeRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      model: 'fake/think',
+      effort: 42,
+    });
+    assert.equal(badTypeRes.status, 400);
+    assert.equal(h.manager.listThreads().length, countBefore);
+  } finally {
+    await h.close();
+  }
+});

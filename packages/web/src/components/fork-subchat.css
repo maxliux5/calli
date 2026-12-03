@@ -87,7 +87,7 @@
 .fork-composer-bar {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   flex-wrap: wrap;
   padding-top: 6px;
   border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
@@ -95,13 +95,13 @@
 
 .fork-composer-bar .context-btn {
   min-height: 30px;
-  padding: 0 8px;
+  padding: 0 6px;
   border: 0;
   border-radius: var(--radius-pill);
   background: transparent;
   font-size: 13px;
   font-weight: 500;
-  gap: 5px;
+  gap: 4px;
 }
 
 .fork-composer-bar .context-btn:hover,
@@ -111,7 +111,7 @@
 
 .fork-composer-bar .agent-btn.has-mark > span {
   display: inline;
-  max-width: 150px;
+  max-width: 120px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -129,24 +129,31 @@
 }
 
 .fork-composer-sep {
-  color: var(--border-strong);
+  color: var(--faint);
   font-size: 12px;
   user-select: none;
 }
 
-.fork-composer-model {
+.fork-composer-model,
+.fork-composer-effort {
   color: var(--muted);
 }
 
 .fork-composer-model:hover,
-.fork-composer-model[aria-expanded='true'] {
+.fork-composer-model[aria-expanded='true'],
+.fork-composer-effort:hover,
+.fork-composer-effort[aria-expanded='true'] {
   color: var(--text);
 }
 
 .fork-card-model-name {
-  max-width: 170px;
+  max-width: 148px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fork-card-effort-name {
   white-space: nowrap;
 }
 

@@ -763,6 +763,7 @@ export class ThreadManager {
       worktree?: boolean;
       agent?: string;
       model?: string | null;
+      effort?: string | null;
       grouped?: boolean;
       lightweight?: boolean;
       continueFromSource?: boolean;
@@ -770,6 +771,7 @@ export class ThreadManager {
       forkTag?: string | null;
       firstMessage?: string;
       images?: unknown[];
+      references?: unknown;
       /** Claim the source thread's collaboration seat (lead or member) atomically on the opening turn. */
       claimCollaboration?: boolean;
       /** Explicit failed turn id to carry over (defaults to the source's last turn when it ended in turn.error). */
@@ -824,8 +826,8 @@ export class ThreadManager {
     const grouped = opts.grouped === true;
     const rawTag = typeof opts.forkTag === 'string' ? opts.forkTag.trim() : '';
     if (rawTag.length > 40) throw new HttpError(400, 'forkTag must be at most 40 characters');
-    // Validate and resolve the target model BEFORE creating any git worktree or native agent
-    // session so a rejected model never leaves an unowned worktree/branch behind.
+    // Validate and resolve the target model and thinking effort BEFORE creating any git worktree
+    // or native agent session so a rejected option never leaves an unowned worktree/branch behind.
     let copyModel: string | null;
     if (opts.model !== undefined) {
       copyModel = opts.model ? await this.validateModel(targetAgent, opts.model) : null;
@@ -834,8 +836,26 @@ export class ThreadManager {
     } else {
       copyModel = thread.model;
     }
+    const sameModel = !across && copyModel === thread.model;
+    let copyEffort: EffortLevel | null;
+    if (opts.effort !== undefined) {
+      if (opts.effort === null) {
+        copyEffort = null;
+      } else if (typeof opts.effort === 'string' && opts.effort) {
+        copyEffort = await this.validateEffort(targetAgent, copyModel, opts.effort);
+      } else {
+        throw new HttpError(400, 'effort must be a non-empty string or null');
+      }
+    } else {
+      copyEffort = sameModel ? (thread.effort as EffortLevel | null) : null;
+    }
     const explicitImages = Array.isArray(opts.images) ? opts.images : [];
     if (explicitImages.length) await this.checkImages(targetAgent, copyModel, explicitImages);
+    const explicitReferences = Array.isArray(opts.references) ? opts.references : [];
+    if (opts.references !== undefined && (!Array.isArray(opts.references) || explicitReferences.length > 12 || explicitReferences.some((r) => typeof r !== 'string'))) {
+      throw new HttpError(400, 'references must contain at most 12 reference ids');
+    }
+    for (const refId of explicitReferences) this.references.get(refId);
 
     const copyId = randomUUID();
     // Where the copy runs. In place, it shares whatever worktree its source stands in.
@@ -878,7 +898,6 @@ export class ThreadManager {
     }
 
     if (!lightweight) this.attachments.copyThread(thread.id, copyId);
-    const sameModel = !across && copyModel === thread.model;
     const targetModes = targetAdapter.capabilities.permissionModes;
     const copyPermission = targetModes.includes(thread.permissionMode as PermissionMode)
       ? thread.permissionMode
@@ -892,7 +911,7 @@ export class ThreadManager {
       ? (opts.forkKind ?? (lightweight ? 'handoff' : 'fork'))
       : (opts.forkKind ?? null);
     const explicitMessage = typeof opts.firstMessage === 'string' ? opts.firstMessage.trim() : '';
-    const hasExplicitInput = Boolean(explicitMessage || explicitImages.length);
+    const hasExplicitInput = Boolean(explicitMessage || explicitImages.length || explicitReferences.length);
     const continueFromSource = opts.continueFromSource === true;
     const claimCollaboration = opts.claimCollaboration === true && Boolean(this.coordination?.metadata(id));
     // When continuing a thread whose last turn ended with an error (e.g. plan_exhausted), carry
@@ -925,7 +944,7 @@ export class ThreadManager {
           workMode: copyWorkMode,
           speed: sameModel ? thread.speed : null,
           model: copyModel,
-          effort: sameModel ? thread.effort : null,
+          effort: copyEffort,
           forkedFrom: thread.id,
           forkGroup,
           forkKind,
@@ -942,12 +961,14 @@ export class ThreadManager {
     }
     // The last event of the copy: what comes before it was copied, what comes after is its own.
     this.emitThreadEvent(copyId, null, 'thread.updated', { forkedFrom: thread.id, ...(forkGroup ? { forkGroup } : {}), ...(forkKind ? { forkKind } : {}), ...(forkTag ? { forkTag } : {}), ...(added ? { worktree: { branch: added.tree.branch } } : {}) });
+    // Inherit read-only reference grants on every fork so external threads/directories attached to the
+    // source remain readable whether the user left the opening message blank or wrote a new prompt.
+    this.references.inherit(id, copyId);
     if (continueFromSource || claimCollaboration) {
       this.quotaResume.drop(id);
       this.personal.inherit(id, copyId);
-      this.references.inherit(id, copyId);
     }
-    if (firstMessage || explicitImages.length) {
+    if (firstMessage || explicitImages.length || explicitReferences.length) {
       let carriedImages: unknown[] = explicitImages;
       let carriedVideos: string[] = [];
       if (failedStart && !explicitImages.length) {
@@ -971,6 +992,7 @@ export class ThreadManager {
           ...(failedStart?.data.channel ? { channel: failedStart.data.channel as TurnChannel } : {}),
           ...(carriedImages.length ? { images: carriedImages } : {}),
           ...(carriedVideos.length ? { videos: carriedVideos } : {}),
+          ...(explicitReferences.length ? { references: explicitReferences } : {}),
           ...(claimCollaboration ? { handoverFrom: id } : { fromUser: true }),
         },
         claimCollaboration && turnId
@@ -3173,7 +3195,7 @@ export class ThreadManager {
     // Writing mode's way of working for its stage; an edit the person made is mentioned once.
     const writing = !slashCommand && rawText ? thread.writing : null;
     const written = writing ? writingInstructions(discoverable, writing) : discoverable;
-    const hasUserContent = Boolean(rawText || rawImages.length);
+    const hasUserContent = Boolean(rawText || rawImages.length || reference.references.length);
     const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread) : null;
     const withForks = forkBlock && (!gate || gate('forks', forkBlock)) ? (written ? `${written}\n\n${forkBlock}` : forkBlock) : written;
     // On a lightweight fork's first turn (no copied history, no native session yet), attach a
@@ -3183,10 +3205,24 @@ export class ThreadManager {
       && Boolean(thread.forkedFrom) && !thread.agentSessionId
       && this.store.listEventsOfType(threadId, 'turn.started').length === 0;
     const forkSource = isFreshLightFork ? this.store.getThread(thread.forkedFrom!) : null;
+    const attachedRefIds = new Set(reference.references.map((r) => r.id));
+    const inheritedRefs = forkSource
+      ? this.references.ids(forkSource.id)
+          .filter((refId) => !attachedRefIds.has(refId))
+          .flatMap((refId) => {
+            try {
+              const ref = this.references.get(refId);
+              return [{ id: ref.id, kind: ref.kind, title: ref.title, path: ref.path, turnId: ref.turnId }];
+            } catch {
+              return [];
+            }
+          })
+      : [];
     const anchorBlock = forkSource
       ? buildForkAnchor(
           { id: forkSource.id, title: forkSource.title, cwd: forkSource.cwd, worktree: forkSource.worktree },
           this.store.listEvents(forkSource.id, 0, -1),
+          inheritedRefs,
         )
       : null;
     const withAnchor = anchorBlock && (!gate || gate('fork-anchor', anchorBlock)) ? (withForks ? `${withForks}\n\n${anchorBlock}` : anchorBlock) : withForks;

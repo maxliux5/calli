@@ -329,3 +329,60 @@ test('handoff dialog supports pasting and picking images, blocks text-only model
   assert.equal(start?.data?.images?.length, 1);
   assert.match(String(start?.data?.text ?? ''), /<calli-fork-anchor>/);
 });
+
+test('handoff dialog lets users pick thinking effort and paste portable thread references', async () => {
+  const external = await (await api(daemon, '/api/threads', {
+    method: 'POST',
+    body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: '被引用外部会话' }),
+  })).json();
+  await api(daemon, `/api/threads/${external.id}/turns`, {
+    method: 'POST',
+    body: JSON.stringify({ text: '外部会话关键结论' }),
+  });
+  await waitTurnDone(external.id, 1);
+
+  const root = await (await api(daemon, '/api/threads', {
+    method: 'POST',
+    body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: '思考程度与引用测试主线', model: 'fake/think', effort: 'low' }),
+  })).json();
+  await api(daemon, `/api/threads/${root.id}/turns`, {
+    method: 'POST',
+    body: JSON.stringify({ text: '主线先聊第一轮' }),
+  });
+  await waitTurnDone(root.id, 1);
+
+  const info = await (await api(daemon, '/api/context-references/machine')).json();
+  await openUi(page, daemon);
+  await page.locator('.sidebar-inner').getByText('思考程度与引用测试主线').first().click();
+  await page.getByText('hi there 主线先聊第一轮').waitFor({ timeout: 10_000 });
+
+  await page.locator('.topbar-more').click();
+  await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+  const card = page.locator('.fork-subchat-dialog');
+  await card.waitFor();
+
+  // Switch thinking effort from low -> high in the dialog toolbar.
+  await card.locator('.fork-composer-effort').click();
+  await page.locator('.pop-panel [role="menuitemradio"]', { hasText: /高|high/i }).first().click();
+
+  // Paste a portable Calli thread pointer into the dialog textarea and verify it becomes a chip.
+  const pointerText = `Calli: 被引用外部会话\ncalli://thread/${external.id}?machine=${encodeURIComponent(info.machineId)}`;
+  await card.locator('.fork-composer textarea').evaluate((el, text) => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, pointerText);
+  await card.locator('.context-reference', { hasText: '被引用外部会话' }).waitFor({ timeout: 5_000 });
+
+  await card.locator('.fork-composer textarea').fill('带着高思考和外部引用继续');
+  await card.getByRole('button', { name: '接力并发送' }).click();
+  await card.waitFor({ state: 'detached', timeout: 10_000 });
+
+  const child = (await (await api(daemon, '/api/threads')).json()).find((t) => t.title === '带着高思考和外部引用继续');
+  assert.ok(child, 'handoff thread created');
+  assert.equal(child.effort, 'high');
+  await waitTurnDone(child.id, 1);
+  const events = await (await api(daemon, `/api/threads/${child.id}/events`)).json();
+  const start = events.find((e) => e.type === 'turn.started');
+  assert.match(String(start?.data?.text ?? ''), /calli references /);
+});

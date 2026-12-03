@@ -1634,6 +1634,7 @@ export function createHttpServer(deps: HttpDeps): Server {
             worktree: body?.worktree === true,
             ...(typeof body?.agent === 'string' && body.agent ? { agent: body.agent } : {}),
             ...(typeof body?.model === 'string' && body.model ? { model: body.model } : body?.model === null ? { model: null } : {}),
+            ...(body?.effort !== undefined ? { effort: body.effort } : {}),
             ...(body?.grouped === true ? { grouped: true } : {}),
             ...(body?.lightweight === true ? { lightweight: true } : {}),
             ...(body?.continueFromSource === true ? { continueFromSource: true } : {}),
@@ -1641,6 +1642,7 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(typeof body?.forkTag === 'string' ? { forkTag: body.forkTag } : {}),
             ...(typeof body?.firstMessage === 'string' ? { firstMessage: body.firstMessage } : {}),
             ...(Array.isArray(body?.images) && body.images.length ? { images: body.images } : {}),
+            ...(Array.isArray(body?.references) && body.references.length ? { references: body.references } : {}),
           }),
         );
       }

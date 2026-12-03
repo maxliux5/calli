@@ -1,19 +1,25 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent } from 'react';
 import type { AgentInfo, Api, ModelOption, OutgoingImage, Thread } from '../api';
+import { mergeReferences, type ContextReference } from '../context-references';
 import { MAX_IMAGES, prepareImage, type PreparedImage } from '../images';
+import { useReferencePaste } from '../reference-input';
+import { ReferenceChips } from './ContextReferences';
 import { DialogSurface } from './Dialog';
 import { Lightbox } from './Lightbox';
 import { Popover } from './Popover';
-import { AgentPicker, imagesBlocked, imagesNote, modelName } from './Pickers';
-import { AgentMark, IconArrowRight, IconCheck, IconChevron, IconClose, IconImage } from './icons';
+import { AgentPicker, effortsForModel, imagesBlocked, imagesNote, modelName, resolveModel } from './Pickers';
+import { EFFORT_LABELS } from '../permissions';
+import { AgentMark, IconArrowRight, IconCheck, IconChevron, IconClose, IconEffortGauge, IconImage } from './icons';
 import { t } from '../i18n';
 import './fork-subchat.css';
 
 export interface ForkChoice {
   agent: string;
   model: string | null;
+  effort: string | null;
   firstMessage: string;
   images: OutgoingImage[];
+  references: string[];
   worktree: boolean;
   lightweight: boolean;
   continueFromSource: boolean;
@@ -69,7 +75,10 @@ export function ForkSubchatDialog({
   const [models, setModels] = useState<ModelOption[] | null>(null);
   const [modelError, setModelError] = useState('');
   const [model, setModel] = useState<string | null>(thread.model ?? null);
+  const [effort, setEffort] = useState<string | null>(thread.effort ?? null);
   const [firstMessage, setFirstMessage] = useState('');
+  const [references, setReferences] = useState<ContextReference[]>([]);
+  const [refError, setRefError] = useState('');
   const [images, setImages] = useState<PreparedImage[]>([]);
   const [preparing, setPreparing] = useState(0);
   const [imageError, setImageError] = useState('');
@@ -80,20 +89,48 @@ export function ForkSubchatDialog({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
+  const modelRef = useRef(model);
+  modelRef.current = model;
+  const firstMessageRef = useRef(firstMessage);
+  firstMessageRef.current = firstMessage;
+  const referencesRef = useRef(references);
+  referencesRef.current = references;
   const imagesRef = useRef<PreparedImage[]>([]);
   imagesRef.current = images;
   const preparingRef = useRef(0);
   preparingRef.current = preparing;
 
+  const referencePaste = useReferencePaste(!api.demo ? api : undefined, `fork-dialog:${thread.id}`, {
+    text: firstMessage,
+    readText: () => firstMessageRef.current,
+    changeText: (next) => { firstMessageRef.current = next; setFirstMessage(next); setRefError(''); },
+    attach: (reference, _pointer, nextText) => {
+      const merged = mergeReferences(referencesRef.current, [reference]);
+      if (merged.length > 12) { setRefError(t('references.limit', 12)); return; }
+      referencesRef.current = merged;
+      setReferences(merged);
+      firstMessageRef.current = nextText;
+      setFirstMessage(nextText);
+      setRefError('');
+    },
+    onError: (msg) => setRefError(msg),
+  });
+
   const trimmedMsg = firstMessage.trim();
-  const hasContent = trimmedMsg.length > 0 || images.length > 0;
+  const hasContent = trimmedMsg.length > 0 || images.length > 0 || references.length > 0;
   const activeAgent = selectableAgents.find((a) => a.id === agent);
   const hasModelCatalog = activeAgent?.capabilities.modelCatalog !== false;
+  const agentEffortLevels = activeAgent?.capabilities.effortLevels ?? [];
+  const effortLevels = useMemo(
+    () => effortsForModel(models ?? [], model, agentEffortLevels),
+    [models, model, agentEffortLevels],
+  );
+  const effectiveEffort = effort && effortLevels.includes(effort) ? effort : null;
   const attachBlocked = activeAgent && !activeAgent.capabilities.images
     ? t('app.noImages', activeAgent.label)
     : imagesBlocked(models ?? [], model);
   const attachNote = imagesNote(models ?? [], model);
-  const submitDisabled = preparing > 0 || Boolean(images.length && attachBlocked);
+  const submitDisabled = preparing > 0 || referencePaste.pending > 0 || Boolean(images.length && attachBlocked);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -113,10 +150,19 @@ export function ForkSubchatDialog({
       .then((list) => {
         if (!alive) return;
         setModels(list);
-        setModel((cur) => {
-          if (cur && list.some((m) => m.id === cur)) return cur;
-          return null;
-        });
+        const cur = modelRef.current;
+        if (!cur) return;
+        if (list.some((m) => m.id === cur)) return;
+        const resolved = resolveModel(list, cur);
+        if (resolved) {
+          setModel(resolved.id);
+          if (resolved.id !== cur && cur.startsWith(`${resolved.id}-`)) {
+            const implied = cur.slice(resolved.id.length + 1);
+            setEffort((prev) => prev ?? implied);
+          }
+          return;
+        }
+        setModel(null);
       })
       .catch((e) => {
         if (alive) setModelError(e instanceof Error ? e.message : String(e));
@@ -126,9 +172,22 @@ export function ForkSubchatDialog({
     };
   }, [api, agent, hasModelCatalog]);
 
+  useEffect(() => {
+    if (!models) return;
+    setEffort((cur) => (cur && effortLevels.includes(cur) ? cur : null));
+  }, [models, effortLevels]);
+
   const pickAgent = (next: string) => {
     setAgent(next);
     setModel(next === thread.agent ? (thread.model ?? null) : null);
+    setEffort(next === thread.agent ? (thread.effort ?? null) : null);
+    setImageError('');
+  };
+
+  const pickModel = (next: string | null) => {
+    setModel(next);
+    const nextLevels = effortsForModel(models ?? [], next, agentEffortLevels);
+    setEffort((cur) => (cur && nextLevels.includes(cur) ? cur : null));
     setImageError('');
   };
 
@@ -203,14 +262,20 @@ export function ForkSubchatDialog({
 
   const submit = () => {
     if (submitDisabled) return;
+    if (referencePaste.isPending()) { setRefError(t('references.pending')); return; }
+    setRefError('');
+    const attached = referencesRef.current;
+    const finalHasContent = trimmedMsg.length > 0 || images.length > 0 || attached.length > 0;
     onConfirm({
       agent: isHandoff ? agent : thread.agent,
       model: hasModelCatalog ? model : null,
+      effort: effortLevels.length > 0 ? effectiveEffort : null,
       firstMessage: trimmedMsg,
       images: images.map(({ data, mimeType }) => ({ data, mimeType })),
+      references: attached.map((r) => r.id),
       worktree: worktreeAvailable && worktree,
       lightweight: isHandoff,
-      continueFromSource: isHandoff && !hasContent,
+      continueFromSource: isHandoff && !finalHasContent,
       forkKind: isHandoff ? 'handoff' : 'fork',
     });
   };
@@ -220,12 +285,13 @@ export function ForkSubchatDialog({
     : models
       ? modelName(models, model)
       : model ?? t('auto.modelDefault');
+  const currentEffortLabel = effectiveEffort ? (EFFORT_LABELS[effectiveEffort] ?? effectiveEffort) : t('pickers.default');
 
   const titleLabel = isHandoff ? t('actions.handoffContinue') : t('sidebar.fork');
   const primaryLabel = hasContent
     ? (isHandoff ? t('actions.handoffAndSend') : t('actions.forkAndSend'))
     : (isHandoff ? t('actions.handoffContinue') : t('actions.forkConfirm'));
-  const activeImageError = (images.length > 0 && attachBlocked) ? attachBlocked : imageError;
+  const activeError = (images.length > 0 && attachBlocked) ? attachBlocked : (imageError || refError);
 
   return (
     <>
@@ -278,6 +344,15 @@ export function ForkSubchatDialog({
               ))}
             </div>
           )}
+          <ReferenceChips
+            references={references}
+            onRemove={(id) => {
+              const next = referencesRef.current.filter((item) => item.id !== id);
+              referencesRef.current = next;
+              setReferences(next);
+              setRefError('');
+            }}
+          />
           <label className="fork-composer-field">
             <span className="sr-only">{t('actions.forkFirstMessageLabel')}</span>
             <textarea
@@ -285,7 +360,8 @@ export function ForkSubchatDialog({
               rows={2}
               value={firstMessage}
               placeholder={isHandoff ? t('actions.forkPlaceholder') : t('actions.forkFullPlaceholder')}
-              onChange={(e) => setFirstMessage(e.target.value)}
+              onChange={(e) => { setFirstMessage(e.target.value); if (refError) setRefError(''); }}
+              onPaste={(e) => { referencePaste.paste(e); }}
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
                   e.preventDefault();
@@ -324,8 +400,7 @@ export function ForkSubchatDialog({
                         role="menuitemradio"
                         aria-checked={model === null}
                         onClick={() => {
-                          setModel(null);
-                          setImageError('');
+                          pickModel(null);
                           close();
                         }}
                       >
@@ -344,8 +419,7 @@ export function ForkSubchatDialog({
                             role="menuitemradio"
                             aria-checked={model === m.id}
                             onClick={() => {
-                              setModel(m.id);
-                              setImageError('');
+                              pickModel(m.id);
                               close();
                             }}
                           >
@@ -361,6 +435,66 @@ export function ForkSubchatDialog({
                           {modelError}
                         </p>
                       )}
+                    </div>
+                  )}
+                </Popover>
+              </>
+            )}
+            {effortLevels.length > 0 && (
+              <>
+                <span className="fork-composer-sep" aria-hidden="true">·</span>
+                <Popover
+                  triggerClassName="context-btn fork-composer-effort"
+                  label={t('effort.label')}
+                  triggerLabel={`${t('effort.label')} · ${currentEffortLabel}`}
+                  triggerTitle={`${t('effort.label')} · ${currentEffortLabel}`}
+                  trigger={
+                    <>
+                      <IconEffortGauge
+                        size={14}
+                        level={effectiveEffort ? (effortLevels.indexOf(effectiveEffort) + 1) / effortLevels.length : null}
+                      />
+                      <span className="fork-card-effort-name">{currentEffortLabel}</span>
+                      <IconChevron size={12} open />
+                    </>
+                  }
+                >
+                  {(close) => (
+                    <div role="menu">
+                      <div className="pop-title">{t('effort.label')}</div>
+                      <button
+                        type="button"
+                        className="pop-item compact"
+                        role="menuitemradio"
+                        aria-checked={effectiveEffort === null}
+                        onClick={() => {
+                          setEffort(null);
+                          close();
+                        }}
+                      >
+                        <span className="pop-item-text">
+                          <span className="pop-item-label">{t('pickers.default')}</span>
+                        </span>
+                        <span className="pop-item-check">{effectiveEffort === null && <IconCheck size={15} />}</span>
+                      </button>
+                      {effortLevels.map((level) => (
+                        <button
+                          key={level}
+                          type="button"
+                          className="pop-item compact"
+                          role="menuitemradio"
+                          aria-checked={effectiveEffort === level}
+                          onClick={() => {
+                            setEffort(level);
+                            close();
+                          }}
+                        >
+                          <span className="pop-item-text">
+                            <span className="pop-item-label">{EFFORT_LABELS[level] ?? level}</span>
+                          </span>
+                          <span className="pop-item-check">{effectiveEffort === level && <IconCheck size={15} />}</span>
+                        </button>
+                      ))}
                     </div>
                   )}
                 </Popover>
@@ -391,8 +525,8 @@ export function ForkSubchatDialog({
           </div>
         </div>
 
-        {activeImageError ? (
-          <p className="panel-error fork-image-note" role="alert">{activeImageError}</p>
+        {activeError ? (
+          <p className="panel-error fork-image-note" role="alert">{activeError}</p>
         ) : images.length > 0 && attachNote ? (
           <p className="fork-image-hint" role="status">{attachNote}</p>
         ) : null}

@@ -515,13 +515,14 @@ export function useThreadActions(deps: Deps) {
           mode={mode}
           worktreeAvailable={worktreeAvailable}
           worktreeBranch={worktreeBranch}
-          onConfirm={({ agent, model, firstMessage, images, worktree, lightweight, continueFromSource, forkKind }) => {
+          onConfirm={({ agent, model, effort, firstMessage, images, references, worktree, lightweight, continueFromSource, forkKind }) => {
             close();
             onBusy({ threadId: thread.id, message: worktree ? t('actions.forkingWorktree') : t('actions.forking') });
             void api
               .forkThread(thread.id, {
                 agent,
                 model,
+                effort,
                 worktree,
                 grouped: true,
                 lightweight,
@@ -529,6 +530,7 @@ export function useThreadActions(deps: Deps) {
                 forkKind,
                 firstMessage: firstMessage || undefined,
                 images: images.length ? images : undefined,
+                references: references.length ? references : undefined,
               })
               .then((copy) => onThreadOpen(copy))
               .catch((e) => onError(e))
