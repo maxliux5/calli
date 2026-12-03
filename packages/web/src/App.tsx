@@ -3711,7 +3711,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           quoteText={sideAsk.text}
           sourceTitle={(sideAsk.source ?? selected)?.title ?? null}
           sourceThreadId={(sideAsk.source ?? selected)?.id ?? null}
-          forkSourceId={sideAsk.source ? (capsOf(sideAsk.source.agent)?.fork && !forkBlocked(sideAsk.source) ? sideAsk.source.id : null) : selected && activeCaps?.fork && !forkBlocked(selected) ? selected.id : null}
+          forkSourceId={(() => { const s = sideAsk.source ?? selected; const c = s ? capsOf(s.agent) : undefined; return s && c?.fork && !forkBlocked(s) && (s.status !== 'running' || c.forkAt) ? s.id : null; })()}
           attachBlocked={sideAgentInfo?.capabilities.images === false ? t('app.noImages', agentLabel(sideAgent)) : null}
           onClose={() => setSideAsk(null)}
           onError={handleError}
