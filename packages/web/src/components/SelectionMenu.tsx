@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type T
 import { copyText } from '../clipboard';
 import { useIsTouch } from '../hooks';
 import { IconArrowUp, IconCopy, IconQuote, IconSideChat } from './icons';
+import { isImeComposing } from './Composer';
 import { t } from '../i18n';
 import type { NoteSource } from '../timeline';
 
@@ -94,6 +95,8 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
   // held here until the note is added or dropped.
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState('');
+  // 跟踪原生 IME 组合态，配合 isImeComposing 防止输入法回车确认时误提交或误关弹窗。
+  const composingRef = useRef(false);
   const commentingRef = useRef(false);
   commentingRef.current = commenting;
   const pickRef = useRef<{ file?: string; body: boolean } | null>(null);
@@ -219,6 +222,7 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
   }, [commenting]);
 
   const close = () => {
+    composingRef.current = false;
     setCommenting(false);
     setComment('');
     setPos(null);
@@ -276,8 +280,12 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
           placeholder={t('selection.commentPlaceholder')}
           aria-label={t('selection.commentLabel')}
           onChange={(e) => setComment(e.target.value)}
+          onCompositionStart={() => { composingRef.current = true; }}
+          onCompositionEnd={() => { composingRef.current = false; }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            // 输入法组字中或 Safari 在 compositionend 后派发的 keyCode=229 回车都应交给输入法处理，不触发提交/关闭。
+            if (composingRef.current || isImeComposing(e)) return;
+            if (e.key === 'Enter') {
               e.preventDefault();
               sendNote(comment);
             } else if (e.key === 'Escape') {
