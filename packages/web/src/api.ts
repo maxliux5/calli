@@ -2070,6 +2070,11 @@ export class Api {
     return this.request('PATCH', `/api/agents/${encodeURIComponent(id)}`, patch);
   }
 
+  /** Saves one global permission default, validated against the agent where it was selected. */
+  savePermissionDefault(id: string, permissionMode: string): Promise<{ permissionMode: string }> {
+    return this.request('PUT', `/api/agents/${encodeURIComponent(id)}/default-permission`, { permissionMode });
+  }
+
   /** Whether the experimental bridge would run on this install right now, and why not. */
   agentStreamBridge(id: string): Promise<{ compatible: boolean; reason?: string }> {
     return this.request('GET', `/api/agents/${encodeURIComponent(id)}/stream-bridge`);

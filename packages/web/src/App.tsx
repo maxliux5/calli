@@ -2428,6 +2428,29 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const effort = selected ? selected.effort : draftEffort;
   const speed = selected ? selected.speed ?? null : draftSpeed;
 
+  const acceptPermissionDefault = (mode: string) => {
+    // The daemon stores one preference. Reflect it immediately on every compatible agent; agents
+    // that do not offer this level keep their own safe default.
+    setAgents((prev) => prev.map((item) => item.capabilities.permissionModes.includes(mode)
+      ? { ...item, capabilities: { ...item.capabilities, defaultPermissionMode: mode } }
+      : item));
+    const draftCaps = capsOf(draftAgent);
+    if (draftCaps?.permissionModes.includes(mode)) setDraftPermission(mode);
+  };
+
+  const changeDraftPermission = (mode: string) => {
+    const agent = draftAgent;
+    const before = draftPermission;
+    setDraftPermission(mode);
+    if (!agent || api.demo) return;
+    void api.savePermissionDefault(agent, mode)
+      .then((saved) => acceptPermissionDefault(saved.permissionMode))
+      .catch((error) => {
+        setDraftPermission((current) => current === mode ? before : current);
+        handleError(error);
+      });
+  };
+
   const updateSelected = (patch: { speed?: string | null; permissionMode?: string; model?: string | null; effort?: string | null }) => {
     if (!selected || isOptimisticThreadId(selected.id)) return;
     // Shown at once: a control that waits for the round trip snaps back to the old value first.
@@ -2685,7 +2708,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       value={permission}
       canAsk={activeCaps?.approvals ?? true}
       openSignal={permissionSignal}
-      onChange={(m) => (selected ? updateSelected({ permissionMode: m }) : setDraftPermission(m))}
+      onChange={(m) => (selected ? updateSelected({ permissionMode: m }) : changeDraftPermission(m))}
     />
   </>);
 

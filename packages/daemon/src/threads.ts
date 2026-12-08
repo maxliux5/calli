@@ -87,6 +87,9 @@ const WORKTREE_REFUSALS = {
   outside_workdirs: 'the repository is outside the allowed workdirs, so a worktree in it would be too',
 } as const;
 
+/** One daemon-side preference shared by every agent that supports the chosen permission level. */
+const PERMISSION_DEFAULT_KEY = 'permission.default';
+
 /** General preferences are shared by every browser connected to this daemon. */
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
 
@@ -584,6 +587,7 @@ export class ThreadManager {
       // The key is the instance id: a second account of the same CLI must not report the
       // adapter's own name, or the picker could not tell the two apart.
       const m = meta.get(id);
+      const defaultPermissionMode = this.permissionDefault(id);
       out.push({
         id,
         label: a.label,
@@ -594,11 +598,30 @@ export class ThreadManager {
         available: await a.available(),
         ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
         ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),
-        capabilities: { ...a.capabilities, prewarm: a.prewarm === true },
+        capabilities: { ...a.capabilities, prewarm: a.prewarm === true, ...(defaultPermissionMode ? { defaultPermissionMode } : {}) },
         ...(a.capabilities.streamBridge ? { streamBridgeEnabled: a.streamBridgeEnabled ?? false } : {}),
       });
     }
     return out;
+  }
+
+  /** The global remembered level when this agent supports it, otherwise its adapter default. */
+  private permissionDefault(agent: string): PermissionMode | undefined {
+    const adapter = this.adapters.get(agent);
+    if (!adapter?.capabilities.permissionModes.length) return undefined;
+    const remembered = this.store.hubSetting<unknown>(PERMISSION_DEFAULT_KEY, null);
+    if (typeof remembered === 'string' && adapter.capabilities.permissionModes.includes(remembered as PermissionMode)) {
+      return remembered as PermissionMode;
+    }
+    const own = adapter.capabilities.defaultPermissionMode;
+    return own && adapter.capabilities.permissionModes.includes(own) ? own : undefined;
+  }
+
+  /** Validates against the agent being changed, then shares that choice with every compatible agent. */
+  rememberPermissionDefault(agent: string, value: unknown): PermissionMode {
+    const mode = this.validatePermissionMode(agent, value);
+    this.store.saveHubSetting(PERMISSION_DEFAULT_KEY, mode);
+    return mode;
   }
 
   /** Invalidate only metadata; running turns keep their existing adapter until they finish. */
@@ -2623,11 +2646,11 @@ export class ThreadManager {
   }
 
   /** Checks a permission level against what the thread's agent supports. */
-  private validatePermissionMode(agent: string, mode: string): PermissionMode {
+  private validatePermissionMode(agent: string, mode: unknown): PermissionMode {
     const adapter = this.adapters.get(agent);
     const supported = adapter?.capabilities.permissionModes ?? [];
     if (supported.length === 0) throw new HttpError(400, `${agent} has no permission modes`);
-    if (!(PERMISSION_MODES as readonly string[]).includes(mode) || !supported.includes(mode as PermissionMode)) {
+    if (typeof mode !== 'string' || !(PERMISSION_MODES as readonly string[]).includes(mode) || !supported.includes(mode as PermissionMode)) {
       throw new HttpError(400, `unsupported permission mode for ${agent}: ${mode}`);
     }
     return mode as PermissionMode;
@@ -2934,7 +2957,7 @@ export class ThreadManager {
     const adapter = this.adapters.get(input.agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${input.agent}`);
     const permissionMode = adapter.capabilities.permissionModes.length === 0 ? 'auto_edit'
-      : this.validatePermissionMode(input.agent, input.permissionMode ?? adapter.capabilities.defaultPermissionMode ?? 'auto_edit');
+      : this.validatePermissionMode(input.agent, input.permissionMode ?? this.permissionDefault(input.agent) ?? 'auto_edit');
     const workMode = this.validateWorkMode(input.agent, input.workMode ?? 'execute');
     const model = input.model ? await this.validateModel(input.agent, input.model) : null;
     const effort = input.effort ? await this.validateEffort(input.agent, model, input.effort) : null;
