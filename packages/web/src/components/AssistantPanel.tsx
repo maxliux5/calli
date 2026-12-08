@@ -724,7 +724,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
       </>}
 
       {waiting[0] && <ActionSheet key={waiting[0].item.key} target={waiting[0]} index={1} total={waiting.length}
-        roots={thread ? [thread.cwd, thread.cwdReal] : []}
+        roots={thread ? [thread.cwd, thread.cwdReal] : []} api={api} agents={agents}
         onAnswer={async (id, answer) => { if (threadId) { await api.answerInput(id, answer); await api.thread(threadId).then(setThread).catch(() => undefined); } }}
         onDecide={async (id, option) => { if (threadId) await api.decide(id, option === null ? { cancel: true } : { optionId: option }); }}
         onRejectPlan={() => { if (threadId) onOpenThread(threadId); }} onSkipPlan={() => { if (threadId) onOpenThread(threadId); }} />}

@@ -130,7 +130,7 @@ export class BorrowingService {
     return this.browser;
   }
 
-  async command(owner: string, raw: unknown): Promise<unknown> {
+  async command(owner: string, raw: unknown, signal?: AbortSignal): Promise<unknown> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, 'command must be an object');
     const input = raw as Record<string, unknown>;
     switch (input.op) {
@@ -145,7 +145,7 @@ export class BorrowingService {
       case 'related.takeover':
       case 'related.stop':
       case 'related.watch':
-      case 'related.finish': return this.manager.references.command(owner, input);
+      case 'related.finish': return this.manager.references.command(owner, input, signal);
       case 'signals.show': {
         if (owner === 'operator') throw new HttpError(403, 'signals require thread-scoped credentials');
         return this.scopedSignal(owner, signalArchiveKey(input.key));

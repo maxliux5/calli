@@ -270,7 +270,7 @@ export class ContextReferences {
   }
 
   /** Dynamic permission checks share exactly the route shown by the handover outline. */
-  async command(owner: string, input: Record<string, unknown>) {
+  async command(owner: string, input: Record<string, unknown>, signal?: AbortSignal) {
     if (owner === 'operator') throw new HttpError(403, 'history requires thread-scoped credentials');
     this.manager.getThread(owner);
     const chain = this.manager.handoverChain({ id: owner });
@@ -280,7 +280,7 @@ export class ContextReferences {
     if (input.op === 'related') return this.manager.topicSupervision.enrichRelated(owner, this.related(owner, chain));
     if (input.op === 'related.answer') return this.manager.topicSupervision.answer(owner, input);
     if (input.op === 'related.say') return this.manager.topicSupervision.say(owner, input);
-    if (input.op === 'related.spawn') return this.manager.topicSupervision.spawn(owner, input);
+    if (input.op === 'related.spawn') return this.manager.topicSupervision.spawn(owner, input, signal);
     if (input.op === 'related.takeover') return this.manager.topicSupervision.takeover(owner, input);
     if (input.op === 'related.stop') return this.manager.topicSupervision.stop(owner, input);
     if (input.op === 'related.watch') return this.manager.topicSupervision.watch(owner, input);

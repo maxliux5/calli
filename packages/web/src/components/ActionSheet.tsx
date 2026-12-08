@@ -1,9 +1,10 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { t } from '../i18n';
-import type { UserInputAnswer, UserQuestion } from '../api';
+import type { AgentInfo, Api, UserInputAnswer, UserQuestion } from '../api';
 import { shortenPaths } from '../paths';
 import type { Item } from '../timeline';
 import { approvalContent } from '../approval';
+import { DispatchSheet } from './DispatchSheet';
 import { DiffView, optionLabel, Stats } from './ThreadView';
 import { IconArrowLeft, IconArrowUp, IconCheck, IconChevron, IconEdit } from './icons';
 
@@ -21,6 +22,9 @@ interface Props {
   total: number;
   /** Every spelling of the thread's directory, so paths can be shown relative to it. */
   roots: string[];
+  /** Supplied by full app surfaces so inline dispatch prompts can browse agents and live models. */
+  api?: Api;
+  agents?: readonly AgentInfo[];
   onAnswer: (id: string, answer: UserInputAnswer) => Promise<void> | void;
   onDecide: (approvalId: string, optionId: string | null) => Promise<void> | void;
   /** Goes ahead with the plan: sends the go-ahead message, in execute mode. Missing while a turn runs. */
@@ -491,7 +495,22 @@ function ApprovalSheet({ item, roots, onDecide }: { item: Extract<Item, { kind: 
  */
 export function ActionSheet(props: Props) {
   const { target } = props;
-  if (target.kind === 'question') return <QuestionSheet item={target.item} index={props.index} total={props.total} onAnswer={props.onAnswer} />;
+  if (target.kind === 'question') {
+    if (target.item.dispatch && props.api && props.agents?.length) {
+      return (
+        <DispatchSheet
+          item={target.item}
+          dispatch={target.item.dispatch}
+          api={props.api}
+          agents={props.agents}
+          index={props.index}
+          total={props.total}
+          onAnswer={props.onAnswer}
+        />
+      );
+    }
+    return <QuestionSheet item={target.item} index={props.index} total={props.total} onAnswer={props.onAnswer} />;
+  }
   if (target.kind === 'plan-approval') return <PlanApprovalSheet item={target.item} onAnswer={props.onAnswer} />;
   if (target.kind === 'hub-plan') return <HubPlanSheet onExecutePlan={props.onExecutePlan} onRejectPlan={props.onRejectPlan} onSkipPlan={props.onSkipPlan} />;
   return <ApprovalSheet item={target.item} roots={props.roots} onDecide={props.onDecide} />;

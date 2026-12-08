@@ -1,10 +1,26 @@
-import type { ApprovalRequest, UserInputRequest } from './adapters/types.js';
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { isAbsolute, relative, resolve } from 'node:path';
+import type { ApprovalRequest, DispatchPromptData, PermissionMode, UserInputRequest } from './adapters/types.js';
 import { HttpError } from './errors.js';
 import type { StoredEvent, SupervisorAttribution } from './events.js';
 import { turnAnswer } from './coordination.js';
+import {
+  DISPATCH_DEFAULTS_KEY,
+  normalizeDispatchPermission,
+  parseDispatchPermission,
+  patchDispatchDefaults,
+  readDispatchDefaults,
+  rememberDispatchDefault,
+  resolveDispatchPolicy,
+  type DispatchDefault,
+  type DispatchDefaultsPatch,
+  type DispatchDefaultsSettings,
+  type DispatchPermissionMode,
+} from './dispatch-defaults.js';
 import { parseProgress, type ProgressReport } from './progress-report.js';
 import type { Store } from './store.js';
-import type { RelatedThreadItem, RelatedThreadListing, ThreadManager } from './threads.js';
+import type { AgentInfo, RelatedThreadItem, RelatedThreadListing, ThreadManager } from './threads.js';
 
 export interface PendingQuestionOptionView {
   value: string;
@@ -99,7 +115,7 @@ const clip = (text: string, max: number) => {
 };
 
 const RECOMMENDED_RE = /(?<!不|非|勿)推荐|\brecommended\b/i;
-const NEGATION_RE = /(?:^|[\s，,。：:（(])(?:don'?t|do not|never|skip|cancel|decline|refuse|no\b|不要|别|暂不|取消|拒绝|跳过|放弃|不(?:删除|删|推|发|合并|部署|付|买|覆盖))/i;
+const OPTION_DECLINE_PREFIX_RE = /^\s*(?:don'?t|do not|never|skip|cancel|decline|refuse|no\b|不要|别|暂不|取消|拒绝|跳过|放弃|否\b|不(?:删除|删|推|发|合并|部署|付|买|覆盖))/i;
 
 const REDLINE_RULES: Array<{ category: string; label: string; pattern: RegExp }> = [
   {
@@ -110,22 +126,27 @@ const REDLINE_RULES: Array<{ category: string; label: string; pattern: RegExp }>
   {
     category: 'deletion',
     label: '删除或覆盖数据',
-    pattern: /(?:\brm\s+-[a-z]*[rf][a-z]*\b|\brmdir\b|\bdrop\s+(?:table|database)\b|\bdelete\s+from\b|\btruncate\s+table\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\bshred\b|删除(?:数据|库|表|目录|文件|分支)|清空(?:数据|库|表)|覆盖(?:线上|生产|数据))/i,
+    pattern: /(?:\brm\s+|\brmdir\b|\bunlink\b|\bdrop\s+(?:table|database)\b|\bdelete\s+from\b|\btruncate\s+table\b|\bgit\b(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+(?:reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D)\b|\bshred\b|删除[^\n，,。；;]{0,6}(?:数据|库|表|目录|文件|分支)|清空[^\n，,。；;]{0,4}(?:数据|库|表)|覆盖[^\n，,。；;]{0,4}(?:线上|生产|数据))/i,
   },
   {
     category: 'remote_publish',
     label: '推送远端、合并或发布上线',
-    pattern: /(?:\bgit\s+push\b|\bforce[- ]?push\b|\bgh\s+pr\s+merge\b|\bnpm\s+publish\b|\bdeploy\b|\bproduction\s+release\b|推(?:送|到)?远端|强推|合入\s*main|合并\s*(?:PR|MR)|发布到?(?:线上|生产)|上线部署)/i,
+    pattern: /(?:\bgit\b(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+push\b|\bforce[- ]?push\b|\bgh\s+pr\s+merge\b|\bnpm\s+publish\b|\bdeploy\b|\bproduction\s+release\b|\bkubectl\s+(?:apply|delete|patch)\b|\bterraform\s+(?:apply|destroy)\b|\bdocker\s+(?:push|rm|rmi)\b|推(?:送|到)?远端|强推|合入\s*main|合并\s*(?:PR|MR)|发布到?(?:线上|生产)|上线部署)/i,
   },
   {
     category: 'outward_message',
     label: '以用户名义对外发送消息',
-    pattern: /(?:\blark[-_ ]?send\b|\bmail_send\b|\bsend[-_ ]?(?:message|email|mail)\b|\bmessage_send\b|对外发(?:送|消息)|给(?:别人|同事|老板|客户|用户)发(?:飞书|消息|邮件)|发(?:飞书|消息|邮件)(?:消息)?(?:给|通知)|群发|发给(?:别人|同事|老板|客户))/i,
+    pattern: /(?:\blark[-_ ]?send\b|\blark-cli\b[\s\S]*\b(?:send|reply|forward)\b|\bmail_send\b|\bsend[-_ ]?(?:message|email|mail)\b|\bmessage_send\b|\bgh\s+(?:pr|issue)\s+(?:create|comment)\b|\b(?:curl|wget)\b[\s\S]*\s(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s)|对外发(?:送|消息)|给(?:别人|同事|老板|客户|用户)发(?:飞书|消息|邮件)|发(?:飞书|消息|邮件)(?:消息)?(?:给|通知)|群发|发给(?:别人|同事|老板|客户))/i,
   },
   {
     category: 'payment',
     label: '付款或产生费用',
-    pattern: /(?:\bpayment\b|\bpurchase\b|\bcheckout\b|\bbilling\b|\bcharge\b|付款|支付|付费|购买|扣费|花钱|下单)/i,
+    pattern: /(?:\bpayment\b|\bpurchase\b|(?<!\bgit\s+)\bcheckout\b|\bbilling\b|\bcharge\b|付款|支付|付费|购买|扣费|花钱|下单)/i,
+  },
+  {
+    category: 'process_or_remote',
+    label: '远程执行或终止系统进程',
+    pattern: /(?:\b(?:ssh|scp|rsync)\s+|\bkill\s+-9\b|\bpkill\b|\bsystemctl\s+(?:stop|restart|disable)\b)/i,
   },
 ];
 
@@ -138,21 +159,58 @@ const LOCAL_FILE_EDIT_TOOLS = new Set([
   'write_file',
   'edit_file',
   'create_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
 ]);
+
+const LOCAL_READ_TOOLS = new Set([
+  'read',
+  'read_file',
+  'view_file',
+  'glob',
+  'grep',
+  'grep_search',
+  'find_by_name',
+  'list_dir',
+  'ls',
+  'search',
+  'web_search',
+  'search_web',
+]);
+
+const SHELL_TOOLS = new Set([
+  'bash',
+  'shell',
+  'run_command',
+  'exec',
+  'execute',
+  'terminal',
+  'command',
+]);
+
+const SENSITIVE_PATH_RE = /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh|\.npmrc|\.netrc|\.gitconfig|\.bashrc|\.zshrc|\.profile|\.bash_profile)(?:\/|$)|^\/(?:etc|root|boot|sys|proc)(?:\/|$)/i;
 
 /** Detects whether a choice explicitly carries a recommendation marker. */
 export function isRecommendedOption(option: { label: string; description?: string }): boolean {
   return RECOMMENDED_RE.test(option.label) || (typeof option.description === 'string' && RECOMMENDED_RE.test(option.description));
 }
 
-/** Checks text for red-line actions while exempting clear declining choices like "不要删除" / "Don't push". */
-export function classifyTextRedline(text: string): { category: string; label: string } | null {
+/** Checks command or tool text for red-line actions with zero negation exemptions. */
+export function classifyCommandRedline(text: string): { category: string; label: string } | null {
   const trimmed = text.trim();
-  if (!trimmed || NEGATION_RE.test(trimmed)) return null;
+  if (!trimmed) return null;
   for (const rule of REDLINE_RULES) {
     if (rule.pattern.test(trimmed)) return { category: rule.category, label: rule.label };
   }
   return null;
+}
+
+/** Checks choice text for red-line actions while exempting leading declining options like "不要删除" / "Don't push". */
+export function classifyTextRedline(text: string): { category: string; label: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed || OPTION_DECLINE_PREFIX_RE.test(trimmed)) return null;
+  return classifyCommandRedline(trimmed);
 }
 
 /** Extracts the shell command string from an approval request's toolCall payload, if any. */
@@ -160,32 +218,110 @@ export function approvalCommandOf(toolCall?: Record<string, unknown>): string | 
   const raw = toolCall?.rawInput as Record<string, unknown> | undefined;
   if (typeof raw?.command === 'string' && raw.command.trim()) return raw.command.trim();
   if (typeof raw?.cmd === 'string' && raw.cmd.trim()) return raw.cmd.trim();
+  if (typeof raw?.CommandLine === 'string' && raw.CommandLine.trim()) return raw.CommandLine.trim();
+  if (typeof raw?.command_line === 'string' && raw.command_line.trim()) return raw.command_line.trim();
+  if (typeof toolCall?.command === 'string' && toolCall.command.trim()) return toolCall.command.trim();
   return null;
+}
+
+function collectStrings(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || out.length >= 32 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed) out.push(trimmed.slice(0, 4000));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value as Record<string, unknown>)) {
+      collectStrings(item, out, depth + 1);
+    }
+  }
+}
+
+function extractEditedPaths(toolCall: Record<string, unknown>): string[] {
+  const raw = (toolCall.rawInput ?? {}) as Record<string, unknown>;
+  const paths: string[] = [];
+  for (const key of ['path', 'file_path', 'filePath', 'Path', 'TargetFile', 'file', 'File']) {
+    const v = raw[key];
+    if (typeof v === 'string' && v.trim()) paths.push(v.trim());
+  }
+  if (Array.isArray(toolCall.changes)) {
+    for (const change of toolCall.changes) {
+      if (change && typeof change === 'object' && typeof (change as Record<string, unknown>).path === 'string') {
+        const p = String((change as Record<string, unknown>).path).trim();
+        if (p) paths.push(p);
+      }
+    }
+  }
+  return paths;
+}
+
+function checkEditedPathsRisk(paths: string[], cwd?: string): { risk: 'safe' | 'redline'; reason?: string } {
+  const base = cwd ? resolve(cwd) : null;
+  for (const rawPath of paths) {
+    const expanded = rawPath === '~' ? homedir() : rawPath.startsWith('~/') ? resolve(homedir(), rawPath.slice(2)) : rawPath;
+    const normalized = expanded.replace(/\\/g, '/');
+    const resolved = base ? resolve(base, expanded) : (isAbsolute(expanded) ? resolve(expanded) : normalized);
+    const checkTarget = resolved.replace(/\\/g, '/');
+    if (SENSITIVE_PATH_RE.test(normalized) || SENSITIVE_PATH_RE.test(checkTarget)) {
+      return { risk: 'redline', reason: '修改敏感系统或凭据文件' };
+    }
+    if (base) {
+      const rel = relative(base, resolved);
+      if (rel.startsWith('..') || isAbsolute(rel)) {
+        return { risk: 'redline', reason: '修改工作区外的文件' };
+      }
+    }
+  }
+  return { risk: 'safe' };
+}
+
+/** Selects the safest single-use approval option; never picks `allow_always`. */
+export function pickSingleUseAllowOption(
+  options: ReadonlyArray<{ optionId: string; name: string; kind: string }>,
+): { optionId: string; name: string; kind: string } | undefined {
+  const once = options.find((o) => o.kind === 'allow_once');
+  if (once) return once;
+  if (options.some((o) => o.kind === 'allow_always')) return undefined;
+  return options.find(
+    (o) => o.kind !== 'reject_once' && o.kind !== 'reject_always' && /^(?:allow|accept)(?!.*always)/i.test(o.optionId),
+  );
 }
 
 /**
  * Classifies whether approving a native permission request crosses a red-line boundary.
- * Local file-edit tools inspect only their title/path (never edited file contents) so editing
- * documentation or code that mentions `git push` is not falsely blocked.
+ * Commands and tool inputs never get negation-word exemptions. Local file-edit tools skip
+ * inspecting file contents so editing docs mentioning `git push` is not falsely blocked, while
+ * still checking target file paths against sensitive locations and the branch workspace.
  */
-export function classifyApprovalRisk(approval: { title: string; toolCall?: Record<string, unknown> }): { risk: 'safe' | 'redline'; reason?: string } {
+export function classifyApprovalRisk(
+  approval: { title: string; toolCall?: Record<string, unknown> },
+  opts: { cwd?: string } = {},
+): { risk: 'safe' | 'redline'; reason?: string } {
   const tc = approval.toolCall ?? {};
   const toolName = String(tc.name ?? tc.toolName ?? tc.title ?? '').trim().toLowerCase();
   const kind = String(tc.kind ?? '').trim().toLowerCase();
   const command = approvalCommandOf(tc);
+  const raw = (tc.rawInput ?? {}) as Record<string, unknown>;
 
-  if (kind === 'edit' || LOCAL_FILE_EDIT_TOOLS.has(toolName)) {
-    const titleHit = classifyTextRedline(approval.title);
-    return titleHit ? { risk: 'redline', reason: titleHit.label } : { risk: 'safe' };
+  if (kind === 'edit' || kind === 'filechange' || LOCAL_FILE_EDIT_TOOLS.has(toolName)) {
+    const titleHit = classifyCommandRedline(approval.title);
+    if (titleHit) return { risk: 'redline', reason: titleHit.label };
+    return checkEditedPathsRisk(extractEditedPaths(tc), opts.cwd);
   }
 
-  const parts = [approval.title, command ?? '', toolName].filter(Boolean);
+  const rawStrings: string[] = [];
+  collectStrings(raw, rawStrings);
+  const parts = [approval.title, command ?? '', toolName, ...rawStrings].filter(Boolean);
   for (const part of parts) {
-    const hit = classifyTextRedline(part);
+    const hit = classifyCommandRedline(part);
     if (hit) return { risk: 'redline', reason: hit.label };
   }
 
-  const raw = (tc.rawInput ?? {}) as Record<string, unknown>;
   const hasSecretKey = Object.keys(raw).some((k) => /(?:password|secret|token|api[_-]?key|private[_-]?key)/i.test(k));
   if (hasSecretKey) return { risk: 'redline', reason: '涉及密钥或敏感凭据' };
 
@@ -196,20 +332,49 @@ export function classifyApprovalRisk(approval: { title: string; toolCall?: Recor
   return { risk: 'safe' };
 }
 
+/**
+ * Returns whether the daemon may auto-approve a permission request without waking the owner LLM.
+ * Unknown external/MCP tools stay pending so the main conversation agent reviews them against the goal.
+ */
+export function isDaemonAutoApprovable(
+  approval: { title: string; options: ReadonlyArray<{ optionId: string; name: string; kind: string }>; toolCall?: Record<string, unknown> },
+  opts: { cwd?: string } = {},
+): boolean {
+  if (!pickSingleUseAllowOption(approval.options)) return false;
+  if (classifyApprovalRisk(approval, opts).risk !== 'safe') return false;
+  const tc = approval.toolCall ?? {};
+  const toolName = String(tc.name ?? tc.toolName ?? tc.title ?? '').trim().toLowerCase();
+  const kind = String(tc.kind ?? '').trim().toLowerCase();
+  if (['read', 'search', 'edit', 'filechange', 'command', 'execute'].includes(kind)) return true;
+  if (LOCAL_FILE_EDIT_TOOLS.has(toolName) || LOCAL_READ_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName)) return true;
+  if (approvalCommandOf(tc) !== null) return true;
+  return false;
+}
+
 /** Resolves recommended answers for every question on a pending input/plan prompt. */
 export function pickRecommendedAnswers(
   request: UserInputRequest,
 ): { answers: Record<string, string[]>; summary: string[] } | { error: string; redline?: boolean } {
+  if (request.id?.startsWith('dispatch-')) {
+    return { error: '派发选择卡需由用户确认，不能自动代答' };
+  }
   const answers: Record<string, string[]> = {};
   const summary: string[] = [];
+  let answeredCount = 0;
 
   for (const q of request.questions) {
     const recommended = q.options.filter((opt) => isRecommendedOption(opt));
     let picked = q.multiple ? recommended : recommended.slice(0, 1);
 
+    // Agents commonly append an optional free-text "other" question after every choice. Leaving
+    // it blank is valid; it must not block all the required recommended answers.
+    if (!picked.length && q.required === false) {
+      answers[q.id] = [];
+      continue;
+    }
     if (!picked.length && request.kind === 'plan' && q.options.length > 0) {
       const first = q.options[0];
-      if (!NEGATION_RE.test(first.label)) picked = [first];
+      if (!OPTION_DECLINE_PREFIX_RE.test(first.label)) picked = [first];
     }
     if (!picked.length && q.options.length === 1 && q.required !== false) {
       picked = [q.options[0]];
@@ -222,7 +387,7 @@ export function pickRecommendedAnswers(
 
     for (const opt of picked) {
       const hit = classifyTextRedline(`${opt.label} ${opt.description ?? ''}`) ?? (
-        !NEGATION_RE.test(opt.label) ? classifyTextRedline(q.question) : null
+        !OPTION_DECLINE_PREFIX_RE.test(opt.label) ? classifyTextRedline(q.question) : null
       );
       if (hit) {
         return {
@@ -232,8 +397,13 @@ export function pickRecommendedAnswers(
       }
     }
 
+    answeredCount++;
     answers[q.id] = picked.map((o) => o.value);
     summary.push(`${q.header || clip(q.question, 40)}：${picked.map((o) => o.label).join(' · ')}`);
+  }
+
+  if (answeredCount === 0) {
+    return { error: '没有可自动代答的推荐项，请由主对话或用户决定' };
   }
 
   return { answers, summary };
@@ -247,6 +417,7 @@ export function pickRecommendedAnswers(
 export class TopicSupervision {
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly coalesceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly fastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly checking = new Set<string>();
   private unsubscribe: (() => void) | null = null;
   private closed = false;
@@ -274,6 +445,68 @@ export class TopicSupervision {
     this.timer = null;
     for (const t of this.coalesceTimers.values()) clearTimeout(t);
     this.coalesceTimers.clear();
+    for (const t of this.fastTimers.values()) clearTimeout(t);
+    this.fastTimers.clear();
+  }
+
+  /** Reads the persisted task-dispatch and auto-approval defaults. */
+  dispatchSettings(): DispatchDefaultsSettings {
+    return readDispatchDefaults(this.store.hubSetting<unknown>(DISPATCH_DEFAULTS_KEY, null));
+  }
+
+  private async normalizeDispatchChoice(
+    entry: DispatchDefault,
+    agents: AgentInfo[],
+  ): Promise<DispatchDefault> {
+    const info = agents.find((a) => a.id === entry.agent);
+    if (!info) throw new HttpError(400, `unknown agent: ${entry.agent}`);
+    const permissionMode = entry.permissionMode
+      ? normalizeDispatchPermission(
+          entry.permissionMode,
+          info.capabilities.permissionModes,
+          info.capabilities.defaultPermissionMode,
+        )
+      : null;
+    return { ...entry, permissionMode };
+  }
+
+  /** Replaces the task-dispatch defaults (used by PUT /api/dispatch-settings). */
+  async saveDispatchSettings(raw: unknown): Promise<DispatchDefaultsSettings> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, 'invalid dispatch settings');
+    const parsed = readDispatchDefaults(raw);
+    const agents = await this.manager.listAgents();
+    const global = parsed.global ? await this.normalizeDispatchChoice(parsed.global, agents) : null;
+    const threads: Record<string, DispatchDefault> = {};
+    for (const [tid, entry] of Object.entries(parsed.threads)) {
+      if (agents.some((a) => a.id === entry.agent)) {
+        threads[tid] = await this.normalizeDispatchChoice(entry, agents);
+      }
+    }
+    const next: DispatchDefaultsSettings = {
+      threads,
+      global,
+      autoDispatch: parsed.autoDispatch,
+      autoApprove: parsed.autoApprove,
+    };
+    this.store.saveHubSetting(DISPATCH_DEFAULTS_KEY, next);
+    return next;
+  }
+
+  /** Incrementally updates task-dispatch defaults (used by PATCH /api/dispatch-settings). */
+  async patchDispatchSettings(raw: unknown): Promise<DispatchDefaultsSettings> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, 'invalid dispatch settings patch');
+    const patch = raw as DispatchDefaultsPatch;
+    const current = this.dispatchSettings();
+    const next = patchDispatchDefaults(current, patch);
+    const agents = await this.manager.listAgents();
+    if (patch.global && next.global) {
+      next.global = await this.normalizeDispatchChoice(next.global, agents);
+    }
+    if (patch.thread?.choice && next.threads[patch.thread.threadId]) {
+      next.threads[patch.thread.threadId] = await this.normalizeDispatchChoice(next.threads[patch.thread.threadId], agents);
+    }
+    this.store.saveHubSetting(DISPATCH_DEFAULTS_KEY, next);
+    return next;
   }
 
   private watches(): Record<string, TopicWatchRecord> {
@@ -302,8 +535,9 @@ export class TopicSupervision {
   /** Lists pending approvals and inputs on one thread with recommendation and red-line metadata. */
   pendingRequests(threadId: string): PendingRelatedRequest[] {
     const out: PendingRelatedRequest[] = [];
+    const cwd = this.store.getThread(threadId)?.cwd;
     for (const approval of this.manager.pendingApprovals(threadId)) {
-      const { risk, reason } = classifyApprovalRisk({ title: approval.title, toolCall: approval.toolCall });
+      const { risk, reason } = classifyApprovalRisk({ title: approval.title, toolCall: approval.toolCall }, { cwd });
       out.push({
         kind: 'approval',
         requestId: approval.approvalId,
@@ -434,7 +668,7 @@ export class TopicSupervision {
     if (approval) {
       let option: ApprovalRequest['options'][number] | undefined;
       if (input.recommended === true) {
-        option = approval.options.find((o) => o.kind === 'allow_once');
+        option = pickSingleUseAllowOption(approval.options) as ApprovalRequest['options'][number] | undefined;
         if (!option) throw new HttpError(403, 'no single-use allow_once option is offered; ask the user');
       } else {
         const optionId = String(input.optionId ?? '').trim();
@@ -446,9 +680,9 @@ export class TopicSupervision {
       if (option.kind === 'allow_always') {
         throw new HttpError(403, '主对话不能自动选 allow_always（永久放行），请选单次允许或交由用户拍板');
       }
-      const allowed = option.kind.startsWith('allow');
+      const allowed = option.kind.startsWith('allow') || (!option.kind.startsWith('reject') && /^(?:allow|accept)/i.test(option.optionId));
       if (allowed) {
-        const risk = classifyApprovalRisk({ title: approval.title, toolCall: approval.toolCall });
+        const risk = classifyApprovalRisk({ title: approval.title, toolCall: approval.toolCall }, { cwd: target.cwd });
         if (risk.risk === 'redline') {
           throw new HttpError(403, `该审批触及红线（${risk.reason ?? '高风险操作'}），不能自动同意，请停下询问用户`);
         }
@@ -485,6 +719,9 @@ export class TopicSupervision {
     // 2. Pending native question or plan confirmation on target thread.
     const pendingInput = this.manager.pendingInputs(targetId).find((i) => i.inputId === requestId);
     if (pendingInput) {
+      if (pendingInput.request.id?.startsWith('dispatch-')) {
+        throw new HttpError(403, '派发选择卡需由用户本人确认，不能代答');
+      }
       let answers: Record<string, string[]>;
       let summaryParts: string[];
 
@@ -502,7 +739,7 @@ export class TopicSupervision {
             const opt = q.options.find((o) => o.value === val || o.label === val);
             const label = opt?.label ?? val;
             const hit = classifyTextRedline(`${label} ${opt?.description ?? ''}`) ?? (
-              !NEGATION_RE.test(label) ? classifyTextRedline(q.question) : null
+              !OPTION_DECLINE_PREFIX_RE.test(label) ? classifyTextRedline(q.question) : null
             );
             if (hit) {
               throw new HttpError(403, `选项「${label}」触及红线（${hit.label}），不能自动代选，请转交用户拍板`);
@@ -521,7 +758,7 @@ export class TopicSupervision {
         const value = opt ? opt.value : rawOpt;
         const label = opt?.label ?? rawOpt;
         const hit = classifyTextRedline(`${label} ${opt?.description ?? ''}`) ?? (
-          !NEGATION_RE.test(label) ? classifyTextRedline(q.question) : null
+          !OPTION_DECLINE_PREFIX_RE.test(label) ? classifyTextRedline(q.question) : null
         );
         if (hit) {
           throw new HttpError(403, `选项「${label}」触及红线（${hit.label}），不能自动代选，请转交用户拍板`);
@@ -600,6 +837,8 @@ export class TopicSupervision {
       text: clip(text, 2000),
       at: now,
     });
+    // Re-arm supervision if an earlier watch retired after a review wake and the owner pushed the branch back.
+    this.noteDispatched(owner, text);
     return {
       action: 'say',
       targetId,
@@ -619,30 +858,150 @@ export class TopicSupervision {
   }
 
   /** Spawns a new grouped sub-branch in the same topic so the main chat can delegate work or supervision. */
-  async spawn(owner: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async spawn(owner: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
     if (owner === 'operator') throw new HttpError(403, 'supervision commands require thread-scoped credentials');
-    this.manager.getThread(owner);
+    const ownerThread = this.manager.getThread(owner);
     this.assertBranchQuota(owner);
     const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (!text) throw new HttpError(400, '--text-file (or --text) with non-empty task is required');
     if (text.length > 16_000) throw new HttpError(400, 'task exceeds 16000 characters');
     const tag = typeof input.tag === 'string' && input.tag.trim() ? clip(input.tag.trim(), 40) : '接力';
-    const agent = typeof input.agent === 'string' && input.agent.trim() ? input.agent.trim() : undefined;
-    const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
-    const worktree = input.worktree === true;
+    const forceChoose = input.choose === true;
+    const requestedAgent = typeof input.agent === 'string' && input.agent.trim() ? input.agent.trim() : null;
+    const requestedModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+    const requestedEffort = typeof input.effort === 'string' && input.effort.trim() ? input.effort.trim() : undefined;
+    const rawPermission = typeof input.permissionMode === 'string' && input.permissionMode.trim() ? input.permissionMode.trim() : undefined;
+    const requestedPermission = rawPermission ? (parseDispatchPermission(rawPermission) ?? undefined) : undefined;
+    if (rawPermission && !requestedPermission) {
+      throw new HttpError(400, `--permission must be one of ask, auto_edit, full_access`);
+    }
+    let worktree = input.worktree === true;
+    const preferences = await this.manager.draftModelPreferences();
+    const agents = await this.dispatchCandidates();
+    let agent = forceChoose ? null : requestedAgent;
+    let model: string | null | undefined = requestedModel;
+    let effort: string | null | undefined = requestedEffort;
+    let permissionMode: PermissionMode | undefined = requestedPermission;
+    let remembered: DispatchDefault | null = null;
+    let rememberedScope: 'thread' | 'global' | null = null;
+    let leanedOnSavedModel = false;
 
-    const created = await this.manager.forkThread(owner, {
-      grouped: true,
-      lightweight: true,
-      forkKind: 'fork',
-      forkTag: tag,
-      ...(agent ? { agent } : {}),
-      ...(model ? { model } : {}),
-      ...(worktree ? { worktree: true } : {}),
-      firstMessage: text,
-      recordBranchOn: owner,
-      recordBranchTurnId: this.manager.activeTurnId(owner),
+    if (!agent) {
+      const defaults = this.dispatchSettings();
+      const policy = resolveDispatchPolicy(defaults, owner);
+      const policyAvailable = Boolean(policy && agents.some((a) => a.id === policy.choice.agent));
+      if (!forceChoose && policy && policyAvailable && policy.direct) {
+        agent = policy.choice.agent;
+        const pref = preferences[agent];
+        if (requestedModel === undefined) {
+          if (policy.choice.model) {
+            model = policy.choice.model;
+            effort = requestedEffort ?? policy.choice.effort ?? undefined;
+            leanedOnSavedModel = true;
+          } else if (pref?.model) {
+            model = pref.model;
+            effort = requestedEffort ?? pref.effort ?? undefined;
+            leanedOnSavedModel = true;
+          } else if (requestedEffort === undefined && policy.choice.effort) {
+            effort = policy.choice.effort;
+            leanedOnSavedModel = true;
+          }
+        }
+        if (permissionMode === undefined && policy.choice.permissionMode) {
+          permissionMode = policy.choice.permissionMode;
+        }
+        if (input.worktree === undefined && policy.choice.worktree) {
+          worktree = true;
+        }
+        remembered = policy.choice;
+        rememberedScope = policy.scope;
+      } else if (forceChoose || agents.length > 1 || (policy && policyAvailable && !policy.direct)) {
+        const defaultHint = policy && policyAvailable ? policy.choice : null;
+        const initialWorktree = input.worktree === true || (input.worktree === undefined && Boolean(defaultHint?.worktree));
+        const choice = await this.askDispatchTarget(owner, text, agents, preferences, defaultHint, initialWorktree, signal);
+        if (signal?.aborted) throw new HttpError(409, '派发请求已中断');
+        agent = choice.agent;
+        worktree = choice.worktree;
+        if (requestedModel === undefined) {
+          if (choice.model !== undefined) {
+            model = choice.model;
+            if (choice.model !== null) leanedOnSavedModel = true;
+          }
+        }
+        if (requestedEffort === undefined && requestedModel === undefined) {
+          if (choice.effort !== undefined) {
+            effort = choice.effort;
+            if (choice.effort !== null) leanedOnSavedModel = true;
+          }
+        }
+        if (permissionMode === undefined && choice.permissionMode) {
+          permissionMode = choice.permissionMode;
+        }
+        if (choice.scope !== 'once') {
+          const freshDefaults = this.dispatchSettings();
+          const next = rememberDispatchDefault(freshDefaults, choice.scope, owner, {
+            agent,
+            model: requestedModel ?? choice.model ?? null,
+            effort: requestedEffort ?? (requestedModel ? null : (choice.effort ?? null)),
+            permissionMode: permissionMode ?? choice.permissionMode ?? null,
+            ...(worktree ? { worktree: true } : {}),
+          });
+          this.store.saveHubSetting(DISPATCH_DEFAULTS_KEY, next);
+          remembered = choice.scope === 'global' ? next.global : (next.threads[owner] ?? null);
+          rememberedScope = choice.scope;
+        }
+      } else if (agents.length === 1) {
+        agent = agents[0]!.id;
+      } else {
+        throw new HttpError(400, 'no available agent to dispatch to; specify --agent');
+      }
+    }
+
+    if (requestedModel === undefined && model === undefined) {
+      const preferred = preferences[agent];
+      if (preferred?.model) {
+        model = preferred.model;
+        leanedOnSavedModel = true;
+        if (requestedEffort === undefined && effort === undefined && preferred.effort) effort = preferred.effort;
+      } else if (requestedEffort === undefined && effort === undefined && preferred?.effort && agent !== ownerThread.agent) {
+        effort = preferred.effort;
+        leanedOnSavedModel = true;
+      }
+    }
+
+    const targetInfo = agents.find((a) => a.id === agent);
+    if (permissionMode && targetInfo) {
+      permissionMode = normalizeDispatchPermission(
+        permissionMode,
+        targetInfo.capabilities.permissionModes,
+        targetInfo.capabilities.defaultPermissionMode,
+      ) ?? undefined;
+    }
+
+    const runFork = (forkModel: string | null | undefined, forkEffort: string | null | undefined) =>
+      this.manager.forkThread(owner, {
+        grouped: true,
+        lightweight: true,
+        forkKind: 'fork',
+        forkTag: tag,
+        agent: agent!,
+        ...(forkModel !== undefined ? { model: forkModel } : {}),
+        ...(forkEffort !== undefined ? { effort: forkEffort } : {}),
+        ...(permissionMode ? { permissionMode } : {}),
+        ...(worktree ? { worktree: true } : {}),
+        firstMessage: text,
+        recordBranchOn: owner,
+        recordBranchTurnId: this.manager.activeTurnId(owner),
+      });
+
+    const created = await runFork(model, effort).catch((err) => {
+      // A remembered or draft model/effort that the provider later retired must never block dispatch.
+      if (leanedOnSavedModel && err instanceof HttpError && err.status === 400) {
+        return runFork(requestedModel, requestedEffort);
+      }
+      throw err;
     });
+    this.noteDispatched(owner, text);
     return {
       action: 'spawn',
       id: created.id,
@@ -650,9 +1009,168 @@ export class TopicSupervision {
       tag: created.forkTag ?? null,
       agent: created.agent,
       model: created.model,
+      effort: created.effort,
+      permissionMode: created.permissionMode,
       worktree: created.worktree?.branch ?? null,
       status: created.status,
+      ...(remembered ? { dispatchDefault: { scope: rememberedScope, agent: remembered.agent } } : {}),
     };
+  }
+
+  /** Available instances a dispatch card can offer. */
+  private async dispatchCandidates(): Promise<AgentInfo[]> {
+    const agents = await this.manager.listAgents();
+    const visible = agents.filter(a => a.available && !a.hidden);
+    return visible.length ? visible : agents.filter(a => a.available);
+  }
+
+  /**
+   * Asks the person through a single LoopX-style dispatch card (backed by the ordinary input
+   * protocol) which Agent / model / effort / permission / worktree to use and whether to remember
+   * it for subsequent dispatches. Cancels cleanly if the CLI connection drops before response.
+   */
+  private async askDispatchTarget(
+    owner: string,
+    text: string,
+    agents: AgentInfo[],
+    preferences: Awaited<ReturnType<ThreadManager['draftModelPreferences']>>,
+    defaultHint: DispatchDefault | null,
+    defaultWorktree: boolean,
+    signal?: AbortSignal,
+  ): Promise<{
+    agent: string;
+    model: string | null | undefined;
+    effort: string | null | undefined;
+    permissionMode: DispatchPermissionMode | null;
+    worktree: boolean;
+    scope: 'thread' | 'global' | 'once';
+  }> {
+    if (!agents.length) throw new HttpError(400, 'no available agent to dispatch to; specify --agent');
+    if (signal?.aborted) throw new HttpError(409, '派发请求已中断');
+    const orderedAgents = defaultHint && agents.some((a) => a.id === defaultHint.agent)
+      ? [agents.find((a) => a.id === defaultHint.agent)!, ...agents.filter((a) => a.id !== defaultHint.agent)]
+      : agents;
+
+    const agentDefaults: DispatchPromptData['agentDefaults'] = {};
+    for (const a of orderedAgents) {
+      const useHint = defaultHint?.agent === a.id;
+      const pref = preferences[a.id];
+      const model = useHint ? (defaultHint!.model ?? pref?.model ?? null) : (pref?.model ?? null);
+      const effort = useHint
+        ? (defaultHint!.effort ?? (defaultHint!.model ? null : pref?.effort ?? null))
+        : (pref?.effort ?? null);
+      const permissionMode = useHint && defaultHint!.permissionMode
+        ? normalizeDispatchPermission(
+            defaultHint!.permissionMode,
+            a.capabilities.permissionModes,
+            a.capabilities.defaultPermissionMode,
+          )
+        : null;
+      agentDefaults[a.id] = { model, effort, permissionMode };
+    }
+
+    const firstAgent = orderedAgents[0]!;
+    const firstDefaults = agentDefaults[firstAgent.id]!;
+    const dispatch: DispatchPromptData = {
+      task: clip(text, 500),
+      defaultAgent: firstAgent.id,
+      defaultModel: firstDefaults.model,
+      defaultEffort: firstDefaults.effort,
+      defaultPermission: firstDefaults.permissionMode,
+      defaultWorktree,
+      agentDefaults,
+    };
+
+    const options = orderedAgents.map((a) => {
+      const d = agentDefaults[a.id]!;
+      const detail = [d.model, d.effort].filter(Boolean).join(' · ');
+      const suffix = defaultHint?.agent === a.id ? '（当前默认）' : '';
+      return {
+        value: a.id,
+        label: `${a.label}${a.id === a.label ? '' : ` (${a.id})`}${detail ? ` · ${detail}` : ''}${suffix}`,
+      };
+    });
+    const turnId = this.manager.activeTurnId(owner) ?? randomUUID();
+    const dispatchId = `dispatch-${randomUUID()}`;
+    const onAbort = () => this.manager.inputs.cancel(owner, dispatchId, true);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let answer;
+    try {
+      answer = await this.manager.inputs.request(owner, turnId, {
+        id: dispatchId,
+        title: `派发任务：${clip(text, 120)}`,
+        kind: 'question',
+        dispatch,
+        questions: [
+          { id: 'agent', header: '执行实例', question: `${clip(text, 500)}\n\n选择这次派发的 Agent`, required: true, options },
+          {
+            id: 'remember', header: '默认配置', question: '以后未指定 Agent 时怎么派发？', required: true,
+            options: [
+              { value: 'thread', label: '本会话直接使用该配置（推荐）' },
+              { value: 'global', label: '所有会话直接使用该配置' },
+              { value: 'once', label: '只这一次，不记住' },
+            ],
+          },
+          { id: 'model', header: '模型', question: '模型', freeText: true, required: false, options: [] },
+          { id: 'effort', header: '思考档', question: '思考档', freeText: true, required: false, options: [] },
+          { id: 'permission', header: '执行权限', question: '执行权限', freeText: true, required: false, options: [] },
+          { id: 'worktree', header: '工作区', question: '独立 worktree', freeText: true, required: false, options: [] },
+        ],
+      });
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+    if (signal?.aborted) throw new HttpError(409, '派发请求已中断');
+    if ('cancelled' in answer) throw new HttpError(409, '已取消派发');
+    const agent = answer.answers.agent?.[0] ?? '';
+    const agentInfo = agents.find((a) => a.id === agent);
+    if (!agentInfo) throw new HttpError(400, '选择的 Agent 不可用');
+    const scopeValue = answer.answers.remember?.[0] ?? 'once';
+    if (!['thread', 'global', 'once'].includes(scopeValue)) throw new HttpError(400, '无效的默认配置范围');
+
+    const fallback = agentDefaults[agent] ?? { model: null, effort: null, permissionMode: null };
+    const rawModel = answer.answers.model?.[0];
+    const model = rawModel !== undefined ? (rawModel === '__default__' ? null : rawModel) : fallback.model;
+    const rawEffort = answer.answers.effort?.[0];
+    const effort = rawEffort !== undefined
+      ? (rawEffort === '__default__' ? null : rawEffort)
+      : (rawModel !== undefined && model !== fallback.model ? null : fallback.effort);
+    const rawPerm = answer.answers.permission?.[0];
+    const permissionMode = rawPerm !== undefined
+      ? (rawPerm === '__default__' ? null : parseDispatchPermission(rawPerm))
+      : fallback.permissionMode;
+    const rawWorktree = answer.answers.worktree?.[0];
+    const worktree = rawWorktree === 'true' ? true : rawWorktree === 'false' ? false : defaultWorktree;
+
+    return {
+      agent,
+      model,
+      effort,
+      permissionMode,
+      worktree,
+      scope: scopeValue as 'thread' | 'global' | 'once',
+    };
+  }
+
+  /**
+   * Arms event-driven supervision for a newly dispatched branch. Existing watches keep their
+   * cadence and attempt budget; only the first dispatch on a conversation creates one.
+   */
+  noteDispatched(owner: string, task: string): void {
+    try {
+      const current = this.watches()[owner];
+      if (current && !current.exhausted) return;
+      this.watch(owner, {
+        mode: 'on',
+        maxAttempts: MAX_ATTEMPTS_CAP,
+        goal: `跟进刚派发的任务：${clip(task, 80)}`,
+      });
+      // The child may already have asked before the watch record existed.
+      this.scheduleFastAutoAnswer(owner);
+      this.scheduleCoalescedCheck(owner);
+    } catch {
+      // Supervision is an enhancement; it must never fail the dispatch itself.
+    }
   }
 
   /**
@@ -680,22 +1198,48 @@ export class TopicSupervision {
       ? clip(input.tag.trim(), 40)
       : (target.forkTag || '接手');
     const agent = typeof input.agent === 'string' && input.agent.trim() ? input.agent.trim() : undefined;
-    const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+    const requestedModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+    const requestedEffort = typeof input.effort === 'string' && input.effort.trim() ? input.effort.trim() : undefined;
+    const rawPermission = typeof input.permissionMode === 'string' && input.permissionMode.trim() ? input.permissionMode.trim() : undefined;
+    const requestedPermission = rawPermission ? parseDispatchPermission(rawPermission) : undefined;
+    if (rawPermission && !requestedPermission) {
+      throw new HttpError(400, `--permission must be one of ask, auto_edit, full_access`);
+    }
     const worktree = input.worktree === true;
+    let model = requestedModel;
+    let effort = requestedEffort;
+    let leaned = false;
+    if (agent && model === undefined) {
+      const pref = (await this.manager.draftModelPreferences())[agent];
+      if (pref?.model) {
+        model = pref.model;
+        leaned = true;
+        if (effort === undefined && pref.effort) effort = pref.effort;
+      }
+    }
 
-    const created = await this.manager.forkThread(targetId, {
-      grouped: true,
-      lightweight: true,
-      continueFromSource: true,
-      forkKind: 'handoff',
-      forkTag: tag,
-      ...(agent ? { agent } : {}),
-      ...(model ? { model } : {}),
-      ...(worktree ? { worktree: true } : {}),
-      firstMessage: text,
-      recordBranchOn: owner,
-      recordBranchTurnId: this.manager.activeTurnId(owner),
+    const runFork = (forkModel: string | undefined, forkEffort: string | undefined) =>
+      this.manager.forkThread(targetId, {
+        grouped: true,
+        lightweight: true,
+        continueFromSource: true,
+        forkKind: 'handoff',
+        forkTag: tag,
+        ...(agent ? { agent } : {}),
+        ...(forkModel !== undefined ? { model: forkModel } : {}),
+        ...(forkEffort !== undefined ? { effort: forkEffort } : {}),
+        ...(requestedPermission ? { permissionMode: requestedPermission } : {}),
+        ...(worktree ? { worktree: true } : {}),
+        firstMessage: text,
+        recordBranchOn: owner,
+        recordBranchTurnId: this.manager.activeTurnId(owner),
+      });
+
+    const created = await runFork(model, effort).catch((err) => {
+      if (leaned && err instanceof HttpError && err.status === 400) return runFork(requestedModel, requestedEffort);
+      throw err;
     });
+    this.noteDispatched(owner, text);
     return {
       action: 'takeover',
       fromId: targetId,
@@ -705,6 +1249,8 @@ export class TopicSupervision {
       tag: created.forkTag ?? null,
       agent: created.agent,
       model: created.model,
+      effort: created.effort,
+      permissionMode: created.permissionMode,
       worktree: created.worktree?.branch ?? null,
       interrupted,
       status: created.status,
@@ -823,6 +1369,11 @@ export class TopicSupervision {
       clearTimeout(pendingTimer);
       this.coalesceTimers.delete(owner);
     }
+    const fastTimer = this.fastTimers.get(owner);
+    if (fastTimer) {
+      clearTimeout(fastTimer);
+      this.fastTimers.delete(owner);
+    }
     const watches = this.watches();
     if (!watches[owner]) return false;
     delete watches[owner];
@@ -860,17 +1411,37 @@ export class TopicSupervision {
       return;
     }
     if (!['input.request', 'approval.request', 'turn.done', 'turn.error'].includes(event.type)) return;
-    if (event.type === 'turn.done' && event.data.stopReason === 'cancelled') return;
 
     const watches = this.watches();
     const activeOwners = Object.values(watches).filter((w) => !w.exhausted);
     if (!activeOwners.length) return;
 
+    const isChildRequest = event.type === 'input.request' || event.type === 'approval.request';
     for (const watch of activeOwners) {
-      if (watch.ownerId === event.threadId) continue;
+      if (event.threadId === watch.ownerId) {
+        // A child request may have arrived while the owner was busy. Re-check when its turn ends
+        // (even if cancelled) so an event-only watch wakes once the owner becomes idle.
+        if (event.type === 'turn.done' || event.type === 'turn.error') this.scheduleCoalescedCheck(watch.ownerId);
+        continue;
+      }
+      if (event.type === 'turn.done' && event.data.stopReason === 'cancelled') continue;
       if (!this.manager.forkFamilyIds(watch.ownerId).has(event.threadId)) continue;
+      if (isChildRequest) this.scheduleFastAutoAnswer(watch.ownerId);
       this.scheduleCoalescedCheck(watch.ownerId);
     }
+  }
+
+  private scheduleFastAutoAnswer(ownerId: string): void {
+    if (this.closed || this.fastTimers.has(ownerId)) return;
+    const delay = Math.min(this.coalesceMs, 150);
+    const timer = setTimeout(() => {
+      this.fastTimers.delete(ownerId);
+      const watch = this.watches()[ownerId];
+      if (!watch || watch.exhausted) return;
+      this.autoAnswerSafeRequests(ownerId);
+    }, delay);
+    timer.unref?.();
+    this.fastTimers.set(ownerId, timer);
   }
 
   private scheduleCoalescedCheck(ownerId: string): void {
@@ -899,6 +1470,44 @@ export class TopicSupervision {
     }
   }
 
+  /**
+   * Resolves the requests that need no model judgment: recommended/optional questions, plan
+   * confirmations with a safe default, and non-redline local-dev single-use approvals.
+   * Ambiguous choices, unknown external tools, and red lines stay pending for the owner agent
+   * (and ultimately the person).
+   */
+  private autoAnswerSafeRequests(ownerId: string): void {
+    if (!this.dispatchSettings().autoApprove) return;
+    const listing = this.enrichRelated(ownerId, this.manager.forkFamilyList(ownerId));
+    for (const branch of listing.threads) {
+      if (!branch.canSupervise || branch.archived || branch.remote) continue;
+      const cwd = this.store.getThread(branch.id)?.cwd;
+      for (const request of branch.pending) {
+        try {
+          if (request.kind === 'approval') {
+            const rawApproval = this.manager.pendingApprovals(branch.id).find((a) => a.approvalId === request.requestId);
+            if (!rawApproval || !isDaemonAutoApprovable(rawApproval, { cwd })) continue;
+            this.answer(ownerId, {
+              target: branch.id, requestId: request.requestId, recommended: true,
+              reason: '自动督办：非红线本地单次权限请求',
+            });
+            continue;
+          }
+          const pending = this.manager.pendingInputs(branch.id).find(i => i.inputId === request.requestId);
+          if (!pending) continue;
+          const picked = pickRecommendedAnswers(pending.request);
+          if ('error' in picked) continue;
+          this.answer(ownerId, {
+            target: branch.id, requestId: request.requestId, recommended: true,
+            reason: '自动督办：按推荐项或唯一安全选项代答',
+          });
+        } catch {
+          // The request may have been answered concurrently or crossed a red line on re-check.
+        }
+      }
+    }
+  }
+
   /** Evaluates one watched main thread and wakes it only when actionable work or a due loop exists. */
   async checkWatch(ownerId: string, trigger: 'event' | 'loop'): Promise<boolean> {
     if (this.closed || this.checking.has(ownerId)) return false;
@@ -912,6 +1521,9 @@ export class TopicSupervision {
         this.disableWatch(ownerId, false);
         return false;
       }
+
+      // Safe answers do not need the owner to be idle; resolve them before checking its status.
+      this.autoAnswerSafeRequests(ownerId);
 
       const ownerView = this.manager.threadView(ownerId);
       if (ownerView.status === 'running' || ownerView.waiting) return false;
@@ -930,13 +1542,28 @@ export class TopicSupervision {
       const running = branches.filter((t) => !t.done && t.status === 'running' && t.pending.length === 0);
       const allSettled = branches.length > 0 && branches.every((t) => t.done || (t.status === 'idle' && t.progress?.stage === 'review' && !t.pending.length && !t.lastError));
 
-      // Event-driven watch: auto-retire once every branch finished and nothing is running/pending.
+      // Event-driven watch: once every branch settled, wake the owner to verify & accept in the main chat
+      // (pushing back with `calli related say` re-arms supervision automatically).
       if (trigger === 'event' && watch.mode === 'watch' && allSettled && running.length === 0 && actionable.length === 0) {
         this.disableWatch(ownerId, false);
-        const label = watch.goal ? `督办收尾 · ${watch.goal}` : '督办收尾 · 所有接力分支已就绪';
+        const needsVerify = branches.filter((b) => !b.done);
+        const label = needsVerify.length
+          ? (watch.goal ? `督办验收 · ${clip(watch.goal, 80)}` : `督办验收 · ${needsVerify.length} 个分支待核验`)
+          : (watch.goal ? `督办收尾 · ${clip(watch.goal, 80)}` : '督办收尾 · 所有接力分支已完成');
         const lines = branches.map((b) => `- ${b.title}（${b.id}）：${b.done ? '已完成' : b.progress?.note || '待验收'}`);
+        const instructions = needsVerify.length
+          ? [
+              '所有同话题接力分支已提交结果，请由主对话直接完成验收（不要让用户切去子对话）：',
+              ...lines,
+              '验收步骤：按需用 `calli history <id> --turns 4` 或直接核对改动与测试证据。若遗漏需求、验证不足或有问题，立刻用 `calli related say <id> --text-file -` 打回子分支继续修改（打回后会自动续挂督办与安全审批）；确认达标后再用简洁结论 + 关键证据向用户汇报，仅把红线决策、合入/发布拍板或主观取舍留给用户。不要复述子会话全文。',
+            ].join('\n')
+          : [
+              '所有同话题接力分支均已完成，持续督办已自动结束：',
+              ...lines,
+              '请用一句简洁的话向用户汇总结果与关键证据；不要复述子会话全文。',
+            ].join('\n');
         await this.manager.startTurn(ownerId, {
-          text: `<calli-supervision-wake>\n所有同话题接力分支已进入完成/待验收状态，持续督办已自动结束：\n${lines.join('\n')}\n请用一句简洁的话向用户汇总结果并说明需要验收的点；不要复述子会话全文。\n</calli-supervision-wake>`,
+          text: `<calli-supervision-wake>\n${instructions}\n</calli-supervision-wake>`,
           displayText: label,
           channel: { kind: 'supervise', count: branches.length, mode: 'watch', label },
           queue: true,

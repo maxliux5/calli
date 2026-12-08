@@ -21,8 +21,8 @@ calli remote write MEMBER PATH --file FILE|- [--expect-hash HASH]
 calli related
 calli related answer THREAD_ID --request-id ID (--recommended | --option-id OPT | --answers-file FILE|-) [--reason TEXT]
 calli related say THREAD_ID --text-file FILE|- [--interrupt]
-calli related spawn [--tag TAG] [--agent ID] [--model ID] [--worktree] (--text TEXT | --text-file FILE|-)
-calli related takeover THREAD_ID [--tag TAG] [--agent ID] [--model ID] [--worktree] [--interrupt] [--text TEXT | --text-file FILE|-]
+calli related spawn [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--choose] [--worktree] (--text TEXT | --text-file FILE|-)
+calli related takeover THREAD_ID [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--worktree] [--interrupt] [--text TEXT | --text-file FILE|-]
 calli related stop THREAD_ID
 calli related watch on|off|status [--interval MINUTES] [--goal TEXT | --goal-file FILE|-] [--max N]
 calli related finish --visibility silent|user --summary TEXT
@@ -174,7 +174,7 @@ try {
     else throw new Error(usage);
     process.exit(0);
   }
-  const send = (input, readonly) => {
+  const send = (input, readonly, timeoutMs = 30000) => {
     const tools = readonly && Boolean(process.env.CALLI_TOOLS_SOCKET || process.env.CALLI_TOOLS_KEY);
     const socket = readonly ? tools ? process.env.CALLI_TOOLS_SOCKET : process.env.CALLI_HANDOVER_SOCKET : process.env.CALLI_TEAM_SOCKET;
     const key = readonly ? tools ? process.env.CALLI_TOOLS_KEY : process.env.CALLI_HANDOVER_KEY : process.env.CALLI_TEAM_KEY;
@@ -184,7 +184,7 @@ try {
       let text = ''; res.setEncoding('utf8'); res.on('data', chunk => { text += chunk; });
       res.on('end', () => { console.log(text); if (res.statusCode >= 400) process.exitCode = 1; });
     });
-    req.setTimeout(30000, () => req.destroy(new Error('Timed out; retry with the same request-id.')));
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('Timed out; check state before retrying.')));
     req.on('error', err => { console.error(err.message); process.exitCode = 1; });
     req.end(payload);
   };
@@ -236,21 +236,25 @@ try {
       const input = { op: 'related.spawn' };
       while (rest.length) {
         const flag = rest.shift();
-        if (flag === '--worktree') {
-          if (input.worktree) throw new Error('Duplicate argument: --worktree');
-          input.worktree = true; continue;
+        if (flag === '--worktree' || flag === '--choose') {
+          const key = flag.slice(2);
+          if (input[key]) throw new Error(`Duplicate argument: ${flag}`);
+          input[key] = true; continue;
         }
         const value = rest.shift();
         if (value === undefined) throw new Error(`Missing value: ${flag}`);
         if (flag === '--tag') input.tag = value;
         else if (flag === '--agent') input.agent = value;
         else if (flag === '--model') input.model = value;
+        else if (flag === '--effort') input.effort = value;
+        else if (flag === '--permission') input.permissionMode = value;
         else if (flag === '--text') input.text = value;
         else if (flag === '--text-file') input.text = readFileSync(value === '-' ? 0 : value, 'utf8');
         else throw new Error(`Invalid argument: ${flag}`);
       }
       if (!input.text) throw new Error('Give --text TEXT or --text-file FILE|- for the spawned branch task.');
-      send(input, true);
+      // Without a remembered target, spawn may wait for the person on the dispatch choice card.
+      send(input, true, 600000);
     } else if (sub === 'takeover') {
       const target = rest.shift();
       if (!target || target.startsWith('--')) throw new Error('Give a thread ID from calli related.');
@@ -267,6 +271,8 @@ try {
         if (flag === '--tag') input.tag = value;
         else if (flag === '--agent') input.agent = value;
         else if (flag === '--model') input.model = value;
+        else if (flag === '--effort') input.effort = value;
+        else if (flag === '--permission') input.permissionMode = value;
         else if (flag === '--text') input.text = value;
         else if (flag === '--text-file') input.text = readFileSync(value === '-' ? 0 : value, 'utf8');
         else throw new Error(`Invalid argument: ${flag}`);

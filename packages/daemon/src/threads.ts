@@ -814,6 +814,7 @@ export class ThreadManager {
       model?: string | null;
       effort?: string | null;
       speed?: string | null;
+      permissionMode?: PermissionMode;
       grouped?: boolean;
       lightweight?: boolean;
       continueFromSource?: boolean;
@@ -945,9 +946,16 @@ export class ThreadManager {
 
     if (!lightweight) this.attachments.copyThread(thread.id, copyId);
     const targetModes = targetAdapter.capabilities.permissionModes;
-    const copyPermission = targetModes.includes(thread.permissionMode as PermissionMode)
-      ? thread.permissionMode
-      : (targetModes.includes('ask') ? 'ask' : targetModes[0] ?? thread.permissionMode);
+    const requestedPerm = opts.permissionMode && targetModes.includes(opts.permissionMode) ? opts.permissionMode : null;
+    const acrossDefaultPerm = across && lightweight && targetAdapter.capabilities.defaultPermissionMode
+      && targetModes.includes(targetAdapter.capabilities.defaultPermissionMode)
+      ? targetAdapter.capabilities.defaultPermissionMode
+      : null;
+    const copyPermission = requestedPerm
+      ?? acrossDefaultPerm
+      ?? (targetModes.includes(thread.permissionMode as PermissionMode)
+        ? thread.permissionMode
+        : (targetModes.includes('ask') ? 'ask' : targetModes[0] ?? thread.permissionMode));
     const copyWorkMode = targetAdapter.capabilities.workModes?.includes(thread.workMode ?? 'execute')
       ? thread.workMode
       : 'execute';
@@ -1219,10 +1227,10 @@ export class ThreadManager {
     const hasFamily = Boolean(family && family.hasGroupedForks && family.entries.length);
     if (!hasFamily) {
       // Zero extra tokens on ordinary threads without branches unless the user explicitly invokes supervision/delegation.
-      if (!/(?:督办|督促|接力分支|子分支|派(?:个)?子|开(?:个)?分支|接手(?:推进|分支)?|盯着做完|定时巡检|\bsupervis)/i.test(rawText)) {
+      if (!/(?:督办|督促|接力分支|子分支|派(?:个)?子|派发|派活|派给|开(?:个)?分支|接手(?:推进|分支)?|盯着做完|定时巡检|\bsupervis)/i.test(rawText)) {
         return null;
       }
-      return `<calli-forks>\n当前话题还没有接力分支。你可按需用 \`calli related spawn [--tag 标签] [--agent AGENT] [--model MODEL] [--worktree] --text-file -\` 拆出子分支执行或由子分支代为督办；建出分支后可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`watch on\` 跟进（红线停下问人）。完成后一句汇总，不复述子会话全文。\n</calli-forks>`;
+      return `<calli-forks>\n当前话题还没有接力分支。你可按需用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] --text-file -\` 拆出子分支执行或由子分支代为督办；用户没点名实例时省略 --agent，按设置里的默认派发配置或已记住配置直派（无默认时先出选择卡；加 --choose 可重选）。新分支自动纳入主对话督办与安全审批，也可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`watch on\` 跟进（红线停下问人）。子分支完成后先在主对话内核验证据、不达标用 \`calli related say\` 打回续做，确认通过后一句汇总交付，不复述子会话全文。\n</calli-forks>`;
     }
 
     const shown = family!.entries
@@ -1258,7 +1266,7 @@ export class ThreadManager {
       const extra = notes.length ? `，含 ${notes.join('、')}` : '';
       lines.push(`共 ${family!.entries.length} 个关联会话，此处仅列最近 ${shown.length} 个（另有 ${omitted.length} 个未列出${extra}），查看全部请用 \`calli related\`。`);
     }
-    return `<calli-forks>\n同话题接力分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求督促/推进/代选/派子分支或接手时：用 \`calli related\` 查进度与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进；用 \`calli related spawn [--tag 标签] [--agent A] [--model M] [--worktree] --text-file -\` 开子分支执行或代为督办；用 \`calli related takeover <id> [--agent A] [--model M] [--interrupt] --text-file -\` 接手卡住/失败分支；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。完成后一句汇总，不复述子会话全文。\n</calli-forks>`;
+    return `<calli-forks>\n同话题接力分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求督促/推进/代选/派子分支/验收或接手时：用 \`calli related\` 查进度与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进或验收打回；用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] --text-file -\` 开子分支执行或代为督办（未点名实例时省略 --agent，按默认派发配置直派或出选择卡；新分支自动督办与安全审批）；用 \`calli related takeover <id> [--agent A] [--model M] [--effort E] [--permission P] [--interrupt] --text-file -\` 接手卡住/失败分支；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。子分支完成后在主对话内先核验证据再向用户一句汇总，不复述子会话全文。\n</calli-forks>`;
   }
 
   /** What forking this thread can offer. Asked when the user reaches for the fork button, not before. */

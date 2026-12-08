@@ -1,0 +1,230 @@
+/* Scoped styles for the single-card inline task dispatch confirmation (DispatchSheet). */
+
+.dispatch-sheet .action-sheet-card {
+  padding: 15px 18px 13px;
+}
+
+.dispatch-sheet .dispatch-sheet-task {
+  margin: 4px 0 0;
+  max-height: 112px;
+  overflow-y: auto;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dispatch-sheet .dispatch-sheet-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.dispatch-sheet .dispatch-sheet-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  max-width: 100%;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.dispatch-sheet .dispatch-sheet-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dispatch-sheet .dispatch-sheet-chip:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.dispatch-sheet .dispatch-sheet-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.dispatch-sheet .dispatch-sheet-chip.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+
+.dispatch-sheet .dispatch-sheet-chip.warn {
+  border-color: color-mix(in srgb, var(--warn) 48%, var(--border-strong));
+  color: var(--warn);
+}
+
+.dispatch-sheet .dispatch-sheet-model-slot {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+}
+
+.dispatch-sheet .dispatch-sheet-model-slot .member-model {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.dispatch-sheet .dispatch-sheet-model-slot .member-model:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.dispatch-sheet .dispatch-sheet-remember {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.dispatch-sheet .dispatch-sheet-remember-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 2px 4px 2px 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dispatch-sheet .dispatch-sheet-remember-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.dispatch-sheet .dispatch-sheet-remember-btn[aria-checked='true'] {
+  color: var(--text);
+}
+
+.dispatch-sheet .dispatch-sheet-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  flex: none;
+  border: 1.5px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  color: var(--accent-fg);
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.dispatch-sheet .dispatch-sheet-checkbox.on {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.dispatch-sheet .dispatch-sheet-dot {
+  color: var(--faint);
+  font-size: 13px;
+  user-select: none;
+}
+
+.dispatch-sheet .dispatch-sheet-scope-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--link);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.dispatch-sheet .dispatch-sheet-scope-btn:hover:not(:disabled) {
+  color: var(--link-hover);
+  background: var(--hover);
+}
+
+.dispatch-sheet .dispatch-sheet-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.dispatch-sheet .dispatch-sheet-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.dispatch-sheet .dispatch-sheet-footer > button {
+  min-height: 36px;
+  padding: 0 16px;
+  border-radius: var(--radius-pill);
+}
+
+@media (max-width: 600px) {
+  .dispatch-sheet .action-sheet-card {
+    padding: 14px 16px 12px;
+  }
+
+  .dispatch-sheet .dispatch-sheet-chips {
+    gap: 6px;
+  }
+
+  .dispatch-sheet .dispatch-sheet-chip,
+  .dispatch-sheet .dispatch-sheet-model-slot .member-model {
+    min-height: 38px;
+  }
+
+  .dispatch-sheet .dispatch-sheet-remember {
+    gap: 0 4px;
+    margin-top: 10px;
+    padding-top: 8px;
+  }
+
+  .dispatch-sheet .dispatch-sheet-remember-btn {
+    gap: 6px;
+    padding: 2px 0;
+    font-size: 12.5px;
+  }
+
+  .dispatch-sheet .dispatch-sheet-dot {
+    display: none;
+  }
+
+  .dispatch-sheet .dispatch-sheet-scope-btn {
+    padding: 2px 4px;
+    font-size: 12.5px;
+  }
+
+  .dispatch-sheet .dispatch-sheet-footer > button {
+    min-height: 38px;
+  }
+}

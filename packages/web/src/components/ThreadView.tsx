@@ -4,6 +4,7 @@ import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
+import { EFFORT_LABELS, PERMISSION_LABELS } from '../permissions';
 import { advanceStatus } from '../advance';
 import { ApiError, type AgentInfo, type Api, type Thread } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
@@ -1544,14 +1545,28 @@ function questionTrace(item: Extract<Item, { kind: 'input' }>): Trace {
   const answer = item.answer;
   if (!answer) return null;
   if ('cancelled' in answer) {
-    const asked = item.questions[0]?.question ?? item.title ?? '';
+    const asked = item.dispatch?.task ?? item.questions[0]?.question ?? item.title ?? '';
     return { icon: 'hand', text: 'ended' in answer ? t('trace.ended', asked) : t('trace.skipped', asked) };
   }
-  const parts = item.questions.map((q) => {
-    const said = (answer.answers[q.id] ?? []).map((value) => q.options.find((o) => o.value === value)?.label ?? value).join(' · ');
-    // The choice's own free-text line reads as part of the same answer, not a question of its own.
+  const parts = item.questions.flatMap((q) => {
+    const rawVals = answer.answers[q.id] ?? [];
     const note = q.note ? (answer.answers[q.note.id] ?? [])[0] : undefined;
-    return `${q.header || q.question}：${note && said ? `${said} · ${note}` : note ?? said}`;
+    if (item.dispatch && q.required === false) {
+      const first = rawVals[0];
+      if (!first || first === '__default__' || (q.id === 'worktree' && first === 'false')) return [];
+      const formatted = q.id === 'permission'
+        ? (PERMISSION_LABELS[first]?.short ?? first)
+        : q.id === 'effort'
+          ? (EFFORT_LABELS[first] ?? first)
+          : q.id === 'worktree' && first === 'true'
+            ? t('dispatchCard.worktreeNew')
+            : first;
+      return [`${q.header || q.question}：${formatted}`];
+    }
+    const said = rawVals.map((value) => q.options.find((o) => o.value === value)?.label ?? value).join(' · ');
+    if (q.required === false && !said && !note) return [];
+    // The choice's own free-text line reads as part of the same answer, not a question of its own.
+    return [`${q.header || q.question}：${note && said ? `${said} · ${note}` : note ?? said}`];
   });
   if (item.answeredBy?.kind === 'supervisor') {
     return { icon: 'check', text: t('trace.supervisorAnswered', parts, item.answeredBy.reason) };

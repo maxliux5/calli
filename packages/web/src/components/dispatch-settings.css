@@ -1,0 +1,182 @@
+/* Scoped styles for Settings -> Task dispatch (DispatchSettingsSection). */
+
+.dispatch-settings .dispatch-settings-block {
+  display: flex;
+  flex-direction: column;
+}
+
+.dispatch-settings .dispatch-settings-loading {
+  min-height: 260px;
+  display: flex;
+  align-items: flex-start;
+  padding-top: 12px;
+  color: var(--muted);
+}
+
+.dispatch-settings .dispatch-settings-target {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 0 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dispatch-settings .dispatch-settings-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dispatch-settings .dispatch-settings-label {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.dispatch-settings .dispatch-settings-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.dispatch-settings .dispatch-settings-pickers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.dispatch-settings .dispatch-settings-agent-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 13px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.dispatch-settings .dispatch-settings-agent-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.dispatch-settings .dispatch-settings-model-slot {
+  display: inline-flex;
+  align-items: center;
+}
+
+.dispatch-settings .dispatch-settings-model-slot .member-model {
+  min-height: 36px;
+  padding: 0 13px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.dispatch-settings .dispatch-settings-model-slot .member-model:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.dispatch-settings .dispatch-settings-perm-btn {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.dispatch-settings .dispatch-settings-reset-row {
+  display: flex;
+  justify-content: flex-start;
+  padding: 14px 0 4px;
+}
+
+.dispatch-settings .dispatch-settings-reset-btn {
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.dispatch-settings .dispatch-settings-threads {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dispatch-settings .dispatch-settings-subhead {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.dispatch-settings .dispatch-settings-thread-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.dispatch-settings .dispatch-settings-thread-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.dispatch-settings .dispatch-settings-thread-row:last-child {
+  border-bottom: 0;
+}
+
+.dispatch-settings .dispatch-settings-thread-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dispatch-settings .dispatch-settings-thread-title {
+  font-size: 13.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dispatch-settings .dispatch-settings-thread-meta {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dispatch-settings .dispatch-settings-clear-btn {
+  flex: none;
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+@media (max-width: 640px) {
+  .dispatch-settings .dispatch-settings-agent-btn,
+  .dispatch-settings .dispatch-settings-model-slot .member-model,
+  .dispatch-settings .dispatch-settings-perm-btn,
+  .dispatch-settings .dispatch-settings-reset-btn,
+  .dispatch-settings .dispatch-settings-clear-btn {
+    min-height: 38px;
+  }
+}

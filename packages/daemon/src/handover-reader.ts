@@ -18,10 +18,10 @@ export class HandoverReader {
       CALLI_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
   }
 
-  async command(key: string, input: Record<string, unknown>) {
+  async command(key: string, input: Record<string, unknown>, signal?: AbortSignal) {
     const id = [...this.credentials].find(([, value]) => value === key)?.[0];
     if (!id) throw new HttpError(401, 'invalid handover credential');
-    return this.manager.references.command(id, input);
+    return this.manager.references.command(id, input, signal);
   }
 }
 

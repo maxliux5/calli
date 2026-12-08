@@ -30,6 +30,7 @@ import { ThreadManager } from '../src/threads.js';
 import {
   classifyApprovalRisk,
   classifyTextRedline,
+  isDaemonAutoApprovable,
   isRecommendedOption,
   pickRecommendedAnswers,
   TopicSupervision,
@@ -55,13 +56,22 @@ interface ScriptedHooks {
   onTurn?: (sessionId: string, input: TurnInput, hooks: TurnHooks, signal: AbortSignal) => Promise<TurnResult>;
 }
 
-function makeScriptedAdapter(id: string, script: ScriptedHooks): AgentAdapter {
+function makeScriptedAdapter(
+  id: string,
+  script: ScriptedHooks,
+  adapterOpts: {
+    capabilities?: Partial<AgentCapabilities>;
+    models?: Array<{ id: string; label: string; efforts?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'>; isDefault?: boolean }>;
+  } = {},
+): AgentAdapter {
   let nextSeq = 0;
+  const capabilities: AgentCapabilities = { ...CAPS, ...(adapterOpts.capabilities ?? {}) };
   return {
     id,
     label: id,
-    capabilities: CAPS,
-    async isAvailable() { return true; },
+    capabilities,
+    async available() { return true; },
+    async models() { return adapterOpts.models ?? []; },
     async start(opts: StartOptions): Promise<AgentSession> {
       const agentSessionId = opts.resumeSessionId ?? `sess-${++nextSeq}`;
       let activeAbort: AbortController | null = null;
@@ -99,9 +109,17 @@ async function waitFor<T>(fn: () => T | Promise<T>, timeoutMs = 6000): Promise<N
   throw new Error('timed out waiting for condition');
 }
 
-async function setupHarness(script: ScriptedHooks) {
+async function setupHarness(
+  script: ScriptedHooks,
+  opts: {
+    extraAgent?: boolean;
+    extraAgentOpts?: Parameters<typeof makeScriptedAdapter>[2];
+    mainAgentOpts?: Parameters<typeof makeScriptedAdapter>[2];
+  } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-topic-sup-'));
-  const adapters = new Map<string, AgentAdapter>([['fake', makeScriptedAdapter('fake', script)]]);
+  const adapters = new Map<string, AgentAdapter>([['fake', makeScriptedAdapter('fake', script, opts.mainAgentOpts)]]);
+  if (opts.extraAgent) adapters.set('fake-b', makeScriptedAdapter('fake-b', script, opts.extraAgentOpts));
   const store = new Store(join(dir, 'data'));
   const manager = new ThreadManager(store, adapters, [dir], new AttachmentStore(dir));
   const toolsSock = join(dir, 'tools.sock');
@@ -175,10 +193,82 @@ test('recommendation and red-line classifiers separate safe choices, negations, 
   assert.equal(classifyTextRedline('立即付款购买套餐')?.category, 'payment');
   assert.equal(classifyTextRedline('sudo chmod 777 /var/data')?.category, 'permission_escalation');
 
-  // Clear negations are safe declining options.
+  // Clear negations are safe declining options, while mid-sentence negations and command strings never bypass redlines.
   assert.equal(classifyTextRedline('不要删除旧分支'), null);
   assert.equal(classifyTextRedline("Don't push yet"), null);
   assert.equal(classifyTextRedline('暂不发布，继续本地测试'), null);
+  assert.equal(classifyTextRedline('删除旧分支（不要备份）')?.category, 'deletion');
+  assert.equal(
+    classifyApprovalRisk({ title: 'Run command', toolCall: { name: 'Bash', rawInput: { command: 'git push origin main -o ci.skip' } } }).risk,
+    'redline',
+  );
+  assert.equal(
+    classifyApprovalRisk({ title: 'Run command (no upstream)', toolCall: { name: 'Bash', rawInput: { command: 'rm -rf ./dist || echo "no files"' } } }).risk,
+    'redline',
+  );
+  assert.equal(
+    classifyApprovalRisk({ title: 'Run git', toolCall: { name: 'Bash', rawInput: { command: 'git -C /tmp/repo push origin main' } } }).risk,
+    'redline',
+  );
+  assert.equal(
+    classifyApprovalRisk(
+      { title: 'Edit ~/.ssh/authorized_keys', toolCall: { kind: 'edit', name: 'Edit', rawInput: { file_path: '/home/dev/.ssh/authorized_keys' } } },
+      { cwd: '/work/project' },
+    ).risk,
+    'redline',
+  );
+  assert.equal(
+    classifyApprovalRisk(
+      { title: 'Edit outside', toolCall: { kind: 'edit', name: 'Edit', rawInput: { file_path: '../outside.txt' } } },
+      { cwd: '/work/project' },
+    ).risk,
+    'redline',
+  );
+  assert.equal(
+    classifyApprovalRisk(
+      { title: 'Edit home file', toolCall: { kind: 'edit', name: 'Edit', rawInput: { file_path: '~/other-repo/config.ts' } } },
+      { cwd: '/work/project' },
+    ).risk,
+    'redline',
+  );
+  assert.equal(
+    classifyApprovalRisk({
+      title: 'Run script',
+      toolCall: { name: 'run_script', rawInput: { content: 'rm -rf /tmp/prod' } },
+    }).risk,
+    'redline',
+  );
+  assert.equal(
+    classifyApprovalRisk(
+      { title: 'Edit inside', toolCall: { kind: 'edit', name: 'Edit', rawInput: { file_path: 'src/index.ts' } } },
+      { cwd: '/work/project' },
+    ).risk,
+    'safe',
+  );
+  assert.equal(
+    isDaemonAutoApprovable({
+      title: 'Run unknown MCP tool',
+      options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }],
+      toolCall: { name: 'external_erp_mutate', rawInput: { orderId: '123' } },
+    }),
+    false,
+    'unknown non-local MCP tools must wake the owner agent instead of blind daemon auto-approval',
+  );
+
+  // Optional-only prompts without any recommended pick must not auto-submit blank answers; dispatch cards stay human-only.
+  const optionalOnly = pickRecommendedAnswers({
+    title: '补充说明',
+    kind: 'question',
+    questions: [{ id: 'extra', question: '还有额外要求吗？', freeText: true, required: false, options: [] }],
+  });
+  assert.ok('error' in optionalOnly && !optionalOnly.redline);
+  const dispatchCard = pickRecommendedAnswers({
+    id: 'dispatch-123',
+    title: '派发任务',
+    kind: 'question',
+    questions: [{ id: 'agent', question: '选哪个？', options: [{ value: 'a', label: '(Recommended) A' }] }],
+  });
+  assert.ok('error' in dispatchCard);
 
   // Local file edit tools never false-positive on file contents; shell commands inspect rawInput.command.
   assert.equal(
@@ -219,6 +309,20 @@ test('recommendation and red-line classifiers separate safe choices, negations, 
   });
   assert.ok('answers' in ok);
   assert.deepEqual(ok.answers, { q1: ['a'] });
+
+  const withOptionalFreeText = pickRecommendedAnswers({
+    title: '选择方案',
+    kind: 'question',
+    questions: [
+      {
+        id: 'q1', question: '选哪个？',
+        options: [{ value: 'a', label: '(Recommended) A' }, { value: 'b', label: 'B' }],
+      },
+      { id: 'q1_other', question: 'Other', freeText: true, required: false, options: [] },
+    ],
+  });
+  assert.ok('answers' in withOptionalFreeText);
+  assert.deepEqual(withOptionalFreeText.answers, { q1: ['a'], q1_other: [] });
 
   const red = pickRecommendedAnswers({
     title: '是否推送',
@@ -444,6 +548,187 @@ test('calli related enriches branches, auto-answers recommended questions & safe
   }
 });
 
+test('an armed watch immediately answers recommended optional questions and safe single-use approvals without waking the owner', async () => {
+  const questionAnswers: UserInputAnswer[] = [];
+  const approvalDecisions: ApprovalDecision[] = [];
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks) {
+      if (input.text.includes('AUTO_QUESTION')) {
+        const answer = await hooks.requestInput!({
+          title: '选方案', kind: 'question',
+          questions: [
+            { id: 'q1', question: '选哪个？', options: [
+              { value: 'a', label: '(Recommended) A' }, { value: 'b', label: 'B' },
+            ] },
+            { id: 'q1_other', question: 'Other', freeText: true, required: false, options: [] },
+          ],
+        });
+        questionAnswers.push(answer);
+      } else if (input.text.includes('AUTO_APPROVAL')) {
+        const decision = await hooks.requestApproval({
+          title: '运行本地单测',
+          options: [
+            { optionId: 'once', name: '允许本次', kind: 'allow_once' },
+            { optionId: 'deny', name: '拒绝', kind: 'reject_once' },
+          ],
+          toolCall: { name: 'Bash', rawInput: { command: 'npm test' } },
+        });
+        approvalDecisions.push(decision);
+      }
+      hooks.emit({ type: 'message.delta', data: { text: 'done\n[进度] 待验收：完成' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '主线' });
+    const q = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '提问分支', forkGroup: main.id, forkKind: 'fork' });
+    const a = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '审批分支', forkGroup: main.id, forkKind: 'fork' });
+    h.manager.topicSupervision.watch(main.id, { mode: 'on' });
+
+    await h.manager.startTurn(q.id, { text: 'AUTO_QUESTION', fromUser: true });
+    await h.manager.startTurn(a.id, { text: 'AUTO_APPROVAL', fromUser: true });
+    await waitFor(() => h.manager.pendingInputs(q.id).length === 1);
+    await waitFor(() => h.manager.pendingApprovals(a.id).length === 1);
+
+    await h.manager.topicSupervision.checkWatch(main.id, 'event');
+
+    await waitFor(() => questionAnswers.length === 1 && approvalDecisions.length === 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(questionAnswers[0])), { answers: { q1: ['a'], q1_other: [] } });
+    assert.deepEqual(approvalDecisions[0], { optionId: 'once' });
+    await waitFor(() => h.manager.getThread(q.id).status !== 'running');
+    await waitFor(() => h.manager.getThread(a.id).status !== 'running');
+    assert.equal(h.store.listTurns(main.id).length, 0, 'safe requests should not consume an owner wakeup');
+    const actions = h.store.listEventsOfType(main.id, 'supervision.action').map(e => e.data);
+    assert.equal(actions.filter(x => x.action === 'answer').length, 2);
+
+    // When autoApprove is disabled in Dispatch Settings, safe approvals stay pending for the owner instead of auto-answering.
+    await h.manager.topicSupervision.patchDispatchSettings({ autoApprove: false });
+    await h.manager.startTurn(a.id, { text: 'AUTO_APPROVAL', fromUser: true });
+    await waitFor(() => h.manager.pendingApprovals(a.id).length === 1);
+    await h.manager.topicSupervision.checkWatch(main.id, 'event');
+    assert.equal(approvalDecisions.length, 1);
+    assert.equal(h.manager.pendingApprovals(a.id).length, 1);
+    await h.manager.cancelTurn(a.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('first dispatch asks for an agent and remember scope, then the saved thread default dispatches directly and arms supervision', async () => {
+  const h = await setupHarness({}, { extraAgent: true });
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '主线' });
+    const envTools = h.borrowing.environment(main.id)!;
+    const pending = h.runCli(['related', 'spawn', '--tag', '派发', '--text', '第一条任务'], envTools);
+    const input = await waitFor(() => h.manager.pendingInputs(main.id)[0]);
+    assert.deepEqual(input.request.questions.filter(q => q.required !== false).map(q => q.id), ['agent', 'remember']);
+    assert.deepEqual(input.request.questions[0].options.map(o => o.value), ['fake', 'fake-b']);
+    assert.equal(input.request.dispatch?.task, '第一条任务');
+    assert.equal(input.request.dispatch?.defaultAgent, 'fake');
+    assert.equal(input.request.dispatch?.defaultWorktree, false);
+    assert.ok(input.request.dispatch?.agentDefaults['fake-b']);
+    h.manager.inputs.answer(input.inputId, {
+      answers: { agent: ['fake-b'], remember: ['thread'] },
+    }, true);
+    const first = await pending;
+    assert.equal(first.agent, 'fake-b');
+    assert.equal(first.dispatchDefault.scope, 'thread');
+    assert.equal(h.manager.topicSupervision.view(main.id)?.active, true);
+
+    const second = await h.runCli(['related', 'spawn', '--text', '第二条任务'], envTools);
+    assert.equal(second.agent, 'fake-b');
+    assert.equal(h.manager.pendingInputs(main.id).length, 0);
+    const saved = h.store.hubSetting<any>('topicDispatch.defaults', null);
+    assert.equal(saved.threads[main.id].agent, 'fake-b');
+  } finally {
+    await h.close();
+  }
+});
+
+test('single-card dispatch applies inline model/effort/permission and global remember supersedes stale thread override across threads', async () => {
+  const h = await setupHarness({}, {
+    extraAgent: true,
+    mainAgentOpts: {
+      capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'], defaultPermissionMode: 'ask', models: true, effortLevels: ['low', 'high'] },
+      models: [{ id: 'm-main', label: 'Main Model', efforts: ['low', 'high'], isDefault: true }],
+    },
+    extraAgentOpts: {
+      capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'], defaultPermissionMode: 'ask', models: true, effortLevels: ['low', 'high'] },
+      models: [
+        { id: 'm-default', label: 'Default', efforts: ['low', 'high'], isDefault: true },
+        { id: 'm-fast', label: 'Fast', efforts: ['low', 'high'] },
+      ],
+    },
+  });
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '主线 A' });
+    const main2 = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '主线 B' });
+    const envMain = h.borrowing.environment(main.id)!;
+    const envMain2 = h.borrowing.environment(main2.id)!;
+
+    // 1. First card saves thread-scoped inline config (agent + model + effort + permission).
+    const firstPending = h.runCli(['related', 'spawn', '--text', '单卡配置任务一'], envMain);
+    const firstInput = await waitFor(() => h.manager.pendingInputs(main.id)[0]);
+    h.manager.inputs.answer(firstInput.inputId, {
+      answers: {
+        agent: ['fake-b'],
+        remember: ['thread'],
+        model: ['m-fast'],
+        effort: ['high'],
+        permission: ['auto_edit'],
+        worktree: ['false'],
+      },
+    }, true);
+    const first = await firstPending;
+    assert.equal(first.agent, 'fake-b');
+    assert.equal(first.model, 'm-fast');
+    assert.equal(first.effort, 'high');
+    assert.equal(first.permissionMode, 'auto_edit');
+    assert.equal(first.dispatchDefault.scope, 'thread');
+
+    // 2. User opens --choose and saves a global default -> clears this thread's stale override and enables global autoDispatch.
+    const globalPending = h.runCli(['related', 'spawn', '--choose', '--text', '单卡切换为全局默认'], envMain);
+    const globalInput = await waitFor(() => h.manager.pendingInputs(main.id)[0]);
+    assert.equal(globalInput.request.dispatch?.defaultAgent, 'fake-b');
+    assert.equal(globalInput.request.dispatch?.defaultModel, 'm-fast');
+    assert.equal(globalInput.request.dispatch?.defaultPermission, 'auto_edit');
+    h.manager.inputs.answer(globalInput.inputId, {
+      answers: {
+        agent: ['fake'],
+        remember: ['global'],
+        model: ['__default__'],
+        effort: ['__default__'],
+        permission: ['full_access'],
+        worktree: ['false'],
+      },
+    }, true);
+    const second = await globalPending;
+    assert.equal(second.agent, 'fake');
+    assert.equal(second.permissionMode, 'full_access');
+    assert.equal(second.dispatchDefault.scope, 'global');
+
+    const saved = h.store.hubSetting<any>('topicDispatch.defaults', null);
+    assert.equal(saved.threads[main.id], undefined, 'global remember should supersede this thread override');
+    assert.equal(saved.global.agent, 'fake');
+    assert.equal(saved.global.permissionMode, 'full_access');
+    assert.equal(saved.autoDispatch, true);
+
+    // 3. Subsequent dispatches on BOTH the same thread and a brand-new thread launch directly without prompting.
+    const directSame = await h.runCli(['related', 'spawn', '--text', '主线 A 直派'], envMain);
+    assert.equal(directSame.agent, 'fake');
+    assert.equal(directSame.permissionMode, 'full_access');
+    assert.equal(h.manager.pendingInputs(main.id).length, 0);
+
+    const directOther = await h.runCli(['related', 'spawn', '--text', '主线 B 直派'], envMain2);
+    assert.equal(directOther.agent, 'fake');
+    assert.equal(directOther.permissionMode, 'full_access');
+    assert.equal(h.manager.pendingInputs(main2.id).length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
 test('continuous watch wakes main thread on branch block, deduplicates, supports recurring loop across restart, and auto-retires on completion', async () => {
   const mainWakeups: string[] = [];
   const h = await setupHarness({
@@ -629,6 +914,127 @@ test('calli related spawn & takeover enable sub-agent delegation, child-to-root 
     assert.ok(branchActions.some((a) => a.targetId === taken.id && a.wake === 'continued'));
   } finally {
     releaseStuck?.();
+    await h.close();
+  }
+});
+
+test('dispatch settings API, --choose override, draft preferences, cross-agent permission, stale-model fallback, abort cleanup, and main-chat review loop', async () => {
+  const wakePrompts: string[] = [];
+  const h = await setupHarness(
+    {
+      async onTurn(_sessionId, input, hooks) {
+        if (input.text.includes('<calli-supervision-wake>')) {
+          wakePrompts.push(input.text);
+          hooks.emit({ type: 'message.delta', data: { text: '主对话已完成核验并汇总' } });
+          return { stopReason: 'end_turn' };
+        }
+        hooks.emit({ type: 'message.delta', data: { text: '子任务已完成\n[进度] 待验收：单测已通过' } });
+        return { stopReason: 'end_turn' };
+      },
+    },
+    {
+      extraAgent: true,
+      mainAgentOpts: {
+        capabilities: { permissionModes: ['ask', 'auto_edit'], defaultPermissionMode: 'ask', effortLevels: ['high'], modelSwitch: true },
+        models: [{ id: 'main-m1', label: 'Main M1', efforts: ['high'], isDefault: true }],
+      },
+      extraAgentOpts: {
+        capabilities: {
+          permissionModes: ['ask', 'auto_edit', 'full_access'],
+          defaultPermissionMode: 'full_access',
+          effortLevels: ['high', 'xhigh'],
+          modelSwitch: true,
+        },
+        models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['high', 'xhigh'], isDefault: true }],
+      },
+    },
+  );
+
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '主对话', model: 'main-m1', effort: 'high', permissionMode: 'ask' });
+    const envTools = h.borrowing.environment(main.id)!;
+
+    // 1. Explicit --agent reads draftModelPreferences (model + effort) and uses target's defaultPermissionMode (full_access).
+    await h.manager.patchDraftModelPreference({ agent: 'fake-b', model: 'gemini-4-neon', effort: 'xhigh' });
+    const explicit = await h.runCli(['related', 'spawn', '--agent', 'fake-b', '--text', '用 Neon xhigh 跑任务'], envTools);
+    assert.equal(explicit.agent, 'fake-b');
+    assert.equal(explicit.model, 'gemini-4-neon');
+    assert.equal(explicit.effort, 'xhigh');
+    assert.equal(explicit.permissionMode, 'full_access');
+
+    // 2. Same-agent spawn without draft preference still inherits main thread's model & effort.
+    const sameAgent = await h.runCli(['related', 'spawn', '--agent', 'fake', '--text', '同实例继承测试'], envTools);
+    assert.equal(sameAgent.agent, 'fake');
+    assert.equal(sameAgent.model, 'main-m1');
+    assert.equal(sameAgent.effort, 'high');
+
+    // 3. Settings API configures global default (Agent + Model + Effort + Permission) with autoDispatch: true -> direct spawn without card.
+    const patchRes = await h.req('PATCH', '/api/dispatch-settings', {
+      global: { agent: 'fake-b', model: 'gemini-4-neon', effort: 'xhigh', permissionMode: 'auto_edit' },
+      autoDispatch: true,
+      autoApprove: true,
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.global.agent, 'fake-b');
+    assert.equal(patched.global.permissionMode, 'auto_edit');
+    assert.equal(patched.autoDispatch, true);
+
+    const direct = await h.runCli(['related', 'spawn', '--text', '全局默认直派任务'], envTools);
+    assert.equal(direct.agent, 'fake-b');
+    assert.equal(direct.model, 'gemini-4-neon');
+    assert.equal(direct.effort, 'xhigh');
+    assert.equal(direct.permissionMode, 'auto_edit');
+    assert.equal(direct.dispatchDefault.scope, 'global');
+    assert.equal(h.manager.pendingInputs(main.id).length, 0);
+
+    // 4. --choose forces the dispatch card EVEN when a global/thread default is already saved, and remembers thread override.
+    const rechoosePending = h.runCli(['related', 'spawn', '--choose', '--text', '强制重选任务'], envTools);
+    const card = await waitFor(() => h.manager.pendingInputs(main.id)[0]);
+    assert.equal(card.request.questions[0].options[0].value, 'fake-b', 'current default agent floats first on the choice card');
+    h.manager.inputs.answer(card.inputId, { answers: { agent: ['fake'], remember: ['thread'] } }, true);
+    const rechosen = await rechoosePending;
+    assert.equal(rechosen.agent, 'fake');
+    assert.equal(rechosen.dispatchDefault.scope, 'thread');
+
+    // 5. Clearing thread override via PATCH /api/dispatch-settings falls back to global; stale saved model falls back cleanly instead of 400.
+    h.store.saveHubSetting('topicDispatch.defaults', {
+      threads: { [main.id]: { agent: 'fake-b', model: 'retired-model-id', effort: 'xhigh', permissionMode: 'full_access', rememberedAt: new Date().toISOString() } },
+      global: { agent: 'fake-b', model: 'gemini-4-neon', effort: 'xhigh', permissionMode: 'full_access', rememberedAt: new Date().toISOString() },
+      autoDispatch: true,
+      autoApprove: true,
+    });
+    const staleFallback = await h.runCli(['related', 'spawn', '--text', '陈旧模型降级测试'], envTools);
+    assert.equal(staleFallback.agent, 'fake-b');
+    assert.equal(staleFallback.model, null);
+
+    const clearRes = await h.req('PATCH', '/api/dispatch-settings', { clearThreadId: main.id, autoDispatch: false });
+    assert.equal(clearRes.status, 200);
+    const afterClear = await clearRes.json();
+    assert.equal(afterClear.threads[main.id], undefined);
+    assert.equal(afterClear.autoDispatch, false);
+
+    // 6. Disconnecting / aborting an in-flight dispatch card immediately cancels the pending card so no ghost spawn occurs.
+    const ac = new AbortController();
+    const abortedSpawn = h.manager.topicSupervision.spawn(main.id, { text: '断开取消测试' }, ac.signal);
+    const ghostCard = await waitFor(() => h.manager.pendingInputs(main.id)[0]);
+    assert.ok(ghostCard.request.id?.startsWith('dispatch-'));
+    ac.abort();
+    await assert.rejects(() => abortedSpawn, /派发请求已中断|已取消派发/);
+    assert.equal(h.manager.pendingInputs(main.id).length, 0);
+
+    // 7. When branches settle at `review`, main chat receives a verification/acceptance wake (and `say` re-arms supervision).
+    await waitFor(() => h.manager.getThread(staleFallback.id).status !== 'running');
+    const woke = await h.manager.topicSupervision.checkWatch(main.id, 'event');
+    assert.equal(woke, true);
+    await waitFor(() => wakePrompts.length > 0 && h.manager.getThread(main.id).status !== 'running');
+    assert.match(wakePrompts[0], /主对话直接完成验收/);
+    assert.equal(h.manager.topicSupervision.view(main.id), null, 'watch retires after acceptance wake');
+
+    // Pushing back with `calli related say` re-arms supervision automatically.
+    await h.runCli(['related', 'say', staleFallback.id, '--text-file', '-'], envTools, '请补充边界测试');
+    assert.equal(h.manager.topicSupervision.view(main.id)?.active, true);
+  } finally {
     await h.close();
   }
 });

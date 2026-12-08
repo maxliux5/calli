@@ -15,6 +15,10 @@ export interface GeneralSettings {
 }
 import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/src/model-preferences';
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
+import type { DispatchDefault, DispatchDefaultsPatch, DispatchDefaultsSettings, DispatchPermissionMode } from '../../daemon/src/dispatch-defaults';
+export type { DispatchDefault, DispatchDefaultsPatch, DispatchDefaultsSettings, DispatchPermissionMode } from '../../daemon/src/dispatch-defaults';
+import type { DispatchPromptData } from '../../daemon/src/adapters/types';
+export type { DispatchPromptData } from '../../daemon/src/adapters/types';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; required?: boolean; note?: { id: string } }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 import type { UsageReport, AgentDiagnostic, CostReport, DailyUsage } from './observability';
@@ -1401,6 +1405,8 @@ export class Api {
   cancelExplore(): Promise<{ cancelled: boolean }> { return this.request('DELETE', '/api/personal/explore'); }
   draftModelPreferences(): Promise<Record<string, DraftModelPreference>> { return this.request('GET', '/api/draft-model-preferences'); }
   patchDraftModelPreference(agent: string, patch: ModelPreferencePatch): Promise<DraftModelPreference> { return this.request('PATCH', '/api/draft-model-preferences', { agent, ...patch }, { keepalive: true }); }
+  dispatchSettings(): Promise<DispatchDefaultsSettings> { return this.request('GET', '/api/dispatch-settings'); }
+  patchDispatchSettings(patch: DispatchDefaultsPatch): Promise<DispatchDefaultsSettings> { return this.request('PATCH', '/api/dispatch-settings', patch); }
   personalSettings(): Promise<PersonalSettings> { return this.request('GET', '/api/personal/settings'); }
   superagentSettings(): Promise<SuperagentSettings> { return this.request('GET', '/api/personal/superagent/settings'); }
   saveSuperagentSettings(value: Partial<SuperagentSettings>): Promise<SuperagentSettings> { return this.request('PUT', '/api/personal/superagent/settings', value); }

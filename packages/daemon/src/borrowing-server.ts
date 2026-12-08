@@ -21,6 +21,9 @@ export function sendToolArtifact(service: BorrowingService, owner: string, job: 
 /** Thread-scoped credentials can only invoke tools and read their own jobs. */
 export function borrowingServer(service: BorrowingService) {
   return createServer(async (req, res) => {
+    const abort = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abort.abort(); };
+    res.on('close', onClose);
     try {
       const owner = service.caller((req.headers.authorization ?? '').replace(/^Bearer /, ''));
       const artifact = /^\/artifacts\/([^/]+)\/([^/]+)$/.exec(req.url ?? '');
@@ -32,11 +35,15 @@ export function borrowingServer(service: BorrowingService) {
         if (size > 64000) throw new HttpError(413, 'command too large');
         chunks.push(chunk);
       }
-      const value = await service.command(owner, JSON.parse(Buffer.concat(chunks).toString()));
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+      const value = await service.command(owner, JSON.parse(Buffer.concat(chunks).toString()), abort.signal);
+      if (!res.writableEnded) res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
     } catch (err) {
-      res.writeHead(err instanceof HttpError ? err.status : 400, { 'Content-Type': 'application/json' })
-        .end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      if (!res.writableEnded) {
+        res.writeHead(err instanceof HttpError ? err.status : 400, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      }
+    } finally {
+      res.off('close', onClose);
     }
   });
 }

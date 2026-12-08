@@ -26,6 +26,20 @@ export interface UserQuestion {
   /** The agent's own optional free-text line for this choice ("other" answer or note), asked on the same card. */
   note?: UserQuestionNote;
 }
+export interface DispatchPromptData {
+  task: string;
+  defaultAgent: string;
+  defaultModel: string | null;
+  defaultEffort: string | null;
+  defaultPermission: PermissionMode | null;
+  defaultWorktree: boolean;
+  /** Per-agent prefilled preferences so switching Agent on the card updates model/effort/permission cleanly. */
+  agentDefaults: Record<string, {
+    model: string | null;
+    effort: string | null;
+    permissionMode: PermissionMode | null;
+  }>;
+}
 export interface UserInputRequest {
   /** Native request identity, used to coalesce reannouncements and cancellations. */
   id?: string;
@@ -33,6 +47,8 @@ export interface UserInputRequest {
   kind?: 'question' | 'plan';
   plan?: string;
   questions: UserQuestion[];
+  /** Present on main-conversation dispatch prompts so the UI renders a single LoopX-style dispatch card. */
+  dispatch?: DispatchPromptData;
   /**
    * Nothing is really being asked: the decision this carries has already been made on the user's
    * behalf by their settings (full access approves a plan gate itself). The request is recorded in

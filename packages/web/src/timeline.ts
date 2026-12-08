@@ -389,7 +389,7 @@ export type Item =
    * A question or plan approval the agent asked. `ended` on a cancelled answer means the turn ran
    * out under it (stopped, failed), not that the user chose to leave it unanswered.
    */
-  | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: SupervisorAttribution }
+  | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; dispatch?: import('./api').DispatchPromptData; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: SupervisorAttribution }
   /** Structured topic main-chat supervision event (auto-answer, push instruction, watch toggle, silent finish). */
   | { kind: 'supervision'; key: string; turnId: string; data: SupervisionAction }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
@@ -1083,7 +1083,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         open.answer = null;
         // An answered-in-advance request (full access approves a plan itself) arrives with the
         // decision attached: recorded, never asked.
-        items.push({ kind: 'input', key, turnId: turn, inputId: String(ev.data.inputId), title: ev.data.title, inputKind: ev.data.kind, plan: ev.data.plan, questions: ev.data.questions ?? [], answer: (ev.data.auto as import('./api').UserInputAnswer | undefined) ?? null, ...(ev.data.auto ? { auto: true } : {}) });
+        items.push({ kind: 'input', key, turnId: turn, inputId: String(ev.data.inputId), title: ev.data.title, inputKind: ev.data.kind, plan: ev.data.plan, ...(ev.data.dispatch ? { dispatch: ev.data.dispatch as import('./api').DispatchPromptData } : {}), questions: ev.data.questions ?? [], answer: (ev.data.auto as import('./api').UserInputAnswer | undefined) ?? null, ...(ev.data.auto ? { auto: true } : {}) });
         break;
       case 'input.resolved':
         for (const it of items) if (it.kind === 'input' && it.inputId === ev.data.inputId) {
