@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,4 +75,46 @@ test('old TRAE CLIs still offer ACP models when metadata fails; quota failure is
   const adapter = new TraexAcpAdapter([process.execPath, fake], { FAKE_ACP_FLAVOR: 'traex', FAKE_TRAEX_MODELS_FAIL: '1' });
   assert.equal((await adapter.models())[1].description, 'For hard work');
   await assert.rejects(adapter.fetchQuota());
+});
+
+test('TRAE advertises the extended window and applies its native variant on new, resumed and live turns', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'calli-traex-max-'));
+  try {
+    const file = join(root, 'models.json');
+    const rpc = join(root, 'rpc.jsonl');
+    const metadata = { contextWindow: 200000, maxContextWindow: 1000000, supportsMaxMode: true };
+    writeFileSync(file, JSON.stringify([
+      { name: 'Big 1.0', config_name: 'big', _meta: { trae: metadata } },
+      { name: 'Small 1.0', config_name: 'small', _meta: { trae: { ...metadata, supportsMaxMode: false } } },
+    ]));
+    const adapter = new TraexAcpAdapter([process.execPath, fake], { FAKE_TRAEX_MODELS_FILE: file, FAKE_CODEX_RPC_LOG: rpc });
+    const models = await adapter.models();
+    assert.deepEqual(models.map(m => m.label), ['Default', 'Big 1.0', 'Big 1.0 Max · 1M', 'Small 1.0', 'Broken 1.0']);
+    const max = models[2];
+    assert.ok(!max.isDefault);
+    let resumeId: string | undefined;
+    for (let i = 0; i < 2; i++) {
+      const session = await adapter.start({ cwd: root, model: max.id, resumeId, workMode: 'plan' });
+      resumeId = session.agentSessionId;
+      try {
+        const window = async () => {
+          let size: unknown;
+          await session.prompt({ text: 'variant usage', images: [] }, {
+            emit: e => { if (e.type === 'usage.updated') size = e.data.size; }, requestApproval: async () => ({ optionId: 'deny' }),
+          });
+          return size;
+        };
+        assert.equal(await window(), 950000);
+        await session.setSpeed!('priority');
+        await session.setModel!('big');
+        assert.equal(await window(), 190000);
+      } finally { await session.close(); }
+    }
+    const calls = readFileSync(rpc, 'utf8').trim().split('\n').map(s => JSON.parse(s));
+    assert.ok(!calls.some(c => JSON.stringify(c.params).includes(max.id)), 'picker ids never reach TRAE');
+    const turns = calls.filter(c => c.method === 'turn/start').map(c => c.params);
+    assert.deepEqual(turns.map(p => p.modelBackendVariant), ['max', null, 'max', null]);
+    assert.ok(turns.every(p => p.model === 'big' && p.collaborationMode.settings.model === 'big'));
+    assert.ok(calls.some(c => c.method === 'thread/settings/update' && c.params.serviceTier === 'priority' && c.params.modelBackendVariant === 'max'));
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

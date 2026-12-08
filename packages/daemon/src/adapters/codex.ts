@@ -450,6 +450,9 @@ async function readSkills(peer: JsonRpcPeer, cwd: string): Promise<CodexSkill[]>
 const MAX_PENDING_NOTIFICATIONS = 200;
 const MAX_FINISHED_TURNS = 200;
 
+type AppServerModel = { model: string; modelBackendVariant?: string | null };
+const plainModel = (model: string): AppServerModel => ({ model });
+
 /** A live Codex thread: one process, one thread id, any number of turns. */
 class CodexSession implements AgentSession {
   private readonly accounting = new CodexUsage();
@@ -517,7 +520,8 @@ class CodexSession implements AgentSession {
   private collaboration: any = undefined;
   private defaultModel = '';
   private defaultEffort: string | null = null;
-  private overrides: { serviceTier?: string | null; model?: string; effort?: EffortLevel; approvalPolicy?: string; approvalsReviewer?: ApprovalsReviewer; sandboxPolicy?: { type: string } } = {};
+  private selectedModel?: AppServerModel;
+  private overrides: { serviceTier?: string | null; effort?: EffortLevel; approvalPolicy?: string; approvalsReviewer?: ApprovalsReviewer; sandboxPolicy?: { type: string } } = {};
 
   constructor(
     readonly agentSessionId: string,
@@ -530,6 +534,8 @@ class CodexSession implements AgentSession {
     private readonly computer?: BrowserComputer,
     /** Send image bytes when this server's CDN upload references are unusable. */
     private readonly inlineImages = false,
+    private readonly resolveModel = plainModel,
+    private nativeVariant?: string | null,
   ) { this.defaultModel = initialModel ?? ''; this.defaultEffort = initialEffort ?? null; }
 
   /** Called by the peer for every notification. Ignores anything about another thread. */
@@ -782,15 +788,9 @@ class CodexSession implements AgentSession {
 
   /** The settings the thread carries, sent with the next turn so the live session picks them up. */
   private turnOverrides(): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    if (this.overrides.model) out.model = this.overrides.model;
-    if (this.overrides.serviceTier !== undefined) out.serviceTier = this.overrides.serviceTier;
-    if (this.overrides.effort) out.effort = this.overrides.effort;
-    if (this.overrides.approvalPolicy) out.approvalPolicy = this.overrides.approvalPolicy;
-    if (this.overrides.approvalsReviewer) out.approvalsReviewer = this.overrides.approvalsReviewer;
-    if (this.overrides.sandboxPolicy) out.sandboxPolicy = this.overrides.sandboxPolicy;
+    const out: Record<string, unknown> = { ...this.overrides, ...this.selectedModel };
     if (this.collaboration) out.collaborationMode = { mode: this.workMode === 'plan' ? 'plan' : 'default', settings: {
-      model: this.overrides.model ?? this.defaultModel, reasoning_effort: this.overrides.effort ?? this.defaultEffort, developer_instructions: null,
+      model: this.selectedModel?.model ?? this.defaultModel, reasoning_effort: this.overrides.effort ?? this.defaultEffort, developer_instructions: null,
     } };
     return out;
   }
@@ -928,14 +928,21 @@ class CodexSession implements AgentSession {
 
   /** Model, effort and permission level all ride along with the next turn, so they apply in place. */
   async setModel(model: string): Promise<boolean> {
-    this.overrides.model = model;
-    if (this.turn?.goal) await this.peer.request('thread/settings/update', { threadId: this.agentSessionId, model });
+    const selected = this.resolveModel(model);
+    // Omitting the field preserves native configuration. Explicit null leaves a previous Max route.
+    if (this.nativeVariant && !selected.modelBackendVariant) selected.modelBackendVariant = null;
+    // Native commands and goal continuations can run before the next turn/start.
+    if (selected.modelBackendVariant !== undefined || this.turn?.goal) {
+      await this.peer.request('thread/settings/update', { threadId: this.agentSessionId, ...selected });
+    }
+    this.selectedModel = selected;
+    this.nativeVariant = selected.modelBackendVariant;
     return true;
   }
 
   async setSpeed(speed: string | null): Promise<boolean> {
     await this.peer.request('thread/settings/update', { threadId: this.agentSessionId,
-      ...(this.overrides.model ? { model: this.overrides.model } : {}), serviceTier: speed });
+      ...this.selectedModel, serviceTier: speed });
     this.overrides.serviceTier = speed;
     return true;
   }
@@ -1127,6 +1134,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
     /** Name in errors; TRAE CLI reuses this adapter with its own binary. */
     private readonly name = 'codex',
     private readonly inlineImages = false,
+    private readonly resolveModel = plainModel,
   ) {}
 
   /** Device auth prints a code, so it also works when the terminal is not on the browser's machine. */
@@ -1410,6 +1418,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
         ? { config: { web_search: 'live' } } : computer ? { dynamicTools: [computerDynamicTool] } : {};
       let threadId: string;
       let nativeModel: string | undefined;
+      let nativeVariant: string | undefined;
       let nativeEffort: string | null | undefined;
       if (opts.resumeId) {
         const res = await peer.request('thread/resume', {
@@ -1420,6 +1429,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
           ...(mode ? { sandbox: mode.sandbox, approvalPolicy: mode.approvalPolicy, approvalsReviewer: mode.approvalsReviewer } : {}),
         });
         nativeModel = res?.model;
+        if (this.resolveModel !== plainModel) nativeVariant = res?.modelBackendVariant;
         nativeEffort = res?.reasoningEffort;
         threadId = String(res?.thread?.id ?? opts.resumeId);
       } else {
@@ -1428,7 +1438,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
           ...toolConfig,
           ...(opts.ephemeral ? { ephemeral: true } : {}),
           ...(mode ? { sandbox: mode.sandbox, approvalPolicy: mode.approvalPolicy, approvalsReviewer: mode.approvalsReviewer } : {}),
-          ...(opts.model ? { model: opts.model } : {}),
+          ...(opts.model ? { model: this.resolveModel(opts.model).model } : {}),
         });
         nativeModel = res?.model;
         nativeEffort = res?.reasoningEffort;
@@ -1436,7 +1446,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
         if (!threadId) throw new Error('Codex did not return a thread id');
       }
 
-      const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer, this.inlineImages);
+      const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer, this.inlineImages, this.resolveModel, nativeVariant);
       holder.session = session;
       session.onGoal = opts.onGoal;
       // An ordinary prompt can also continue a persisted native goal. Older servers omit it.
