@@ -10380,6 +10380,7 @@ div.file-card:hover { background: var(--surface); }
 /* Leave the selected model name intact when the catalog also reports queue availability. */
 .model-status-line {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   gap: 6px;
 }

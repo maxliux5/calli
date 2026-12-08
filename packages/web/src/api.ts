@@ -999,6 +999,8 @@ export interface QuotaWindow {
   label: string;
   /** What the window covers, when the agent splits by model group. */
   scope?: string;
+  /** Model IDs this window applies to, when the provider reports or the daemon can infer them. */
+  modelIds?: string[];
   /** How much of the window is used, 0 to 100. */
   usedPercent: number;
   /** When the window resets, if the agent said so. ISO. */
