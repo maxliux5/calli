@@ -1,7 +1,7 @@
 import { mergeHistory, watchHistory } from '../history';
 import { createOptimisticThread, createOptimisticThreadId, createOptimisticTurn, isOptimisticThreadId, maxEventSeq, mergeOptimisticEvents, useOptimisticTurns } from '../optimistic';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Api, type AgentInfo, type AgentMention, type ModelOption, type Thread } from '../api';
+import { Api, ApiError, type AgentInfo, type AgentMention, type ModelOption, type Thread } from '../api';
 import type { PreparedImage } from '../images';
 import { restoreVideos, type PreparedVideo } from '../videos';
 import { folderName } from '../paths';
@@ -58,6 +58,22 @@ interface Props {
 }
 
 /**
+ * Decides whether a failed native fork on the first side-chat turn should fall back to creating a
+ * fresh thread with a read-only source reference:
+ * - 409: no completed turn or stopped turn boundary
+ * - 400: agent cannot fork mid-turn (e.g. agy only forks whole conversations) or has no session yet
+ * - 502: native session clone failed
+ * Auth (401/403), missing thread (404), and validation errors stay fatal and surface to the user.
+ */
+export function shouldFallbackSideChatFork(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (error.status === 409) return true;
+  if (error.status === 400) return /can only fork a whole conversation|cannot fork a conversation|nothing to fork yet/i.test(error.message);
+  if (error.status === 502) return /could not fork/i.test(error.message);
+  return false;
+}
+
+/**
  * Asking about a selected passage without disturbing the conversation it came from: a panel over
  * the thread with its own composer. Nothing exists on the server until the first question is sent,
  * which opens a new thread carrying the quoted text; it then lives in the sidebar like any other.
@@ -94,6 +110,7 @@ export function SideChat({
   const [models, setModels] = useState(cachedModels);
   const [modelsStatus, setModelsStatus] = useState<'loading' | 'ready' | 'error'>(cachedModels.length || agentInfo?.capabilities.modelCatalog === false ? 'ready' : 'loading');
   const [events, setEvents] = useState<StoredEvent[]>([]);
+  const [sendError, setSendError] = useState<string | null>(null);
   const optimistic = useOptimisticTurns();
   const [restore, setRestore] = useState<{ text: string; nonce: number } | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -208,6 +225,7 @@ export function SideChat({
   };
 
   const send = async (text: string, images: PreparedImage[], _mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = []) => {
+    setSendError(null);
     const outgoing = images.map(({ data, mimeType }) => ({ data, mimeType }));
     if (threadId && !isOptimisticThreadId(threadId)) {
       const optTurn = !running ? createOptimisticTurn({ threadId, text, workMode: thread?.workMode, images, videos, afterSeq: maxEventSeq(events) }) : null;
@@ -225,6 +243,9 @@ export function SideChat({
         return;
       } catch (error) {
         if (optTurn) optimistic.remove(optTurn.localId);
+        // Composer 会捕获 onSend 异常以恢复草稿而不弹错，此处主动上报并在侧边栏展示错误。
+        setSendError(error instanceof Error ? error.message : String(error));
+        onError(error);
         throw error;
       }
     }
@@ -245,14 +266,21 @@ export function SideChat({
     };
     const choiceChanged = choicePatch.model !== undefined || choicePatch.effort !== undefined;
     try {
+      let forked: Thread | null = null;
       if (forkSourceId) {
-        const forked = await api.forkThread(forkSourceId, { grouped: true, forkKind: 'ask' });
+        try { forked = await api.forkThread(forkSourceId, { grouped: true, forkKind: 'ask' }); }
+        catch (error) {
+          if (!shouldFallbackSideChatFork(error)) throw error;
+        }
+      }
+      if (forked) {
         created = await api.updateThread(forked.id, {
           title,
           ...(choiceChanged ? { ...choicePatch, rememberModelChoice: true } : {}),
         });
         baseSeq.current = (await api.historyPosition(created.id)).snapshotSeq;
       } else {
+        const fallbackSourceId = sourceThreadId ?? forkSourceId ?? null;
         created = await api.createThread({
           agent,
           cwd,
@@ -260,7 +288,7 @@ export function SideChat({
           model: draftModel,
           effort: draftEffort,
           title,
-          ...(sourceThreadId ? { forkGroup: sourceThreadId, forkKind: 'ask' as const } : {}),
+          ...(fallbackSourceId ? { forkGroup: fallbackSourceId, forkKind: 'ask' as const } : {}),
         });
         if (choiceChanged) created = await api.updateThread(created.id, { ...choicePatch, rememberModelChoice: true });
         const { notes, body } = splitNotes(text);
@@ -268,11 +296,11 @@ export function SideChat({
         if (sourceTitle && notes.length) {
           firstText = withNotes(notes, withReferences(referenced.references, `${t('sideChat.notesFrom', sourceTitle)}\n\n${referenced.body}`));
         }
-        if (!api.demo && sourceThreadId
+        if (!api.demo && fallbackSourceId
           && referenced.references.length < 12
           && firstReferences.length < 12
-          && !referenced.references.some(item => item.kind === 'thread' && item.sourceId === sourceThreadId)) {
-          const sourceReference = await api.createReference({ kind: 'thread', sourceId: sourceThreadId }).catch(() => null);
+          && !referenced.references.some(item => item.kind === 'thread' && item.sourceId === fallbackSourceId)) {
+          const sourceReference = await api.createReference({ kind: 'thread', sourceId: fallbackSourceId }).catch(() => null);
           firstText = attachFallbackReference(firstText, sourceReference);
           if (sourceReference && !firstReferences.includes(sourceReference.id)) {
             firstReferences = [...firstReferences, sourceReference.id];
@@ -295,6 +323,9 @@ export function SideChat({
         if (created) void api.deleteThread(created.id).catch(() => undefined);
         setThread(null);
       }
+      // 显式在侧边栏内展示错误并同步上报，防止失败后草稿回填却毫无提示。
+      setSendError(error instanceof Error ? error.message : String(error));
+      onError(error);
       throw error;
     }
   };
@@ -370,6 +401,15 @@ export function SideChat({
             <IconClose />
           </button>
         </header>
+
+        {sendError && (
+          <div className="banner side-chat-error" role="alert">
+            <span>{sendError}</span>
+            <button type="button" className="icon-btn" aria-label={t('app.dismiss')} onClick={() => setSendError(null)}>
+              ×
+            </button>
+          </div>
+        )}
 
         <div className="side-chat-body" ref={scrollerRef} onScroll={onScroll}>
           {thread ? (

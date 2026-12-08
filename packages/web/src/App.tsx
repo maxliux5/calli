@@ -275,8 +275,8 @@ function fitDraftModelPreference(value: DraftModelPreference, models: ModelOptio
 }
 
 /** The model and thinking effort for one instance's members: a quiet mark until something is chosen. */
-function MemberModel({ agent, models, value, permission, part, onNeed, onChange, onPermission }: {
-  agent: AgentInfo; models: ModelOption[]; value: MemberDefault; onNeed: (agent: string, refresh?: boolean) => void; onChange: (value: MemberDefault) => void;
+function MemberModel({ api, agent, models, value, permission, part, onNeed, onChange, onPermission }: {
+  api?: Api | null; agent: AgentInfo; models: ModelOption[]; value: MemberDefault; onNeed: (agent: string, refresh?: boolean) => void; onChange: (value: MemberDefault) => void;
   /** The level in force, and how to change it; left out where the agent has no levels. */
   permission?: string; onPermission?: (mode: string) => void;
   /** One half only, drawn as the composer's own control rather than a quiet line: a member's box sits like the lead's. */
@@ -288,6 +288,8 @@ function MemberModel({ agent, models, value, permission, part, onNeed, onChange,
   return (<>
     {part !== 'model' && permission && onPermission && <PermissionPicker quietFor={quiet} modes={agent.capabilities.permissionModes} value={permission} canAsk={agent.capabilities.approvals ?? true} onChange={onPermission} />}
     {part !== 'permission' && <ModelPicker
+      api={api}
+      agent={agent.capabilities.quota ? agent.id : undefined}
       quietFor={quiet}
       catalog={agent.capabilities.modelCatalog}
       models={models}
@@ -2429,6 +2431,29 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const effort = selected ? selected.effort : draftEffort;
   const speed = selected ? selected.speed ?? null : draftSpeed;
 
+  const acceptPermissionDefault = (mode: string) => {
+    // The daemon stores one preference. Reflect it immediately on every compatible agent; agents
+    // that do not offer this level keep their own safe default.
+    setAgents((prev) => prev.map((item) => item.capabilities.permissionModes.includes(mode)
+      ? { ...item, capabilities: { ...item.capabilities, defaultPermissionMode: mode } }
+      : item));
+    const draftCaps = capsOf(draftAgent);
+    if (draftCaps?.permissionModes.includes(mode)) setDraftPermission(mode);
+  };
+
+  const changeDraftPermission = (mode: string) => {
+    const agent = draftAgent;
+    const before = draftPermission;
+    setDraftPermission(mode);
+    if (!agent || api.demo) return;
+    void api.savePermissionDefault(agent, mode)
+      .then((saved) => acceptPermissionDefault(saved.permissionMode))
+      .catch((error) => {
+        setDraftPermission((current) => current === mode ? before : current);
+        handleError(error);
+      });
+  };
+
   const updateSelected = (patch: { speed?: string | null; permissionMode?: string; model?: string | null; effort?: string | null }) => {
     if (!selected || isOptimisticThreadId(selected.id)) return;
     // Shown at once: a control that waits for the round trip snaps back to the old value first.
@@ -2635,7 +2660,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const value = teamDefaults[agent.id] ?? { model: null, effort: null };
     const level = value.permission ?? teamPermission;
     return (
-      <MemberModel agent={agent} models={modelsByAgent[agent.id] ?? []} value={value} onNeed={needModels} onChange={(next) => setMemberDefault(agent.id, next)}
+      <MemberModel api={api} agent={agent} models={modelsByAgent[agent.id] ?? []} value={value} onNeed={needModels} onChange={(next) => setMemberDefault(agent.id, next)}
         permission={agent.capabilities.permissionModes.includes(level) ? level : undefined} onPermission={(permission) => setMemberDefault(agent.id, { ...value, permission })} />
     );
   };
@@ -2686,7 +2711,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       value={permission}
       canAsk={activeCaps?.approvals ?? true}
       openSignal={permissionSignal}
-      onChange={(m) => (selected ? updateSelected({ permissionMode: m }) : setDraftPermission(m))}
+      onChange={(m) => (selected ? updateSelected({ permissionMode: m }) : changeDraftPermission(m))}
     />
   </>);
 
@@ -2763,6 +2788,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         compactDisabled={(selected.queued?.length ?? 0) >= MAX_QUEUED}
       />}
       <ModelPicker
+        api={api}
+        agent={activeCaps?.quota ? activeAgent : undefined}
         preferenceStatus={!selected ? modelPreferences.status : undefined}
         onRetryPreference={() => void modelPreferences.refresh()}
         catalog={activeCaps?.modelCatalog}
@@ -3566,7 +3593,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
       {agentsOpen && coordination && <AgentPanel key={`${coordination.rootId}:${agentsStart ?? ''}`} start={agentsStart} api={api} memberApi={(id) => new Api(token ?? '', '', id)} team={coordination} agents={agents} memberModel={(thread, part) => {
         const a = agents.find((v) => v.id === thread.agent);
-        return a ? <MemberModel part={part} agent={a} models={modelsByAgent[a.id] ?? []} value={{ model: thread.model ?? null, effort: thread.effort ?? null }} onNeed={needModels} onChange={({ model, effort }) => { void api.updateThread(thread.id, { model, effort }).then(() => refreshThreads()).catch(handleError); }}
+        return a ? <MemberModel api={api} part={part} agent={a} models={modelsByAgent[a.id] ?? []} value={{ model: thread.model ?? null, effort: thread.effort ?? null }} onNeed={needModels} onChange={({ model, effort }) => { void api.updateThread(thread.id, { model, effort }).then(() => refreshThreads()).catch(handleError); }}
           permission={a.capabilities.permissionModes.length ? thread.permissionMode : undefined} onPermission={(permissionMode) => { void api.updateThread(thread.id, { permissionMode }).then(() => refreshThreads()).catch(handleError); }} /> : null;
       }} leadAgent={threads.find((t) => t.id === coordination.rootId)?.agent} phone={compact} onClose={() => setAgentsOpen(false)} onOpen={thread => { openThread(thread); setAgentsOpen(false); }} onAdjust={(name, draft) => { setAgentsOpen(false); setSelectedId(coordination.rootId); setRestore({ text: t('app.adjustTask', name) + draft, nonce: Date.now() }); }} onRefresh={() => { void refreshThreads(); }} onError={handleError} noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor} onOpenFile={openFileLink} />}
       {/* On a computer what the overview opens goes in the column beside the conversation: the whole list of a group here; a page or a file's changes opened from it take its place, with a way back. */}
@@ -3709,7 +3736,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           quoteText={sideAsk.text}
           sourceTitle={(sideAsk.source ?? selected)?.title ?? null}
           sourceThreadId={(sideAsk.source ?? selected)?.id ?? null}
-          forkSourceId={sideAsk.source ? (capsOf(sideAsk.source.agent)?.fork && !forkBlocked(sideAsk.source) ? sideAsk.source.id : null) : selected && activeCaps?.fork && !forkBlocked(selected) ? selected.id : null}
+          forkSourceId={(() => { const s = sideAsk.source ?? selected; const c = s ? capsOf(s.agent) : undefined; return s && c?.fork && !forkBlocked(s) && (s.status !== 'running' || c.forkAt) ? s.id : null; })()}
           attachBlocked={sideAgentInfo?.capabilities.images === false ? t('app.noImages', agentLabel(sideAgent)) : null}
           onClose={() => setSideAsk(null)}
           onError={handleError}

@@ -603,6 +603,12 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, await manager.listAgents());
     }
 
+    // Validate through the selected agent, then save one global default for future threads.
+    if (method === 'PUT' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'default-permission' && !parts[4]) {
+      const body = await readJson(req);
+      return sendJson(res, 200, { permissionMode: manager.rememberPermissionDefault(parts[2], body.permissionMode) });
+    }
+
     // GET /api/agents/supported: all agent types supported by the hub
     if (method === 'GET' && path === '/api/agents/supported') {
       if (!registry) throw new HttpError(404, 'this daemon has no agent registry');

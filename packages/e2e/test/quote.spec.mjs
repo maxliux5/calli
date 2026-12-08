@@ -195,3 +195,64 @@ test('a picture attached to the composer can be looked at full size before sendi
   await page.locator('.attachment-remove').click();
   await page.locator('.attachment img').waitFor({ state: 'detached', timeout: 3_000 });
 });
+
+test('side chat falls back to a referenced thread when native fork fails (e.g. agy running) and surfaces fatal send errors', async () => {
+  await openUi(page, daemon);
+  await page.locator('.sidebar .thread-title').first().click();
+  await page.getByText('hi there quoteselect').first().waitFor({ timeout: 15_000 });
+
+  // 模拟 agy 运行中或本地会话不可克隆导致 /fork 返回 400：点击发送应自动降级并成功发送。
+  const rejectFork = (route) => route.fulfill({
+    status: 400,
+    contentType: 'application/json',
+    body: JSON.stringify({ error: 'agy can only fork a whole conversation' }),
+  });
+  await page.route('**/api/threads/*/fork', rejectFork);
+  try {
+    await selectStartOfAnswer(7);
+    await page.locator('.selection-menu').waitFor({ timeout: 5_000 });
+    await page.locator('.selection-menu button', { hasText: '在侧边栏提问' }).click();
+    await page.locator('.side-chat').waitFor({ timeout: 5_000 });
+
+    await page.locator('.side-chat textarea').fill('fallback works');
+    await page.locator('.side-chat .send-btn').click();
+    await page.locator('.side-chat .row.user .bubble').last().waitFor({ timeout: 10_000 });
+    assert.equal(await page.locator('.side-chat .row.user .bubble').last().innerText(), 'fallback works');
+    assert.equal(await page.locator('.side-chat .side-chat-error').count(), 0);
+  } finally {
+    await page.unroute('**/api/threads/*/fork', rejectFork);
+  }
+
+  await page.keyboard.press('Escape');
+  await page.locator('.side-chat').waitFor({ state: 'detached', timeout: 5_000 });
+
+  // 不可降级错误（如创建线程/发消息失败）应在侧边栏内展示可见报错且保留草稿。
+  const failCreate = (route) => {
+    if (route.request().method() === 'POST') {
+      return route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'side chat backend exploded' }),
+      });
+    }
+    return route.continue();
+  };
+  await page.route('**/api/threads/*/fork', rejectFork);
+  await page.route('**/api/threads', failCreate);
+  try {
+    await selectStartOfAnswer(7);
+    await page.locator('.selection-menu').waitFor({ timeout: 5_000 });
+    await page.locator('.selection-menu button', { hasText: '在侧边栏提问' }).click();
+    await page.locator('.side-chat').waitFor({ timeout: 5_000 });
+
+    await page.locator('.side-chat textarea').fill('keep my draft');
+    await page.locator('.side-chat .send-btn').click();
+    const errBanner = page.locator('.side-chat .side-chat-error');
+    await errBanner.waitFor({ timeout: 5_000 });
+    assert.match(await errBanner.innerText(), /side chat backend exploded/);
+    assert.equal(await page.locator('.side-chat textarea').inputValue(), 'keep my draft');
+  } finally {
+    await page.unroute('**/api/threads/*/fork', rejectFork);
+    await page.unroute('**/api/threads', failCreate);
+  }
+});
