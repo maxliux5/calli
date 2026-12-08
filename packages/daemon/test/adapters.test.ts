@@ -1636,13 +1636,18 @@ test('CodexAppServerAdapter: pictures go as file paths', async () => {
   await session.close();
 });
 
-test('formQuestions: a custom-answer companion joins its choice, and only its choice', () => {
+test('formQuestions: a custom or other-answer companion joins its choice, and only its choice', () => {
   const choice = { type: 'string', oneOf: [{ const: 'a', title: 'A' }] };
   const asked = formQuestions({ type: 'object', properties: {
     question_0: choice, question_0_custom: { type: 'string', title: 'Other' },
     question_1: choice, question_1_custom: { type: 'string', title: 'Other' },
+    q1: choice, q1_other: { type: 'string', title: 'Other' },
   } }, 'message');
-  assert.deepEqual(asked?.map(q => [q.id, q.note?.id]), [['question_0', 'question_0_custom'], ['question_1', 'question_1_custom']]);
+  assert.deepEqual(asked?.map(q => [q.id, q.note?.id]), [
+    ['question_0', 'question_0_custom'],
+    ['question_1', 'question_1_custom'],
+    ['q1', 'q1_other'],
+  ]);
 
   // A companion whose choice is missing, or itself required, stays a question of its own.
   const orphan = formQuestions({ type: 'object', properties: { note_custom: { type: 'string' }, question_0: choice } }, 'message');

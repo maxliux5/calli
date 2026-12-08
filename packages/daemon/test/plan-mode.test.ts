@@ -87,16 +87,16 @@ test('claude: independent form questions stay separate, each choice keeping its 
   const s = await new ClaudeAcpAdapter(fixture('acp')).start({ cwd: here, workMode: 'plan' });
   try {
     const result = await s.prompt(input('plan-question-steps'), { ...hooks(events), requestInput: async r => {
-      assert.deepEqual(r.questions.map(q => q.id), ['question_0', 'question_1']);
+      assert.deepEqual(r.questions.map(q => q.id), ['question_0', 'q1']);
       assert.deepEqual(r.questions[0].note, { id: 'question_0_custom' });
-      assert.equal(r.questions[1].note, undefined);
-      return { answers: { question_0: ['先做桌面'], question_1: ['需要截图'] } };
+      assert.deepEqual(r.questions[1].note, { id: 'q1_other' });
+      return { answers: { question_0: ['先做桌面'], q1: ['需要截图'] } };
     } });
     assert.equal(result.stopReason, 'end_turn');
     const text = events.filter(e => e.type === 'message.delta').map(e => e.data.text).join('');
     assert.match(text, /"question_0":"先做桌面"/);
-    assert.match(text, /"question_1":"需要截图"/);
-    assert.doesNotMatch(text, /question_0_custom/, 'the untouched note is not sent to the agent');
+    assert.match(text, /"q1":"需要截图"/);
+    assert.doesNotMatch(text, /question_0_custom|q1_other/, 'untouched notes are not sent to the agent');
   } finally { await s.close(); }
 });
 

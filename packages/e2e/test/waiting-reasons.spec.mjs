@@ -92,17 +92,25 @@ test('an optional note shares the choice card; only independent questions get th
     await ask();
     const sheet = page.getByRole('dialog', { name: '智能体提问' });
     await sheet.waitFor();
+    const finishSecond = async (otherText) => {
+      await sheet.getByRole('radio', { name: /需要截图/ }).click();
+      const other = sheet.getByPlaceholder('补充或自己的回答（可选）');
+      await other.waitFor();
+      assert.equal(await sheet.locator('.sheet-count').textContent(), '2/2', 'q1_other shares the second choice card');
+      if (otherText) await other.fill(otherText);
+      await sheet.getByRole('button', { name: '提交', exact: true }).click();
+      await sheet.waitFor({ state: 'detached' });
+    };
     await sheet.getByRole('radio', { name: /桌面和手机/ }).click();
     const note = sheet.getByPlaceholder('补充或自己的回答（可选）');
     await note.waitFor();
     const next = sheet.getByRole('button', { name: '下一步', exact: true });
     assert.equal(await next.isEnabled(), true, 'a pick alone moves the form on');
     await next.click();
-    await sheet.getByRole('radio', { name: /需要截图/ }).click();
-    await sheet.waitFor({ state: 'detached' });
+    await finishSecond();
     let answer = await echoed(turns);
     assert.ok(answer.includes('桌面和手机') && answer.includes('需要截图'), answer);
-    assert.ok(!answer.includes('question_0_custom'), `the empty optional field is not sent to the agent: ${answer}`);
+    assert.ok(!answer.includes('question_0_custom') && !answer.includes('q1_other'), `empty optional fields are not sent to the agent: ${answer}`);
 
     // A note beside the pick returns under the agent's own field, in one submit.
     await ask();
@@ -110,18 +118,17 @@ test('an optional note shares the choice card; only independent questions get th
     await sheet.getByRole('radio', { name: /先做桌面/ }).click();
     await note.fill('先做桌面，但要快');
     await sheet.getByRole('button', { name: '下一步', exact: true }).click();
-    await sheet.getByRole('radio', { name: /需要截图/ }).click();
-    await sheet.waitFor({ state: 'detached' });
+    await finishSecond('截图只留合成数据');
     answer = await echoed(turns);
     assert.ok(answer.includes('"question_0":"先做桌面"') && answer.includes('"question_0_custom":"先做桌面，但要快"'), answer);
+    assert.ok(answer.includes('"q1":"需要截图"') && answer.includes('"q1_other":"截图只留合成数据"'), answer);
 
     // A note instead of a pick is the choice's answer: the untouched choice is not sent.
     await ask();
     await sheet.waitFor();
     await note.fill('都不选，听我的');
     await sheet.getByRole('button', { name: '下一步', exact: true }).click();
-    await sheet.getByRole('radio', { name: /需要截图/ }).click();
-    await sheet.waitFor({ state: 'detached' });
+    await finishSecond();
     answer = await echoed(turns);
     assert.ok(answer.includes('"question_0_custom":"都不选，听我的"'), answer);
     assert.ok(!answer.includes('"question_0"'), `an untouched choice is not sent: ${answer}`);

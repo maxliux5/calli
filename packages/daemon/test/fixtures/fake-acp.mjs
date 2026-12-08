@@ -543,7 +543,8 @@ rl.on('line', async (line) => {
         out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '分步表单', requestedSchema: { type: 'object', properties: {
           question_0: { type: 'string', description: '先做哪一端', oneOf: [{ const: '桌面和手机', title: '桌面和手机' }, { const: '先做桌面', title: '先做桌面' }] },
           question_0_custom: { type: 'string', title: '补充说明' },
-          question_1: { type: 'string', description: '要不要截图', oneOf: [{ const: '需要截图', title: '需要截图' }, { const: '不用截图', title: '不用截图' }] },
+          q1: { type: 'string', description: '要不要截图', oneOf: [{ const: '需要截图', title: '需要截图' }, { const: '不用截图', title: '不用截图' }] },
+          q1_other: { type: 'string', title: 'Other' },
         } } } });
         return;
       }
