@@ -172,12 +172,18 @@ test('topicFamilyBuckets shows only supervised child branches on the topic root 
   assert.deepEqual(buckets.working.map((t) => t.id), ['b-run']);
   assert.deepEqual(buckets.done.map((t) => t.id), ['b-done', 'b-rev']);
 
-  // Child branches never render a family supervision dock.
+  // Pure worker branches (supervised=true or ask) never render a family supervision dock.
   const childBuckets = topicFamilyBuckets(runningBranch, all);
   assert.equal(childBuckets.total, 0);
   assert.deepEqual(childBuckets.needsYou, []);
   assert.deepEqual(childBuckets.working, []);
   assert.deepEqual(childBuckets.done, []);
+  assert.equal(topicFamilyBuckets(manualAsk, all).total, 0);
+
+  // User-initiated manual forks/handoffs (supervised=false, forkKind!='ask') can still supervise the topic's workers.
+  const handoffBuckets = topicFamilyBuckets(manualFork, all);
+  assert.equal(handoffBuckets.total, 5);
+  assert.deepEqual(handoffBuckets.needsYou.map((t) => t.id), ['b-wait', 'b-err']);
 });
 
 test('patrolTurnMeta classifies non-silent supervision wake turns and ignores silent or human turns', () => {

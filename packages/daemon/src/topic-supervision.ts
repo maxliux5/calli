@@ -115,6 +115,19 @@ export function isTopicChild(thread: { id: string; forkGroup?: string | null } |
   return Boolean(thread?.forkGroup && thread.forkGroup !== thread.id);
 }
 
+/**
+ * True when a thread is locked to pure worker execution (cannot dispatch, supervise, or steer
+ * other branches): either an actively supervised sub-agent (`supervised: true`) or a quick
+ * side-chat ask (`forkKind: 'ask'`). User-initiated manual forks and handoff continuations
+ * (`supervised: false`, `forkKind !== 'ask'`) remain first-class working conversations that can
+ * dispatch and supervise their own workers.
+ */
+export function isPureWorkerBranch(
+  thread: { id: string; forkGroup?: string | null; supervised?: boolean; forkKind?: string | null } | null | undefined,
+): boolean {
+  return Boolean(isTopicChild(thread) && (thread?.supervised || thread?.forkKind === 'ask'));
+}
+
 function parseDoneWhen(raw: unknown): string | null {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
@@ -472,12 +485,26 @@ export class TopicSupervision {
     if (this.push === push) this.push = null;
   }
 
-  /** Returns the active non-archived topic root supervising `threadId`, or null when not a muted supervised child. */
+  /** Returns the active non-archived supervisor (active watch owner, spawner, or topic root) for a supervised worker, or null. */
   supervisorOf(threadId: string): ThreadRecord | null {
     const thread = this.store.getThread(threadId);
     if (!thread || !thread.supervised || !isTopicChild(thread)) return null;
-    const root = this.store.getThread(thread.forkGroup!);
-    if (!root || root.archivedAt || isTopicChild(root)) return null;
+    const groupId = thread.forkGroup!;
+    const watches = this.watches();
+    for (const watch of Object.values(watches)) {
+      if (watch.exhausted || watch.ownerId === threadId) continue;
+      const candidate = this.store.getThread(watch.ownerId);
+      if (!candidate || candidate.archivedAt || isPureWorkerBranch(candidate)) continue;
+      if ((candidate.forkGroup || candidate.id) === groupId) return candidate;
+    }
+    if (thread.forkedFrom && thread.forkedFrom !== threadId) {
+      const parent = this.store.getThread(thread.forkedFrom);
+      if (parent && !parent.archivedAt && !isPureWorkerBranch(parent) && (parent.forkGroup || parent.id) === groupId) {
+        return parent;
+      }
+    }
+    const root = this.store.getThread(groupId);
+    if (!root || root.archivedAt || isPureWorkerBranch(root)) return null;
     return root;
   }
 
@@ -592,12 +619,12 @@ export class TopicSupervision {
 
   start(): void {
     if (this.unsubscribe) return;
-    // Self-heal any persisted legacy watches on child branches (single-level supervision only).
+    // Self-heal any persisted legacy watches on pure worker branches (single-level supervision only).
     const watches = this.watches();
     let cleaned = false;
     for (const ownerId of Object.keys(watches)) {
       const owner = this.store.getThread(ownerId);
-      if (!owner || owner.archivedAt || isTopicChild(owner)) {
+      if (!owner || owner.archivedAt || isPureWorkerBranch(owner)) {
         delete watches[ownerId];
         cleaned = true;
       }
@@ -740,7 +767,7 @@ export class TopicSupervision {
   }
 
   view(threadId: string): TopicWatchView | null {
-    if (isTopicChild(this.store.getThread(threadId))) return null;
+    if (isPureWorkerBranch(this.store.getThread(threadId))) return null;
     const w = this.watches()[threadId];
     if (!w) return null;
     return {
@@ -811,18 +838,19 @@ export class TopicSupervision {
   /** Enriches `calli related` output with live progress, pending prompts, and supervision capability. */
   enrichRelated(owner: string, listing: RelatedThreadListing): EnrichedRelatedListing {
     const ownerRecord = this.store.getThread(owner);
-    const ownerIsChild = isTopicChild(ownerRecord);
+    const ownerIsPureWorker = isPureWorkerBranch(ownerRecord);
     const familyIds = this.manager.forkFamilyIds(owner);
     const criteria = this.criteriaMap();
     const threads: EnrichedRelatedThreadItem[] = listing.threads.map((item) => {
       const local = !item.remote && !item.archived;
       const record = local ? this.store.getThread(item.id) : null;
       const supervised = Boolean(record?.supervised);
-      // Single-level supervision: only the topic root supervises local branches; child branches stay read-only.
+      // Single-level supervision: topic roots and manual handoff/fork sessions can supervise child branches; pure workers stay read-only.
       const canSupervise = Boolean(
-        !ownerIsChild
+        !ownerIsPureWorker
         && local
         && record
+        && isTopicChild(record)
         && familyIds.has(item.id)
         && item.id !== owner
         && (record.forkKind !== 'ask' || supervised),
@@ -852,16 +880,16 @@ export class TopicSupervision {
     return {
       ...listing,
       threads,
-      watch: ownerIsChild ? null : this.view(owner),
+      watch: ownerIsPureWorker ? null : this.view(owner),
     };
   }
 
-  /** Enforces single-level supervision: only the topic root may dispatch, watch, or steer branches. */
+  /** Enforces single-level supervision: pure workers (dispatched sub-agents or side-chat asks) cannot dispatch or steer branches. */
   private assertIsTopicSupervisor(owner: string) {
     if (owner === 'operator') throw new HttpError(403, 'supervision commands require thread-scoped credentials');
     const ownerThread = this.manager.getThread(owner);
-    if (isTopicChild(ownerThread)) {
-      throw new HttpError(403, '子分支仅负责执行当前任务，不能派发、督办或干预其他分支；如需拆分或调整请在主对话处理');
+    if (isPureWorkerBranch(ownerThread)) {
+      throw new HttpError(403, '受督办子分支仅负责执行当前任务，不能派发、督办或干预其他分支；如需拆分或调整请在主对话处理');
     }
     return ownerThread;
   }
@@ -877,6 +905,9 @@ export class TopicSupervision {
     const target = this.store.getThread(targetId);
     if (!target) throw new HttpError(404, 'target thread not found');
     if (target.archivedAt) throw new HttpError(409, 'target thread is archived');
+    if (!isTopicChild(target)) {
+      throw new HttpError(403, '不能把话题主对话当作子分支来督办或干预');
+    }
     if (target.forkKind === 'ask' && !target.supervised) {
       throw new HttpError(403, '划词追问会话默认不纳入督办；如需接管请在侧栏菜单中手动纳入督办');
     }
@@ -1583,7 +1614,7 @@ export class TopicSupervision {
       at: now,
     });
     let pushed: PushRecord | null = null;
-    if (visibility === 'user' && !isTopicChild(this.store.getThread(owner)) && !this.wasSupervisorPushed(owner, turnId)) {
+    if (visibility === 'user' && !isPureWorkerBranch(this.store.getThread(owner)) && !this.wasSupervisorPushed(owner, turnId)) {
       const listing = this.enrichRelated(owner, this.manager.forkFamilyList(owner));
       const counts = this.summarizeFamily(listing.threads);
       const kind = counts.needsYou > 0 ? 'needs_user' : 'summary';
@@ -1718,7 +1749,7 @@ export class TopicSupervision {
     if (!event.threadId || !event.turnId || !this.push) return;
     if (event.data.stopReason === 'cancelled' || event.data.imported || event.data.fromTerminal || event.data.quiet === true) return;
     const owner = this.store.getThread(event.threadId);
-    if (!owner || owner.archivedAt || isTopicChild(owner)) return;
+    if (!owner || owner.archivedAt || isPureWorkerBranch(owner)) return;
     if (this.wasSupervisorPushed(owner.id, event.turnId)) return;
 
     const turnEvents = this.store.listTurnEvents(owner.id, event.turnId);
@@ -1800,7 +1831,7 @@ export class TopicSupervision {
     const isChildRequest = event.type === 'input.request' || event.type === 'approval.request';
     for (const watch of activeOwners) {
       const ownerThread = this.store.getThread(watch.ownerId);
-      if (!ownerThread || ownerThread.archivedAt || isTopicChild(ownerThread)) {
+      if (!ownerThread || ownerThread.archivedAt || isPureWorkerBranch(ownerThread)) {
         this.disableWatch(watch.ownerId, false);
         continue;
       }
@@ -1866,7 +1897,7 @@ export class TopicSupervision {
   private autoAnswerSafeRequests(ownerId: string): void {
     if (!this.dispatchSettings().autoApprove) return;
     const owner = this.store.getThread(ownerId);
-    if (!owner || owner.archivedAt || isTopicChild(owner)) return;
+    if (!owner || owner.archivedAt || isPureWorkerBranch(owner)) return;
     const listing = this.enrichRelated(ownerId, this.manager.forkFamilyList(ownerId));
     for (const branch of listing.threads) {
       if (!branch.canSupervise || !branch.supervised || branch.archived || branch.remote) continue;
@@ -1906,7 +1937,7 @@ export class TopicSupervision {
       const watch = watches[ownerId];
       if (!watch || watch.exhausted) return false;
       const owner = this.store.getThread(ownerId);
-      if (!owner || owner.archivedAt || isTopicChild(owner)) {
+      if (!owner || owner.archivedAt || isPureWorkerBranch(owner)) {
         this.disableWatch(ownerId, false);
         return false;
       }

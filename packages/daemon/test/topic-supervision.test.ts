@@ -1242,3 +1242,78 @@ test('supervised children stay muted on unread/notice, wake supervisor on child 
     await h.close();
   }
 });
+
+test('manual handoff continuations (supervised=false) can dispatch & supervise workers while dispatched workers and asks remain locked', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: '已完成\n[进度] 待验收：单测全过' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const originalRoot = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '🛠️读技术方案并开始写代码' });
+    // User hands off / switches agent into a continuation session (forkGroup = originalRoot.id, supervised = false).
+    const handoff = await h.manager.createThread({
+      agent: 'fake',
+      cwd: h.dir,
+      title: '继续，晚上我的要求，完成被动逻辑',
+      forkedFrom: originalRoot.id,
+      forkGroup: originalRoot.id,
+      forkKind: 'handoff',
+    });
+    assert.equal(handoff.supervised, false);
+
+    // 1. Handoff continuation receives full supervision prompt & can spawn a supervised worker.
+    await h.manager.startTurn(handoff.id, { text: '帮我派发子分支实现插件', fromUser: true });
+    await waitFor(() => h.manager.getThread(handoff.id).status !== 'running');
+    const handoffPrompt = String(h.store.listEventsOfType(handoff.id, 'turn.started').at(-1)!.data.text);
+    assert.match(handoffPrompt, /calli related spawn/);
+
+    const handoffEnv = h.borrowing.environment(handoff.id)!;
+    const worker = await h.runCli(
+      ['related', 'spawn', '--tag', 'wecom-plugin', '--done', '完成插件输出源码', '--text', '实现企微插件'],
+      handoffEnv,
+    );
+    assert.equal(worker.action, 'spawn');
+    assert.equal(h.manager.getThread(worker.id).forkGroup, originalRoot.id);
+    assert.equal(h.manager.getThread(worker.id).forkedFrom, handoff.id);
+    assert.equal(h.manager.getThread(worker.id).supervised, true);
+    assert.equal(h.manager.topicSupervision.view(handoff.id)?.active, true, 'watch arms on the handoff supervisor');
+    assert.equal(h.manager.topicSupervision.supervisorOf(worker.id)?.id, handoff.id, 'worker supervisor resolves to handoff, not stale root');
+    await waitFor(() => h.manager.getThread(worker.id).status !== 'running');
+
+    // Handoff cannot accidentally steer the original topic root as a child.
+    await assert.rejects(
+      () => h.runCli(['related', 'say', originalRoot.id, '--text-file', '-'], handoffEnv, '反向操控根会话'),
+      /不能把话题主对话当作子分支/,
+    );
+
+    // 2. The dispatched worker (supervised=true) is STILL locked as a pure worker (403 on spawn/watch/say).
+    const workerEnv = h.borrowing.environment(worker.id)!;
+    await assert.rejects(
+      () => h.runCli(['related', 'spawn', '--text', '禁止套娃'], workerEnv),
+      /受督办子分支仅负责执行当前任务/,
+    );
+    await assert.rejects(
+      () => h.runCli(['related', 'watch', 'on'], workerEnv),
+      /受督办子分支仅负责执行当前任务/,
+    );
+
+    // 3. Quick side-chat ask (forkKind='ask') also remains locked from spawning.
+    const ask = await h.manager.createThread({
+      agent: 'fake',
+      cwd: h.dir,
+      title: '划词追问',
+      forkGroup: originalRoot.id,
+      forkKind: 'ask',
+    });
+    const askEnv = h.borrowing.environment(ask.id)!;
+    await assert.rejects(
+      () => h.runCli(['related', 'spawn', '--text', '追问里不能派活'], askEnv),
+      /受督办子分支仅负责执行当前任务/,
+    );
+  } finally {
+    await h.close();
+  }
+});

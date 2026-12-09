@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import { folderName } from '../paths';
 import {
   BRANCH_COLLAPSE_MIN,
+  isPureWorkerBranch,
   markDoneSeen,
   readSeenDoneMap,
   topicFamilyBuckets,
@@ -12,7 +13,7 @@ import {
   type SupervisionAnswerEntry,
   type SupervisionBranchEntry,
 } from '../supervision';
-export { topicFamilyBuckets };
+export { isPureWorkerBranch, topicFamilyBuckets };
 import { clockLabel, type SupervisionAction } from '../timeline';
 import { Popover } from './Popover';
 import {
@@ -974,10 +975,10 @@ export function TopicSupervisionDock({
   const buckets = useMemo(() => topicFamilyBuckets(thread, threads), [thread, threads]);
   const agentsById = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a])), [agents]);
   const unseenDone = useMemo(() => unseenDoneThreads(buckets.done, seenDone), [buckets.done, seenDone]);
-  const isChildBranch = Boolean(thread.forkGroup && thread.forkGroup !== thread.id);
-  const watch = !isChildBranch && thread.supervision?.active ? thread.supervision : null;
+  const isPureWorker = isPureWorkerBranch(thread);
+  const watch = !isPureWorker && thread.supervision?.active ? thread.supervision : null;
 
-  if (isChildBranch || (buckets.total === 0 && !watch)) return null;
+  if (isPureWorker || (buckets.total === 0 && !watch)) return null;
 
   const stopWatch = async (close: () => void) => {
     setStopping(true);

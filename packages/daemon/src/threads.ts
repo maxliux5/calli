@@ -1255,11 +1255,12 @@ export class ThreadManager {
   /** Compact, on-demand directory of sibling conversations in the same grouped fork family. */
   private forkDirectoryBlock(thread: ThreadRecord, rawText = ''): string | null {
     const isChild = Boolean(thread.forkGroup && thread.forkGroup !== thread.id);
+    const isPureWorker = Boolean(isChild && (thread.supervised || thread.forkKind === 'ask'));
     const hasCollaboration = Boolean(this.coordination?.metadata(thread.id));
     const family = this.collectForkFamily(thread.id);
     const hasFamily = Boolean(family && family.hasGroupedForks && family.entries.length);
     if (!hasFamily) {
-      if (isChild || hasCollaboration) return null;
+      if (isPureWorker || hasCollaboration) return null;
       // Zero extra tokens on ordinary threads without branches unless the user explicitly invokes supervision/delegation.
       if (!/(?:督办|督促|接力分支|子分支|派(?:个)?子|派发|派活|派给|开(?:个)?分支|接手(?:推进|分支)?|盯着做完|定时巡检|\bsupervis)/i.test(rawText)) {
         return null;
@@ -1294,14 +1295,14 @@ export class ThreadManager {
             ? '等待回答'
             : null;
       const state = waiting ?? (t!.doneAt ? '已完成' : t!.status === 'running' ? '运行中' : t!.status === 'error' ? '出错' : '空闲');
-      const supMark = !isChild && t!.forkGroup && t!.supervised ? '，督办中' : '';
+      const supMark = !isPureWorker && t!.forkGroup && t!.supervised ? '，督办中' : '';
       return `- ${label}（id: ${t!.id}，状态: ${state}${supMark}）`;
     });
     if (omitted.length) {
       const extra = notes.length ? `，含 ${notes.join('、')}` : '';
       lines.push(`共 ${family!.entries.length} 个关联会话，此处仅列最近 ${shown.length} 个（另有 ${omitted.length} 个未列出${extra}），查看全部请用 \`calli related\`。`);
     }
-    if (isChild) {
+    if (isPureWorker) {
       const workerRule = thread.supervised
         ? '\n你正在执行主对话派发的子任务：专注当前范围并在停下时写清结果、证据与 `[进度]` 状态；不要派生子分支、不要开启督办、不要干预其他会话；受督办子分支已静音，不要调用 `calli notify` 直接打扰用户，由主对话核验汇总后统一通知。'
         : '';
@@ -1957,8 +1958,8 @@ export class ThreadManager {
     } : null;
     const failed = thread.status === 'error' ? this.store.lastTurnFailure(thread.id) : null;
     const failure = failed ? { code: failed.code, message: failed.message.slice(0, 500), at: failed.at } : null;
-    const isTopicChild = Boolean(thread.forkGroup && thread.forkGroup !== thread.id);
-    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isTopicChild ? null : this.topicSupervision.view(thread.id), worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
+    const isPureWorker = Boolean(thread.forkGroup && thread.forkGroup !== thread.id && (thread.supervised || thread.forkKind === 'ask'));
+    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
   }
 
   /**

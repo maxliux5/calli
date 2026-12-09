@@ -6,7 +6,7 @@
 
 让 Calli 里每一个有接力分支的话题主会话，都默认拥有类似 Persona 主对话的督办体验：
 
-1. **单层主从，收口本机主从派活**：只有话题主会话（root）拥有派发与督办能力（`calli related spawn / answer / say / takeover / accept / stop / watch`）和底部三胶囊；子分支锁死为纯执行者（只保留只读 `calli history` / `calli related`，不注入派活/督办指令、不显示底部三胶囊、服务端拒绝子分支再 `spawn` / `watch` / 干预兄弟或主对话）。显式「协作（`coordination`）」退居跨机器 `agent@host`、固定团队模板与成员间 `@` 互发场景，不再与 `calli related spawn` 双轨混用。
+1. **单层主从，收口本机主从派活**：话题主会话以及用户手动「⇄ 续接（handoff）」/「⑂ 分叉（fork）」出的工作会话（`supervised: false`）都拥有派发与督办能力（`calli related spawn / answer / say / takeover / accept / stop / watch`）和底部三胶囊；被派出的受督办子分支（`supervised: true`）与划词追问（`forkKind: 'ask'`）锁死为纯执行/只读角色（只保留只读 `calli history` / `calli related`，不注入派活/督办指令、不显示底部三胶囊、服务端拒绝再 `spawn` / `watch` / 干预兄弟或主对话）。显式「协作（`coordination`）」退居跨机器 `agent@host`、固定团队模板与成员间 `@` 互发场景，不再与 `calli related spawn` 双轨混用。
 2. **手动分叉与受督办子任务分层**：`calli related spawn` / `takeover` 派出的子分支默认带 `supervised: true`（可选 `--done 验收要点`），进入底部三胶囊与持续督办；手动 `⑂ 分叉` / `⇄ 接力` / `划词追问` 默认 `supervised: false`，保持只读关联、不自动纳入督办也不插主对话卡片，需要时可在 `⋯` / 侧栏右键手动「纳入主对话督办」或由主对话显式接管。
 3. **防队列踩踏与人优先**：主对话对同一子分支发出的 `主对话推进：`（及主对话上的督办巡检唤醒）在排队时按 `replaceKey` 原地合并替换，最多保留最新一条；用户在子分支直接发消息时优先排在自动化推进之前，并触发 2 分钟人机退让期，避免主对话与人抢着指挥同一子分支。
 4. **验收闭环与服务端红线硬守卫**：选择题、计划确认及非红线单次工具审批允许主对话代点，并在双端留审计记录；红线操作一律拒绝自动执行。主对话核验证据不达标时用 `calli related say` 打回续做，达标后用 `calli related accept <id> [--note 摘要]` 标为已完成并收进「已完成」胶囊。

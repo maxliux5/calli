@@ -8,12 +8,12 @@ export const waitingLabel = (thread: Thread): string => t(`notices.${waitingReas
 
 /** Threads that want attention: waiting for a response, or finished and not yet looked at. Snoozed threads and muted supervised child branches want none. */
 export function attentionCount(threads: Thread[], viewingId: string | null): number {
-  const activeRoots = new Set(
+  const activeSupervisorGroups = new Set(
     threads
-      .filter((t) => !t.archivedAt && (!t.forkGroup || t.forkGroup === t.id))
-      .map((t) => t.id),
+      .filter((t) => !t.archivedAt && !(t.forkGroup && t.forkGroup !== t.id && (t.supervised || t.forkKind === 'ask')))
+      .map((t) => t.forkGroup || t.id),
   );
-  return threads.filter((t) => !isMutedSupervisedChild(t, activeRoots) && threadAttention(t, viewingId) !== null).length;
+  return threads.filter((t) => !isMutedSupervisedChild(t, activeSupervisorGroups) && threadAttention(t, viewingId) !== null).length;
 }
 
 /** The browser tab title: the count goes first so it survives a narrow tab. */

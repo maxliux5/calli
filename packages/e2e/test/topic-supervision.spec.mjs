@@ -294,10 +294,12 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await page.getByRole('menuitem', { name: '移出主对话督办', exact: true }).waitFor();
   await page.keyboard.press('Escape');
 
-  // Visit manual fork: not in main dock, no dock on itself, and menu offers "纳入主对话督办".
+  // Visit manual fork (supervised=false): excluded from main dock, can still open '+' supervise menu on its own, and menu offers "纳入主对话督办".
   await page.goto(`${daemon.base}/#/thread/${encodeURIComponent(manualFork.id)}`);
   await page.locator('.topbar-title', { hasText: '手动平行探索' }).waitFor({ timeout: 10_000 });
-  assert.equal(await page.locator('.tsup-dock').count(), 0);
+  await page.locator('.composer-add').click();
+  await page.locator('.command-menu button[role="option"]', { hasText: '督办' }).waitFor();
+  await page.keyboard.press('Escape');
   await page.locator('.topbar-more').click();
   await page.getByRole('menuitem', { name: '纳入主对话督办', exact: true }).waitFor();
   await page.keyboard.press('Escape');

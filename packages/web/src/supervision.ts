@@ -206,19 +206,32 @@ export interface TopicFamilyBuckets {
 }
 
 /**
- * Synchronously derives the topic root's local non-archived supervised child branches from the
- * already-loaded thread list (zero extra requests, zero layout jump).
- * Child branches stay pure execution views and never render a family supervision dock; manual
- * forks/handoffs/asks stay out of the dock unless explicitly enrolled (`supervised: true`).
+ * True when a thread is locked to pure worker execution (dispatched/supervised sub-agent or quick
+ * side-chat ask). User-initiated manual forks and handoff continuations (`supervised !== true`)
+ * remain full working conversations that can dispatch and supervise workers.
+ */
+export function isPureWorkerBranch(
+  thread: Pick<Thread, 'id' | 'forkGroup' | 'supervised' | 'forkKind'> | null | undefined,
+): boolean {
+  return Boolean(thread?.forkGroup && thread.forkGroup !== thread.id && (thread.supervised || thread.forkKind === 'ask'));
+}
+
+/**
+ * Synchronously derives the supervising conversation's local non-archived supervised child branches
+ * from the already-loaded thread list (zero extra requests, zero layout jump).
+ * Pure worker branches (`supervised: true` or `forkKind: 'ask'`) stay pure execution views and never
+ * render a family supervision dock; manual forks/handoffs (`supervised: false`) can supervise workers
+ * in their topic family.
  */
 export function topicFamilyBuckets(selected: Thread | undefined, threads: Thread[]): TopicFamilyBuckets {
   if (!selected || selected.archivedAt) return { total: 0, needsYou: [], working: [], done: [] };
-  if (selected.forkGroup && selected.forkGroup !== selected.id) {
+  if (isPureWorkerBranch(selected)) {
     return { total: 0, needsYou: [], working: [], done: [] };
   }
+  const groupId = selected.forkGroup || selected.id;
   const related = threads.filter((t) => {
     if (t.id === selected.id || t.archivedAt) return false;
-    return t.forkGroup === selected.id && t.supervised === true;
+    return t.forkGroup === groupId && t.supervised === true;
   });
 
   const needsYou: Thread[] = [];

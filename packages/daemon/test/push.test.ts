@@ -261,6 +261,37 @@ test('supervised topic child branches are muted for raw pushes and roll up into 
     emitOn(supervisedChild.id, 'turn.error', { message: 'standalone failure' }, 'after-unsupervise');
     await wait(() => h.sent().length === 5);
     assert.match(h.sent()[4].input, /一轮失败 · 受督办子分支/);
+
+    // 7. A worker spawned under a manual handoff continuation routes fallback pushes to the handoff session (not the stale root).
+    const handoff = await h.manager.createThread({
+      agent: 'claude',
+      cwd: h.dir,
+      title: '续接主会话',
+      forkedFrom: root.id,
+      forkGroup: root.id,
+      forkKind: 'handoff',
+    });
+    const handoffWorker = await h.manager.createThread({
+      agent: 'claude',
+      cwd: h.dir,
+      title: '续接派出的子分支',
+      forkedFrom: handoff.id,
+      forkGroup: root.id,
+      forkKind: 'fork',
+      supervised: true,
+    });
+    emitOn(handoffWorker.id, 'turn.started', {}, 'handoff-wait');
+    const handoffPending = h.manager.inputs.request(handoffWorker.id, 'handoff-wait', {
+      id: 'handoff-q1',
+      title: '续接子分支待确认',
+      kind: 'question',
+      questions: [{ id: 'q1', question: '确认？', options: [{ value: 'yes', label: '确认' }] }],
+    });
+    await wait(() => h.sent().length === 6);
+    assert.match(h.sent()[5].input, /督办待你处理 · 续接主会话/);
+    assert.match(h.sent()[5].input, new RegExp(`/#/thread/${handoff.id}`));
+    h.manager.inputs.cancel(handoffWorker.id, 'handoff-q1', true);
+    await handoffPending;
   } finally {
     if (prevFallback === undefined) delete process.env.CALLI_TOPIC_PUSH_FALLBACK_MS;
     else process.env.CALLI_TOPIC_PUSH_FALLBACK_MS = prevFallback;
