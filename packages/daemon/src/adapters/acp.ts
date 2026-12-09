@@ -287,6 +287,7 @@ export class AcpSession implements AgentSession {
   private backgroundTurns = 0;
   private readonly backgroundTools = new Set<string>();
   private backgroundPendingRequests = 0;
+  private backgroundPhase: 'work' | 'message' = 'work';
   private backgroundIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private workMode: WorkMode = 'execute';
   private permissionMode: PermissionMode = 'ask';
@@ -313,9 +314,13 @@ export class AcpSession implements AgentSession {
     private readonly effortConfigId: string = 'effort',
     private readonly liveUsage?: (emit: (sample: UsageSample) => void, onThinking?: (text: string) => void) => LiveUsage | undefined,
     private configOptions: ConfigOption[] = [],
-    /** For ACP agents that do not emit a costed usage_update (e.g. agy), settle an autonomous
-     *  background turn after this much silence once no tool call or human request is still open. */
+    /** For ACP agents that do not emit a costed usage_update (e.g. agy, dsh), settle an autonomous
+     *  background turn after this much silence once it has spoken (`agent_message_chunk`) and no
+     *  tool call or human request is still open. */
     private readonly backgroundIdleMs: number = 0,
+    /** Longer fallback settle window while a background turn is mid-loop (thinking or between
+     *  tool calls, with no trailing reply yet) so model latency never slices one run into many. */
+    private readonly backgroundWorkIdleMs: number = 0,
     /** Poll transcript-tailed thinking before tool calls when the agent does not stream thoughts over ACP. */
     private readonly syncThinking: boolean = false,
   ) {}
@@ -334,20 +339,25 @@ export class AcpSession implements AgentSession {
 
   private scheduleBackgroundIdle(): void {
     this.clearBackgroundIdle();
-    if (!this.backgroundIdleMs || this.hooks || !this.background) return;
+    if (this.hooks || !this.background) return;
     if (this.backgroundTools.size > 0 || this.backgroundPendingRequests > 0) return;
+    const idleMs = this.backgroundPhase === 'message'
+      ? this.backgroundIdleMs
+      : (this.backgroundWorkIdleMs || this.backgroundIdleMs);
+    if (!idleMs) return;
     this.backgroundIdleTimer = setTimeout(() => {
       this.backgroundIdleTimer = null;
       if (!this.hooks && this.background && this.backgroundTools.size === 0 && this.backgroundPendingRequests === 0) {
         this.finishBackground('end_turn');
       }
-    }, this.backgroundIdleMs);
+    }, idleMs);
     this.backgroundIdleTimer.unref?.();
   }
 
   private finishBackground(stopReason: string): void {
     this.clearBackgroundIdle();
     this.backgroundTools.clear();
+    this.backgroundPhase = 'work';
     const turn = this.background;
     if (!turn) return;
     this.background = null;
@@ -406,10 +416,18 @@ export class AcpSession implements AgentSession {
       && ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'plan'].includes(value?.sessionUpdate)) {
       const id = `background-${++this.backgroundTurns}`;
       this.backgroundTools.clear();
+      this.backgroundPhase = 'work';
       this.background = { id, hooks: this.sessionHooks.turnStarted(id, { background: true }) };
     }
     const hooks = this.turnHooks;
     if (!hooks) return; // replay during session/load, or stray updates
+    if (!this.hooks && this.background) {
+      if (value?.sessionUpdate === 'agent_message_chunk') {
+        if (textOf(value.content).trim().length > 0) this.backgroundPhase = 'message';
+      } else if (['agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan', 'compaction_update'].includes(value?.sessionUpdate)) {
+        this.backgroundPhase = 'work';
+      }
+    }
     if (!this.hooks && this.background && typeof value?.toolCallId === 'string') {
       if (value.sessionUpdate === 'tool_call') {
         if (value.status === 'completed' || value.status === 'failed') this.backgroundTools.delete(value.toolCallId);
@@ -476,6 +494,7 @@ export class AcpSession implements AgentSession {
     } finally {
       if (inBackground) {
         this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
+        this.backgroundPhase = 'work';
         this.scheduleBackgroundIdle();
       }
     }
@@ -509,6 +528,7 @@ export class AcpSession implements AgentSession {
     } finally {
       if (inBackground) {
         this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
+        this.backgroundPhase = 'work';
         this.scheduleBackgroundIdle();
       }
     }
@@ -696,8 +716,10 @@ export abstract class AcpAdapter implements AgentAdapter {
    * as updates; DeepSeek Harness instead keeps the log to itself and offers `session/resume`.
    */
   protected resumeVia: 'session/load' | 'session/resume' = 'session/load';
-  /** Idle settle window for autonomous background turns on ACP agents that never emit cost.amount. */
+  /** Idle settle window after an autonomous background turn speaks on ACP agents without cost.amount. */
   protected backgroundIdleMs = 0;
+  /** Longer fallback settle window while a background turn is mid-loop (thinking or between tool calls). */
+  protected backgroundWorkIdleMs = 0;
 
   /** Commands as last announced by a session in each directory. Project commands differ per directory. */
   protected readonly commandsByCwd = new Map<string, SlashCommand[]>();
@@ -913,7 +935,16 @@ export abstract class AcpAdapter implements AgentAdapter {
       const offeredModes: string[] = (info?.modes?.availableModes ?? []).map((m: any) => m.id);
       const configOptions: ConfigOption[] = info?.configOptions ?? [];
 
-      const session = new AcpSession(sessionId, peer, this.modeIds, offeredModes, effortConfigIdOf(configOptions), (emit, onThinking) => this.liveUsage(sessionId, opts.cwd, emit, onThinking), configOptions, this.backgroundIdleMs, this.syncThinking);
+      const configuredIdle = Number(this.env.CALLI_ACP_BACKGROUND_IDLE_MS);
+      const backgroundIdleMs = this.backgroundIdleMs > 0 && Number.isFinite(configuredIdle) && configuredIdle > 0
+        ? configuredIdle
+        : this.backgroundIdleMs;
+      const configuredWorkIdle = Number(this.env.CALLI_ACP_BACKGROUND_WORK_IDLE_MS);
+      const backgroundWorkIdleMs = this.backgroundWorkIdleMs > 0 && Number.isFinite(configuredWorkIdle) && configuredWorkIdle > 0
+        ? configuredWorkIdle
+        : this.backgroundWorkIdleMs;
+
+      const session = new AcpSession(sessionId, peer, this.modeIds, offeredModes, effortConfigIdOf(configOptions), (emit, onThinking) => this.liveUsage(sessionId, opts.cwd, emit, onThinking), configOptions, backgroundIdleMs, backgroundWorkIdleMs, this.syncThinking);
       if (opts.ephemeral && !opts.resumeId && this.capabilities.deleteSession) {
         session.onEphemeralClose = async () => {
           if (this.deleteSession === AcpAdapter.prototype.deleteSession) {

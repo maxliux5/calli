@@ -16,6 +16,7 @@ import { configDirectory, findSessionFile, quoteArg } from './session-location.j
 import { agyLiveUsage } from './session-usage.js';
 import { agyImageTool } from './agy-image.js';
 import { agyBrowserTool, agySearchTool } from './agy-web.js';
+import type { EmittedEvent } from '../events.js';
 import type {
   AgentSession,
   EffortLevel,
@@ -301,6 +302,23 @@ export async function cloneAgySession(configDir: string, sourceId: string, targe
   }
 }
 
+/**
+ * Antigravity's ACP server reports some executor/transport failures (such as upstream HTTP 404 or
+ * TLS stream resets) as a trailing `\n⚠ <error>\n` message chunk followed by `stopReason: end_turn`
+ * instead of a JSON-RPC error. Extract the raw error text only for that exact single-chunk framing
+ * with a known executor/provider error prefix so ordinary markdown prose is never misclassified.
+ */
+const AGY_INLINE_ERROR_FRAME = /^\n\u26a0[ \t]+([^\n]+(?:\n[^\n]+)*)\n$/;
+const AGY_INLINE_ERROR_BODY = /^(?:agent executor error:|transport error\b|API error\b|[A-Z][A-Z0-9_]{2,}\s*\(code\s+[45]\d{2}\):|You have exhausted your quota\b|Individual quota reached\b)/;
+
+export function parseAgyInlineError(text: string): string | null {
+  if (text.length > 2000 || text.includes('\n\n')) return null;
+  const match = AGY_INLINE_ERROR_FRAME.exec(text);
+  if (!match) return null;
+  const body = match[1].trim();
+  return AGY_INLINE_ERROR_BODY.test(body) ? body : null;
+}
+
 export const AGY_METADATA = {
   adapter: 'agy' as const,
   label: 'Antigravity',
@@ -349,12 +367,12 @@ export class AgyAdapter extends AcpAdapter {
     env: Record<string, string> = {},
   ) {
     super([...cliCommand, 'acp'], env.HOME && env.XDG_CONFIG_HOME ? withHostGitEnv(env) : env);
-    const configuredIdle = Number(env.CALLI_ACP_BACKGROUND_IDLE_MS);
-    this.backgroundIdleMs = Number.isFinite(configuredIdle) && configuredIdle > 0 ? configuredIdle : 1500;
   }
 
   protected readonly modeIds = { ask: ['default'], auto_edit: ['accept-edits'], full_access: ['auto'] };
   protected override resumeVia = 'session/resume' as const;
+  protected override backgroundIdleMs = 1500;
+  protected override backgroundWorkIdleMs = 120_000;
   protected override syncThinking = true;
 
   override async forkSession(agentSessionId: string, cwd: string, forkRef?: string): Promise<string> {
@@ -603,25 +621,74 @@ export class AgyAdapter extends AcpAdapter {
         : undefined;
       return allow ? Promise.resolve({ optionId: allow.optionId }) : requestApproval(req);
     };
+    const isTelemetry = (ev: EmittedEvent) => ev.type === 'usage.updated' || ev.type === 'usage.sample';
+    const pendingBgErrors = new Map<string, { ev: EmittedEvent; message: string; emit: TurnHooks['emit'] }>();
     const setSessionHooks = session.setSessionHooks.bind(session);
     session.setSessionHooks = sessionHooks => setSessionHooks({
       ...sessionHooks,
       turnStarted: (id, meta) => {
         const hooks = sessionHooks.turnStarted(id, meta);
-        return { ...hooks, requestApproval: wrapApproval(hooks.requestApproval) };
+        return {
+          ...hooks,
+          requestApproval: wrapApproval(hooks.requestApproval),
+          emit: ev => {
+            const held = pendingBgErrors.get(id);
+            if (held && !isTelemetry(ev)) {
+              pendingBgErrors.delete(id);
+              held.emit(held.ev);
+            }
+            if (ev.type === 'message.delta') {
+              const message = parseAgyInlineError(String(ev.data.text ?? ''));
+              if (message) {
+                pendingBgErrors.set(id, { ev, message, emit: hooks.emit });
+                return;
+              }
+            }
+            hooks.emit(ev);
+          },
+        };
+      },
+      turnFinished: (id, result) => {
+        const held = pendingBgErrors.get(id);
+        pendingBgErrors.delete(id);
+        if (held && result.stopReason === 'end_turn') {
+          sessionHooks.turnFinished(id, { stopReason: 'error', error: held.message });
+          return;
+        }
+        sessionHooks.turnFinished(id, result);
       },
     });
     const prompt = session.prompt.bind(session);
     session.prompt = async (input, hooks) => {
       const plan = mode === 'plan' && !isCompaction(input.text) ? new PlanReply(hooks.emit, `agy-plan-${Date.now()}`) : null;
+      const pendingError: { current: { ev: EmittedEvent; message: string } | null } = { current: null };
+      const forward = (ev: EmittedEvent) => {
+        if (plan && ev.type === 'message.delta') plan.add(String(ev.data.text ?? ''));
+        else { if (ev.type === 'tool.start') plan?.aside(); hooks.emit(ev); }
+      };
       const result = await prompt(input, {
         ...hooks,
         requestApproval: wrapApproval(hooks.requestApproval),
         emit: ev => {
-          if (plan && ev.type === 'message.delta') plan.add(String(ev.data.text ?? ''));
-          else { if (ev.type === 'tool.start') plan?.aside(); hooks.emit(ev); }
+          if (pendingError.current && !isTelemetry(ev)) {
+            const held = pendingError.current;
+            pendingError.current = null;
+            forward(held.ev);
+          }
+          if (ev.type === 'message.delta') {
+            const message = parseAgyInlineError(String(ev.data.text ?? ''));
+            if (message) {
+              pendingError.current = { ev, message };
+              return;
+            }
+          }
+          forward(ev);
         },
       });
+      if (pendingError.current && result.stopReason === 'end_turn') {
+        plan?.finish(false);
+        return { stopReason: 'error', error: pendingError.current.message };
+      }
       plan?.finish(result.stopReason === 'end_turn');
       return result;
     };

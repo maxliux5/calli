@@ -327,6 +327,76 @@ function runTurn(text) {
     }, 20);
     return;
   }
+  if (body === 'background-multistep') {
+    step({ step_index: stepIndex++, state: 'DONE', step_type: 'agent_response', text_delta: 'main done' });
+    result({ status: 'SUCCESS', response: 'main done' });
+    setTimeout(() => {
+      update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking step 1' } });
+      setTimeout(() => {
+        update({ sessionUpdate: 'tool_call', toolCallId: 'bg-step-1', name: 'run_command', title: 'step 1', kind: 'execute', status: 'in_progress' });
+        setTimeout(() => {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-step-1', status: 'completed', rawOutput: 'ok 1' });
+          setTimeout(() => {
+            update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking step 2' } });
+            setTimeout(() => {
+              update({ sessionUpdate: 'tool_call', toolCallId: 'bg-step-2', name: 'run_command', title: 'step 2', kind: 'execute', status: 'in_progress' });
+              setTimeout(() => {
+                update({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-step-2', status: 'completed', rawOutput: 'ok 2' });
+                setTimeout(() => {
+                  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'multistep finished' } });
+                  update({ sessionUpdate: 'usage_update', used: 4096, size: 1048576 });
+                }, 100);
+              }, 20);
+            }, 100);
+          }, 100);
+        }, 20);
+      }, 100);
+    }, 20);
+    return;
+  }
+  if (body === 'background-silent-work') {
+    step({ step_index: stepIndex++, state: 'DONE', step_type: 'agent_response', text_delta: 'main done' });
+    result({ status: 'SUCCESS', response: 'main done' });
+    setTimeout(() => {
+      update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'silent check' } });
+      setTimeout(() => {
+        update({ sessionUpdate: 'tool_call', toolCallId: 'bg-silent-1', name: 'run_command', title: 'silent', kind: 'execute', status: 'in_progress' });
+        setTimeout(() => {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-silent-1', status: 'completed', rawOutput: 'done' });
+        }, 20);
+      }, 90);
+    }, 20);
+    return;
+  }
+  if (body === 'inline-error-404') {
+    step({ step_index: stepIndex++, state: 'DONE', step_type: 'agent_response', text_delta: 'progress before error' });
+    const index = stepIndex++;
+    const info = { name: 'run_command', parameters: { CommandLine: 'check status' } };
+    step({ step_index: index, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: info });
+    step({ step_index: index, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { ...info, output: 'ok\n' } });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } });
+    result({ status: 'SUCCESS', response: '' });
+    return;
+  }
+  if (body === 'inline-error-mid-prose') {
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n' } });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The line above is a quoted example.' } });
+    result({ status: 'SUCCESS', response: '' });
+    return;
+  }
+  if (body === 'background-inline-error') {
+    step({ step_index: stepIndex++, state: 'DONE', step_type: 'agent_response', text_delta: 'main done' });
+    result({ status: 'SUCCESS', response: 'main done' });
+    setTimeout(() => {
+      update({ sessionUpdate: 'tool_call', toolCallId: 'bg-err-1', name: 'run_command', title: 'check', kind: 'execute', status: 'in_progress' });
+      setTimeout(() => {
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'bg-err-1', status: 'completed', rawOutput: 'ok' });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ agent executor error: generating and executing: stream reading error: tls: bad record\n' } });
+        update({ sessionUpdate: 'usage_update', used: 2048, size: 1048576 });
+      }, 20);
+    }, 20);
+    return;
+  }
   if (process.env.FAKE_AGY_THINK && text.includes('think')) {
     const compactOnly = process.env.FAKE_AGY_THINK === 'compact';
     const native = process.env.FAKE_AGY_THINK === 'native';

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { AgyAdapter, cloneAgySession } from '../src/adapters/agy.js';
+import { AgyAdapter, cloneAgySession, parseAgyInlineError } from '../src/adapters/agy.js';
 import type { EmittedEvent } from '../src/events.js';
 import type { TurnHooks } from '../src/adapters/types.js';
 const fixture = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
@@ -254,5 +254,120 @@ test('agy models() deduplicates concurrent calls and serves expired cache immedi
     assert.equal(readFileSync(countFile, 'utf8').trim().split('\n').length, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agy ACP: multi-step background loops stay in one turn across thinking/tool pauses, while silent work still settles on fallback', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-bg-multi-'));
+  const adapter = new AgyAdapter([process.execPath, fixture], {
+    CALLI_ACP_BACKGROUND_IDLE_MS: '50',
+    CALLI_ACP_BACKGROUND_WORK_IDLE_MS: '260',
+  });
+  const bgEvents: EmittedEvent[] = [];
+  const started: string[] = [];
+  const finished: Array<{ id: string; stopReason: string; error?: string }> = [];
+  const hooks: TurnHooks = { emit: () => {}, requestApproval: async () => ({ optionId: 'allow' }) };
+  const waitFor = async (check: () => boolean, timeout = 3000) => {
+    const end = Date.now() + timeout;
+    while (!check()) {
+      if (Date.now() > end) throw new Error('timed out waiting for background turn');
+      await new Promise(r => setTimeout(r, 15));
+    }
+  };
+  const s = await adapter.start({ cwd });
+  s.setSessionHooks?.({
+    turnStarted: (id) => {
+      started.push(id);
+      return { emit: e => bgEvents.push(e), requestApproval: async () => ({ optionId: 'allow' }) };
+    },
+    turnFinished: (id, result) => { finished.push({ id, stopReason: result.stopReason, error: result.error }); },
+  });
+  try {
+    // 1. Thought -> pause (>50ms) -> tool -> pause (>50ms) -> thought -> pause (>50ms) -> tool -> pause -> reply
+    //    must stay a single background turn and settle quickly once the reply arrives.
+    const r1 = await s.prompt({ text: 'background-multistep', images: [] }, hooks);
+    assert.equal(r1.stopReason, 'end_turn');
+    await waitFor(() => finished.length === 1);
+    assert.equal(started.length, 1, 'multi-step background loop must not split into separate background turns');
+    assert.equal(finished[0].stopReason, 'end_turn');
+    assert.equal(bgEvents.filter(e => e.type === 'reasoning.delta').length, 2);
+    assert.equal(bgEvents.filter(e => e.type === 'tool.start').length, 2);
+    assert.equal(bgEvents.filter(e => e.type === 'tool.end').length, 2);
+    assert.ok(bgEvents.some(e => e.type === 'message.delta' && e.data.text === 'multistep finished'));
+
+    // 2. Background work that goes silent without speaking still settles on the work fallback timeout.
+    bgEvents.length = 0;
+    const r2 = await s.prompt({ text: 'background-silent-work', images: [] }, hooks);
+    assert.equal(r2.stopReason, 'end_turn');
+    await waitFor(() => bgEvents.some(e => e.type === 'tool.end'));
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(finished.length, 1, 'mid-loop silence must wait for the work settle window, not the short reply window');
+    await waitFor(() => finished.length === 2);
+    assert.equal(started.length, 2);
+    assert.equal(finished[1].stopReason, 'end_turn');
+  } finally {
+    await s.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('agy ACP: trailing inline executor/provider error chunks surface as turn errors without mangling normal prose', async () => {
+  assert.equal(
+    parseAgyInlineError('\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n'),
+    'NOT_FOUND (code 404): Requested entity was not found.',
+  );
+  assert.equal(
+    parseAgyInlineError('\n⚠ agent executor error: generating and executing: stream reading error: tls: bad record\n'),
+    'agent executor error: generating and executing: stream reading error: tls: bad record',
+  );
+  assert.equal(parseAgyInlineError('⚠ Individual quota reached.'), null);
+  assert.equal(parseAgyInlineError('### 1. `⚠ NOT_FOUND (code 404): Requested entity was not found.`\n'), null);
+  assert.equal(parseAgyInlineError('\n⚠️ **工作区提醒**：这是正常正文\n'), null);
+
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-inline-err-'));
+  const adapter = new AgyAdapter([process.execPath, fixture], {
+    CALLI_ACP_BACKGROUND_IDLE_MS: '50',
+    CALLI_ACP_BACKGROUND_WORK_IDLE_MS: '400',
+  });
+  const events: EmittedEvent[] = [];
+  const bgEvents: EmittedEvent[] = [];
+  const finished: Array<{ id: string; stopReason: string; error?: string }> = [];
+  const hooks: TurnHooks = { emit: e => events.push(e), requestApproval: async () => ({ optionId: 'allow' }) };
+  const s = await adapter.start({ cwd });
+  s.setSessionHooks?.({
+    turnStarted: () => ({ emit: e => bgEvents.push(e), requestApproval: async () => ({ optionId: 'allow' }) }),
+    turnFinished: (id, result) => { finished.push({ id, stopReason: result.stopReason, error: result.error }); },
+  });
+  try {
+    // 1. Foreground turn ending with a framed 404 chunk becomes stopReason: 'error' without emitting raw warning text.
+    const r1 = await s.prompt({ text: 'inline-error-404', images: [] }, hooks);
+    assert.equal(r1.stopReason, 'error');
+    assert.equal(r1.error, 'NOT_FOUND (code 404): Requested entity was not found.');
+    assert.ok(events.some(e => e.type === 'message.delta' && e.data.text === 'progress before error'));
+    assert.ok(!events.some(e => e.type === 'message.delta' && String(e.data.text).includes('NOT_FOUND')));
+
+    // 2. Same text followed by more prose is flushed intact and ends normally (zero false positives).
+    events.length = 0;
+    const r2 = await s.prompt({ text: 'inline-error-mid-prose', images: [] }, hooks);
+    assert.equal(r2.stopReason, 'end_turn');
+    assert.equal(
+      events.filter(e => e.type === 'message.delta').map(e => String(e.data.text)).join(''),
+      '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\nThe line above is a quoted example.',
+    );
+
+    // 3. Background turn ending with an inline executor error settles quickly and surfaces as stopReason: 'error'.
+    const r3 = await s.prompt({ text: 'background-inline-error', images: [] }, hooks);
+    assert.equal(r3.stopReason, 'end_turn');
+    const deadline = Date.now() + 2000;
+    while (finished.length < 1) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for background inline error');
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(finished[0].stopReason, 'error');
+    assert.equal(finished[0].error, 'agent executor error: generating and executing: stream reading error: tls: bad record');
+    assert.ok(!bgEvents.some(e => e.type === 'message.delta' && String(e.data.text).includes('agent executor error')));
+  } finally {
+    await s.close();
+    rmSync(cwd, { recursive: true, force: true });
   }
 });
