@@ -310,6 +310,40 @@ test('a finished answer gets an action row carrying its text; a running or faile
   assert.equal(failed.items.some((i) => i.kind === 'actions'), false);
 });
 
+test('a one-line tail after the last tools does not fold the reply said before them', () => {
+  seq = 0;
+  const reply = 'The full reply, said before the closing tools.'.repeat(3);
+  const tl = buildTimeline([
+    ev('turn.started', { text: 'q' }),
+    ev('message.delta', { text: reply }),
+    ev('tool.start', { id: 't', kind: 'other' }), ev('tool.end', { id: 't', status: 'completed' }),
+    ev('message.delta', { text: '[进度] 待验收：done' }),
+    ev('turn.done', {}),
+  ]);
+  const answer = tl.items.find(i => i.kind === 'assistant');
+  assert.equal(answer?.kind === 'assistant' && answer.text, `${reply}\n\n[进度] 待验收：done`, 'the reply reads above its tail');
+  const work = tl.items.find(i => i.kind === 'work');
+  assert.equal(work?.kind === 'work' && work.entries.some(e => e.kind === 'note'), false, 'the reply leaves the folded block');
+  const actions = tl.items.at(-1);
+  assert.equal(actions?.kind === 'actions' && actions.text, `${reply}\n\n[进度] 待验收：done`, 'copy takes the whole reply');
+
+  // A closing text of its own keeps the remark folded: too long to be a tail, or in several lines.
+  for (const closing of ['a closing of its own, long enough that it is no tail of the remark', 'short\nbut two lines']) {
+    seq = 0;
+    const own = buildTimeline([
+      ev('turn.started', { text: 'q' }),
+      ev('message.delta', { text: reply }),
+      ev('tool.start', { id: 't', kind: 'other' }), ev('tool.end', { id: 't', status: 'completed' }),
+      ev('message.delta', { text: closing }),
+      ev('turn.done', {}),
+    ]);
+    const ownAnswer = own.items.find(i => i.kind === 'assistant');
+    assert.equal(ownAnswer?.kind === 'assistant' && ownAnswer.text, closing, closing);
+    const ownWork = own.items.find(i => i.kind === 'work');
+    assert.equal(ownWork?.kind === 'work' && ownWork.entries.some(e => e.kind === 'note' && e.text === reply), true, `the remark stays in the block: ${closing}`);
+  }
+});
+
 test('the action row carries when the turn ended, unless the hub only copied the turn in', () => {
   seq = 0;
   const seen = buildTimeline([ev('turn.started', { text: 'q' }), ev('message.delta', { text: 'a' }), ev('turn.done', {}, 't1', '2026-10-10T05:11:00.000Z')]);

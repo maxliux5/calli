@@ -485,6 +485,38 @@ test('partitionHistory matches cancelled timeline: trailing text stays in summar
   assert.ok(!withTrailing.blocks.get(11)!.some(e => e.type === 'message.delta'));
 });
 
+test('partitionHistory lifts a reply that only a one-line tail followed: the tail reads under it', async () => {
+  const { partitionHistory } = await import('../src/history.js');
+  const ev = (seq: number, type: string, data: Record<string, unknown>, turnId: string) =>
+    ({ threadId: 'thread', seq, turnId, type, ts: `2026-11-30T07:00:${String(seq).padStart(2, '0')}.000Z`, data });
+
+  const reply = 'The full reply, said before the closing tools. '.repeat(3);
+  const { summary, blocks } = partitionHistory([
+    ev(1, 'turn.started', { text: 'q' }, 'A'),
+    ev(2, 'message.delta', { text: reply }, 'A'),
+    ev(3, 'history.tool.start', { id: 'c1', kind: 'execute' }, 'A'),
+    ev(4, 'history.tool.end', { id: 'c1', status: 'completed' }, 'A'),
+    ev(5, 'message.delta', { text: '[进度] 待验收：done' }, 'A'),
+    ev(6, 'turn.done', {}, 'A'),
+  ]);
+  // The remark stands in the summary between the block and the tail, with a paragraph break,
+  // so the timeline reads them as one reply instead of folding the remark into the block.
+  assert.deepEqual(summary.filter(e => e.type === 'message.delta').map(e => String(e.data.text)), [`${reply}\n\n`, '[进度] 待验收：done']);
+  assert.ok(!blocks.get(3)!.some(e => e.type === 'message.delta'), 'expanding the block must not repeat the reply');
+
+  // A closing text of its own leaves the remark folded.
+  const own = partitionHistory([
+    ev(11, 'turn.started', { text: 'q' }, 'B'),
+    ev(12, 'message.delta', { text: reply }, 'B'),
+    ev(13, 'history.tool.start', { id: 'c2', kind: 'execute' }, 'B'),
+    ev(14, 'history.tool.end', { id: 'c2', status: 'completed' }, 'B'),
+    ev(15, 'message.delta', { text: 'a closing of its own, long enough that it is no tail of the remark' }, 'B'),
+    ev(16, 'turn.done', {}, 'B'),
+  ]);
+  assert.deepEqual(own.summary.filter(e => e.type === 'message.delta').map(e => String(e.data.text)), ['a closing of its own, long enough that it is no tail of the remark']);
+  assert.ok(own.blocks.get(13)!.some(e => e.type === 'message.delta' && e.data.text === reply), 'the remark stays in the block');
+});
+
 test('HistoryStore projects local tool image paths onto history.work.data.images', async () => {
   const f = fixture();
   try {

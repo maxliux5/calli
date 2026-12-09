@@ -31,6 +31,28 @@ const visibleVoice = (table: string) => `NOT (${table}.type='voice.message' AND 
 const eventOf = (r: Row): HistoryEvent => ({ threadId: r.thread_id, turnId: r.turn_id, seq: r.seq, type: r.type, ts: r.ts, data: JSON.parse(r.data) });
 const isWork = (e: HistoryEvent) => e.type === 'history.thought' || e.type === 'context.compaction' || e.type === 'history.tool.start';
 const isBoundary = (e: HistoryEvent) => ['input.request', 'approval.request', 'plan.delta', 'plan.completed'].includes(e.type);
+/** The rendered text of one stretch of streamed messages, with replacements applied. */
+const stretchText = (stretch: HistoryEvent[]): string => {
+  let text = '';
+  for (const e of stretch) {
+    if (e.type === 'message.delta') text += String(e.data.text ?? '');
+    else if (e.type === 'message.replace') {
+      const previous = String(e.data.previous ?? ''), replacement = String(e.data.text ?? '');
+      if (previous && text.endsWith(previous)) text = text.slice(0, -previous.length) + replacement;
+    }
+  }
+  return text;
+};
+/**
+ * A closing text of one line, far shorter than the remark the turn made before its last tools,
+ * is a tail on that remark (a progress footer said after trailing bookkeeping), not a reply of
+ * its own: the remark was the reply. Judged the same by tailOnRemark() in the web timeline, so
+ * a turn read back from history lands the same way as one watched live.
+ */
+const tailOnRemark = (tail: string, remark: string): boolean => {
+  const one = tail.trim();
+  return one.length > 0 && !one.includes('\n') && remark.trim().length >= 3 * one.length;
+};
 const hasOutput = (output: unknown, content: unknown): boolean => {
   if (output !== undefined && output !== null && output !== '') return true;
   if (typeof content === 'string') return content.length > 0;
@@ -102,10 +124,16 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
   const plans = new Set<string>();
   const flushAnswer = () => { summary.push(...answer); answer = []; };
   const finish = (stopped = false) => {
-    if (!stopped && !answer.length && block && lastNote.length) {
+    if (!stopped && block && lastNote.length && (!answer.length || tailOnRemark(stretchText(answer), stretchText(lastNote)))) {
       const entries = blocks.get(block.seq)!;
       const remove = new Set(lastNote.map(e => e.seq));
       blocks.set(block.seq, entries.filter(e => !remove.has(e.seq)));
+      // Standing before the tail it is read with, the remark keeps a paragraph break, as one
+      // streamed reply would have.
+      if (answer.length) {
+        const closing = [...lastNote].reverse().find(e => e.type === 'message.delta');
+        if (closing) closing.data = { ...closing.data, text: String(closing.data.text ?? '') + '\n\n' };
+      }
       const at = summary.indexOf(block);
       summary.splice(at + 1, 0, ...lastNote);
     }

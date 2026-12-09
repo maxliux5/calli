@@ -713,6 +713,17 @@ function applyToolData(step: Step, data: Record<string, any>): void {
   if (text) step.output = text;
 }
 
+/**
+ * A closing text of one line, far shorter than the remark the turn made before its last tools,
+ * is a tail on that remark (a progress footer said after trailing bookkeeping), not a reply of
+ * its own: the remark was the reply. Judged the same by partitionHistory() in the daemon, so a
+ * turn read back from history lands the same way.
+ */
+const tailOnRemark = (tail: string, remark: string): boolean => {
+  const one = tail.trim();
+  return one.length > 0 && !one.includes('\n') && remark.trim().length >= 3 * one.length;
+};
+
 export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTranscript[] = []): Timeline {
   const items: Item[] = [];
   // Finished turns, with the time each ended. Turns the hub only copied in (imported history,
@@ -782,12 +793,21 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       if (endedAt) work.endedAt = endedAt;
     }
     const last = works.at(-1);
-    if (last && !answer && !last.stopped && !keepNotes) {
-      // A turn whose last act was a tool call still said something: its last remark is the answer.
+    if (last && !last.stopped && !keepNotes) {
       const noteAt = last.entries.map((e) => e.kind).lastIndexOf('note');
-      if (noteAt >= 0) {
-        const [note] = last.entries.splice(noteAt, 1);
-        if (note.kind === 'note') items.splice(items.indexOf(last) + 1, 0, { kind: 'assistant', key: note.key, turnId: last.turnId, text: note.text, done: true });
+      const note = noteAt >= 0 ? last.entries[noteAt] : undefined;
+      // A turn whose last act was a tool call still said something: its last remark is the answer.
+      // A turn that closed with a one-line tail after its last tools said its reply before them:
+      // the remark is the reply's body and the tail reads under it, or folding the block hides
+      // the reply behind the tail.
+      if (note?.kind === 'note') {
+        if (!answer) {
+          last.entries.splice(noteAt, 1);
+          items.splice(items.indexOf(last) + 1, 0, { kind: 'assistant', key: note.key, turnId: last.turnId, text: note.text, done: true });
+        } else if (tailOnRemark(answer.text, note.text)) {
+          last.entries.splice(noteAt, 1);
+          answer.text = `${note.text.trim()}\n\n${answer.text}`;
+        }
       }
     }
     for (const item of items) if (item.turnId === open.turn) {
