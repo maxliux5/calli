@@ -3535,7 +3535,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           commands={commandsByKey[commandsKey] ?? []}
           goal={activeCaps?.goal}
           goalState={goalView}
-          supervise={selected && !selected.archivedAt && !draftTeam ? { hasBranches: topicFamilyBuckets(selected, threads).total > 0 } : undefined}
+          supervise={selected && !selected.archivedAt && !draftTeam && !(selected.forkGroup && selected.forkGroup !== selected.id) && !selected.coordination ? { hasBranches: topicFamilyBuckets(selected, threads).total > 0 } : undefined}
           actions={hubActions}
           hiddenCommands={hiddenCommands}
           onAction={runHubAction}

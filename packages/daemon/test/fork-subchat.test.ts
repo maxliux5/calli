@@ -668,7 +668,7 @@ test('calli related lists full linked conversations (>12 siblings, teammates, ar
     // 6. Unknown subcommands to `calli related` are rejected cleanly.
     await assert.rejects(
       execFileAsync(process.execPath, [calliBin, 'related', 'unexpected'], { env: { ...process.env, ...rootToolsEnv } }),
-      /Use calli related \[answer\|say\|spawn\|takeover\|stop\|watch\|finish\]/,
+      /Use calli related \[answer\|say\|spawn\|takeover\|accept\|stop\|watch\|finish\]/,
     );
   } finally {
     await borrowing.dispose();

@@ -117,7 +117,7 @@ test('silentSupervisionTurn folds completed silent background turns and keeps ac
   assert.equal(humanTurn, null);
 });
 
-test('topicFamilyBuckets groups same-topic local branches into needsYou, working, and done without unrelated or archived threads', () => {
+test('topicFamilyBuckets shows only supervised child branches on the topic root and stays empty on child branches or manual forks', () => {
   const makeThread = (id: string, patch: Partial<Thread> = {}): Thread => ({
     id,
     agent: 'pi',
@@ -133,6 +133,7 @@ test('topicFamilyBuckets groups same-topic local branches into needsYou, working
     sectionId: null,
     forkedFrom: null,
     forkGroup: null,
+    supervised: false,
     scratch: false,
     projectGone: false,
     worktree: null,
@@ -154,19 +155,29 @@ test('topicFamilyBuckets groups same-topic local branches into needsYou, working
   } as Thread);
 
   const main = makeThread('main');
-  const waitingBranch = makeThread('b-wait', { forkGroup: 'main', waiting: true, waitingReason: 'question' });
-  const errorBranch = makeThread('b-err', { forkGroup: 'main', status: 'error' });
-  const runningBranch = makeThread('b-run', { forkGroup: 'main', status: 'running' });
-  const doneBranch = makeThread('b-done', { forkGroup: 'main', doneAt: '2026-12-04T11:00:00.000Z' });
-  const reviewBranch = makeThread('b-rev', { forkGroup: 'main', report: { stage: 'review', note: '待验收', at: '2026-12-04T11:00:00.000Z' } });
-  const archivedBranch = makeThread('b-arch', { forkGroup: 'main', archivedAt: '2026-12-04T11:00:00.000Z' });
+  const waitingBranch = makeThread('b-wait', { forkGroup: 'main', supervised: true, waiting: true, waitingReason: 'question' });
+  const errorBranch = makeThread('b-err', { forkGroup: 'main', supervised: true, status: 'error' });
+  const runningBranch = makeThread('b-run', { forkGroup: 'main', supervised: true, status: 'running' });
+  const doneBranch = makeThread('b-done', { forkGroup: 'main', supervised: true, doneAt: '2026-12-04T11:00:00.000Z' });
+  const reviewBranch = makeThread('b-rev', { forkGroup: 'main', supervised: true, report: { stage: 'review', note: '待验收', at: '2026-12-04T11:00:00.000Z' } });
+  const archivedBranch = makeThread('b-arch', { forkGroup: 'main', supervised: true, archivedAt: '2026-12-04T11:00:00.000Z' });
+  const manualFork = makeThread('b-manual-fork', { forkGroup: 'main', forkKind: 'fork', supervised: false, status: 'running' });
+  const manualAsk = makeThread('b-manual-ask', { forkGroup: 'main', forkKind: 'ask', supervised: false, waiting: true });
   const outsider = makeThread('other');
+  const all = [main, waitingBranch, errorBranch, runningBranch, doneBranch, reviewBranch, archivedBranch, manualFork, manualAsk, outsider];
 
-  const buckets = topicFamilyBuckets(main, [main, waitingBranch, errorBranch, runningBranch, doneBranch, reviewBranch, archivedBranch, outsider]);
+  const buckets = topicFamilyBuckets(main, all);
   assert.equal(buckets.total, 5);
   assert.deepEqual(buckets.needsYou.map((t) => t.id), ['b-wait', 'b-err']);
   assert.deepEqual(buckets.working.map((t) => t.id), ['b-run']);
   assert.deepEqual(buckets.done.map((t) => t.id), ['b-done', 'b-rev']);
+
+  // Child branches never render a family supervision dock.
+  const childBuckets = topicFamilyBuckets(runningBranch, all);
+  assert.equal(childBuckets.total, 0);
+  assert.deepEqual(childBuckets.needsYou, []);
+  assert.deepEqual(childBuckets.working, []);
+  assert.deepEqual(childBuckets.done, []);
 });
 
 test('patrolTurnMeta classifies non-silent supervision wake turns and ignores silent or human turns', () => {

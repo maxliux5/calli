@@ -78,6 +78,7 @@ import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconCli
 import { groupSupervisionItems, patrolTurnMeta, silentSupervisionTurn, type PatrolTurnMeta } from '../supervision';
 import {
   SilentSupervisionTurn,
+  SupervisionAcceptLine,
   SupervisionAnswerGroup,
   SupervisionBranchCards,
   SupervisionInstructionCard,
@@ -502,6 +503,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
         case 'supervision':
           if (item.data.action === 'say') return <SupervisionInstructionCard key={item.key} data={item.data} onOpenThread={onOpenThread} />;
           if (item.data.action === 'stop') return <SupervisionStopLine key={item.key} data={item.data} onOpenThread={onOpenThread} />;
+          if (item.data.action === 'accept') return <SupervisionAcceptLine key={item.key} data={item.data} onOpenThread={onOpenThread} />;
           if (item.data.action === 'watch') return <SupervisionWatchLine key={item.key} data={item.data} />;
           return null;
         case 'voice-recap': return <VoiceRecap key={item.key} item={item} render={renderItems} />;

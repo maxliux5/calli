@@ -509,3 +509,34 @@ test('sliceParallelBranches peeks only hot or selected branches in activity mode
   assert.deepEqual(quietOnly.forks.map((f) => f.thread.id), ['q-new', 'd-1']);
   assert.equal(quietOnly.hiddenCount, 0);
 });
+
+test('supervised child branches stay muted in sidebarAttentionCount and activity urgency except while actively running', () => {
+  const now = new Date(2026, 11, 3, 14, 0);
+  const at = (daysAgo: number, hour = 12) => new Date(2026, 11, 3 - daysAgo, hour).toISOString();
+
+  const quietRoot = thread('sup-root-quiet', { title: '静默督办主线', updatedAt: at(4) });
+  const supUnread = thread('sup-unread', { forkGroup: quietRoot.id, supervised: true, unread: true, status: 'error', updatedAt: at(0, 13) });
+  const supWaiting = thread('sup-waiting', { forkGroup: quietRoot.id, supervised: true, waiting: true, waitingReason: 'approval', updatedAt: at(0, 12) });
+
+  const runningRoot = thread('sup-root-run', { title: '运行中督办主线', updatedAt: at(5) });
+  const supRunning = thread('sup-running', { forkGroup: runningRoot.id, supervised: true, status: 'running', updatedAt: at(0, 13) });
+
+  const all = [quietRoot, supUnread, supWaiting, runningRoot, supRunning];
+  const roots = ownRows(all);
+  const forks = forkGroupsByRoot(all);
+
+  // Neither unread/error nor waiting supervised children inflate the sidebar attention count.
+  assert.equal(sidebarAttentionCount(roots, null, { forks }), 0);
+
+  // Running supervised child keeps its parent topic live in priority (running), while non-running muted children do not pull quietRoot out of its day group.
+  const model = buildActivity(roots, '', now, null, { forks });
+  assert.deepEqual(model.groups.map((g) => [g.key, ids(g.threads)]), [
+    ['priority', ['sup-root-run']],
+    ['week', ['sup-root-quiet']],
+  ]);
+
+  // In peek mode, unread-only supervised child is not treated as hot while running/waiting supervised children remain inspectable.
+  const peeked = sliceParallelBranches(forks.get(quietRoot.id)!, [], null, true);
+  assert.deepEqual(peeked.forks.map((f) => f.thread.id), ['sup-waiting']);
+  assert.equal(peeked.hiddenCount, 1);
+});

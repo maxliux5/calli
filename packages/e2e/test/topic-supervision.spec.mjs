@@ -94,6 +94,13 @@ function seedSupervisionScenario(dbPath, mainId, branchRunId, branchDoneId) {
     text: '请从现有已验证的 diff 继续，完成刚才的修复。\n只剩 PR 评论修复和回归验证，不要重新跑无关的全量编译。\n先核对增量单测是否全部通过，再补一条边界用例。\n完成后直接回报最终测试通过数和入口截图。',
     at: now,
   });
+  append(mainId, 'sup-t1', 'supervision.action', {
+    action: 'accept',
+    targetId: branchDoneId,
+    targetTitle: '分支 · 历史归档',
+    note: '回归单测已核验',
+    at: now,
+  });
   append(mainId, 'sup-t1', 'turn.done', { stopReason: 'end_turn' });
 
   // Main thread Turn 2: silent background check turn (folds into one muted pill).
@@ -159,20 +166,23 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
     assert.ok(res.ok, `PATCH /api/threads/${id} failed (${res.status})`);
   };
 
-  // Create main thread and 3 grouped fork branches; branchQ runs fake-acp "approve" so it holds a REAL live approval.
+  // Create main thread, 3 supervised child branches, and 1 unsupervised manual fork (must stay out of the dock).
   const main = await postJson('/api/threads', { agent: 'pi', cwd: daemon.workdir, title: '主线 · Workbench 主对话' });
   const branchQ = await postJson(`/api/threads/${main.id}/fork`, {
     grouped: true,
     lightweight: true,
+    supervised: true,
     agent: 'claude',
     forkTag: '发布',
     firstMessage: 'approve',
   });
-  const branchRun = await postJson(`/api/threads/${main.id}/fork`, { grouped: true, lightweight: true, forkTag: '续接' });
-  const branchDone = await postJson(`/api/threads/${main.id}/fork`, { grouped: true, lightweight: true, forkTag: '续接' });
+  const branchRun = await postJson(`/api/threads/${main.id}/fork`, { grouped: true, lightweight: true, supervised: true, forkTag: '续接' });
+  const branchDone = await postJson(`/api/threads/${main.id}/fork`, { grouped: true, lightweight: true, supervised: true, forkTag: '续接' });
+  const manualFork = await postJson(`/api/threads/${main.id}/fork`, { grouped: true, lightweight: true, forkKind: 'fork', forkTag: '手动分叉' });
   await patchTitle(branchQ.id, '分支 · 推送确认');
   await patchTitle(branchRun.id, '分支 · 集成回归');
   await patchTitle(branchDone.id, '分支 · 历史归档');
+  await patchTitle(manualFork.id, '手动平行探索');
 
   // Wait until branchQ actually blocks on a real live approval.
   for (let i = 0; i < 60; i++) {
@@ -222,6 +232,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await page.locator('.tsup-copy-btn', { hasText: '复制' }).waitFor();
   await expandBtn.click();
   assert.match(await expandBtn.innerText(), /展开/);
+  await page.locator('.tsup-watch-line', { hasText: '已验收分支「分支 · 历史归档」· 回归单测已核验' }).waitFor();
 
   // 4. Silent background turn folded into ONE borderless routine line.
   const silentPill = page.locator('.tsup-silent-wrap > .tsup-pill');
@@ -242,7 +253,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await desktopSupItem.waitFor({ timeout: 5_000 });
   await desktopSupItem.click();
   const desktopDraft = await page.locator('.composer-box textarea').inputValue();
-  assert.match(desktopDraft, /督促一下当前接力分支.*派子分支督办或接手推进/);
+  assert.match(desktopDraft, /督促一下当前子分支.*派新子分支或接手推进/);
   await page.locator('.composer-box textarea').fill('');
 
   // Also works via '/' slash command search on desktop (replaces '/督办' cleanly without leaving the slash query).
@@ -252,7 +263,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await slashSupItem.click();
   const slashDraft = await page.locator('.composer-box textarea').inputValue();
   assert.doesNotMatch(slashDraft, /^\/督办/);
-  assert.match(slashDraft, /督促一下当前接力分支/);
+  assert.match(slashDraft, /督促一下当前子分支/);
   await page.locator('.composer-box textarea').fill('');
 
   const deskOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
@@ -270,11 +281,26 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await page.waitForTimeout(240);
   await page.screenshot({ path: join(shotsDir, 'desktop-dark-popover.png') });
 
-  // Click into child thread via `@分支 · 集成回归`, verify supervisor attribution trace.
+  // Click into child thread via `@分支 · 集成回归`, verify supervisor attribution trace AND single-level clean view (no dock, no '+' supervise item, menu offers remove from supervision).
   await page.keyboard.press('Escape');
   await page.locator('.tsup-say-head button', { hasText: '@分支 · 集成回归' }).click();
   await page.locator('.trace-line', { hasText: '主对话代答' }).waitFor({ timeout: 10_000 });
   await page.locator('.trace-line', { hasText: '主对话代批' }).waitFor({ timeout: 10_000 });
+  assert.equal(await page.locator('.tsup-dock').count(), 0, 'child branch must not render family supervision dock');
+  await page.locator('.composer-add').click();
+  assert.equal(await page.locator('.command-menu button[role="option"]', { hasText: '督办' }).count(), 0, 'child branch must not offer supervise action');
+  await page.keyboard.press('Escape');
+  await page.locator('.topbar-more').click();
+  await page.getByRole('menuitem', { name: '移出主对话督办', exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+
+  // Visit manual fork: not in main dock, no dock on itself, and menu offers "纳入主对话督办".
+  await page.goto(`${daemon.base}/#/thread/${encodeURIComponent(manualFork.id)}`);
+  await page.locator('.topbar-title', { hasText: '手动平行探索' }).waitFor({ timeout: 10_000 });
+  assert.equal(await page.locator('.tsup-dock').count(), 0);
+  await page.locator('.topbar-more').click();
+  await page.getByRole('menuitem', { name: '纳入主对话督办', exact: true }).waitFor();
+  await page.keyboard.press('Escape');
 
   await desktopCtx.close();
 
@@ -330,7 +356,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await mpage.screenshot({ path: join(shotsDir, 'mobile-plus-menu.png') });
   await mobileSupItem.click();
   const mobileDraft = await mpage.locator('.composer-box textarea').inputValue();
-  assert.match(mobileDraft, /督促一下当前接力分支.*派子分支督办或接手推进/);
+  assert.match(mobileDraft, /督促一下当前子分支.*派新子分支或接手推进/);
 
   // Fresh thread with 0 branches: '+' menu still offers "督办" with fresh delegation prompt.
   const fresh = await postJson('/api/threads', { agent: 'pi', cwd: daemon.workdir, title: '全新无分支主对话' });
@@ -339,7 +365,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await mpage.locator('.composer-add').click();
   await mpage.locator('.composer-add-menu button[role="menuitem"]', { hasText: '督办' }).click();
   const freshDraft = await mpage.locator('.composer-box textarea').inputValue();
-  assert.match(freshDraft, /帮我督办这件事.*拆出接力分支或派子分支/);
+  assert.match(freshDraft, /帮我督办这件事.*拆出子分支执行并盯完/);
 
   await mobileCtx.close();
 });
@@ -354,6 +380,7 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
   const branchWait = await postJson(`/api/threads/${main.id}/fork`, {
     grouped: true,
     lightweight: true,
+    supervised: true,
     agent: 'claude',
     forkTag: '迁移',
     firstMessage: 'approve',

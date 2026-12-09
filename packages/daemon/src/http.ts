@@ -975,6 +975,7 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(typeof body.besideThread === 'string' ? { besideThread: body.besideThread } : {}),
             ...(typeof body.forkGroup === 'string' && body.forkGroup ? { forkGroup: body.forkGroup } : {}),
             ...(body.forkKind === 'fork' || body.forkKind === 'handoff' || body.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
+            ...(body.supervised === true ? { supervised: true } : {}),
           }),
         );
       }
@@ -1243,6 +1244,7 @@ export function createHttpServer(deps: HttpDeps): Server {
             forkGroup: body.forkGroup,
             forkKind: body.forkKind,
             forkTag: body.forkTag,
+            supervised: body.supervised,
           }),
         );
       }
@@ -1432,6 +1434,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         }
         await manager.coordination?.previewMentions(threadId, typeof body.text === 'string' ? body.text : '', body.mentions, body.collaboration);
         await manager.coordination?.userSpoke(threadId);
+        manager.topicSupervision.noteUserSpoke(threadId);
         return sendJson(res, 202, await manager.startTurn(threadId, { text: body.text, images: body.images, videos: body.videos, references: body.references, queue: body.queue, mentions: body.mentions, collaboration: body.collaboration, workMode: body.workMode, fromUser: true }));
       }
 
@@ -1670,6 +1673,7 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(body?.continueFromSource === true ? { continueFromSource: true } : {}),
             ...(body?.forkKind === 'fork' || body?.forkKind === 'handoff' || body?.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
             ...(typeof body?.forkTag === 'string' ? { forkTag: body.forkTag } : {}),
+            ...(body?.supervised === true ? { supervised: true } : {}),
             ...(typeof body?.firstMessage === 'string' ? { firstMessage: body.firstMessage } : {}),
             ...(Array.isArray(body?.images) && body.images.length ? { images: body.images } : {}),
             ...(Array.isArray(body?.references) && body.references.length ? { references: body.references } : {}),

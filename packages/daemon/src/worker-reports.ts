@@ -57,6 +57,7 @@ export class WorkerReports {
     if (this.manager.personal.ledger.isInternalThread(threadId)) return false;
     const team = this.manager.coordination?.metadata(threadId);
     if (team && team.rootId !== threadId) return false;
+    if (this.manager.topicSupervision.isMutedChild(threadId)) return false;
     return isWorkThread(this.manager, threadId);
   }
 
@@ -68,6 +69,7 @@ export class WorkerReports {
 
   private matters(threadId: string): TodoRecord[] {
     if (!this.store.getThread(threadId) || !isWorkThread(this.manager, threadId)) return [];
+    if (this.manager.topicSupervision.isMutedChild(threadId)) return [];
     return this.store.listTodos().filter(todo => this.store.todoThreadIds(todo.id).includes(threadId));
   }
 

@@ -1,14 +1,19 @@
 /** What deserves the user's attention in threads they are not looking at. Pure, so it can be tested directly. */
 import type { Thread } from './api';
 import { t } from './i18n';
-import { isWait, threadAttention } from './sidebar';
+import { isMutedSupervisedChild, isWait, threadAttention } from './sidebar';
 
 const waitingReason = (thread: Thread) => thread.waitingReason ?? 'unknown';
 export const waitingLabel = (thread: Thread): string => t(`notices.${waitingReason(thread)}.label`);
 
-/** Threads that want attention: waiting for a response, or finished and not yet looked at. A snoozed one wants none until it wakes. */
+/** Threads that want attention: waiting for a response, or finished and not yet looked at. Snoozed threads and muted supervised child branches want none. */
 export function attentionCount(threads: Thread[], viewingId: string | null): number {
-  return threads.filter((t) => threadAttention(t, viewingId) !== null).length;
+  const activeRoots = new Set(
+    threads
+      .filter((t) => !t.archivedAt && (!t.forkGroup || t.forkGroup === t.id))
+      .map((t) => t.id),
+  );
+  return threads.filter((t) => !isMutedSupervisedChild(t, activeRoots) && threadAttention(t, viewingId) !== null).length;
 }
 
 /** The browser tab title: the count goes first so it survives a narrow tab. */

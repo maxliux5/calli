@@ -464,6 +464,29 @@ export function SupervisionStopLine({
   );
 }
 
+/** Quiet single-line mark when the main chat verifies and accepts a supervised branch. */
+export function SupervisionAcceptLine({
+  data,
+  onOpenThread,
+}: {
+  data: Extract<SupervisionAction, { action: 'accept' }>;
+  onOpenThread?: (threadId: string) => void;
+}) {
+  return (
+    <div className="row tsup-row">
+      <div className="tsup-watch-line">
+        <IconCheckCircle size={12} />
+        <span>{t('supervise.acceptedBranch', data.targetTitle, data.note ?? '')}</span>
+        {onOpenThread && (
+          <button type="button" className="tsup-target-link" onClick={() => onOpenThread(data.targetId)}>
+            {t('supervise.openBranch')}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** Quiet single-line mark when continuous watch or recurring wakeup is armed or stopped. */
 export function SupervisionWatchLine({
   data,
@@ -951,9 +974,10 @@ export function TopicSupervisionDock({
   const buckets = useMemo(() => topicFamilyBuckets(thread, threads), [thread, threads]);
   const agentsById = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a])), [agents]);
   const unseenDone = useMemo(() => unseenDoneThreads(buckets.done, seenDone), [buckets.done, seenDone]);
-  const watch = thread.supervision?.active ? thread.supervision : null;
+  const isChildBranch = Boolean(thread.forkGroup && thread.forkGroup !== thread.id);
+  const watch = !isChildBranch && thread.supervision?.active ? thread.supervision : null;
 
-  if (buckets.total === 0 && !watch) return null;
+  if (isChildBranch || (buckets.total === 0 && !watch)) return null;
 
   const stopWatch = async (close: () => void) => {
     setStopping(true);

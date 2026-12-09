@@ -206,20 +206,19 @@ export interface TopicFamilyBuckets {
 }
 
 /**
- * Synchronously derives the current thread's local non-archived topic fork family buckets from the
+ * Synchronously derives the topic root's local non-archived supervised child branches from the
  * already-loaded thread list (zero extra requests, zero layout jump).
+ * Child branches stay pure execution views and never render a family supervision dock; manual
+ * forks/handoffs/asks stay out of the dock unless explicitly enrolled (`supervised: true`).
  */
 export function topicFamilyBuckets(selected: Thread | undefined, threads: Thread[]): TopicFamilyBuckets {
   if (!selected || selected.archivedAt) return { total: 0, needsYou: [], working: [], done: [] };
-  const rootId = selected.forkGroup || selected.id;
+  if (selected.forkGroup && selected.forkGroup !== selected.id) {
+    return { total: 0, needsYou: [], working: [], done: [] };
+  }
   const related = threads.filter((t) => {
     if (t.id === selected.id || t.archivedAt) return false;
-    return (
-      t.id === rootId
-      || t.forkGroup === rootId
-      || t.forkedFrom === selected.id
-      || selected.forkedFrom === t.id
-    );
+    return t.forkGroup === selected.id && t.supervised === true;
   });
 
   const needsYou: Thread[] = [];

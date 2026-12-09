@@ -163,6 +163,7 @@ export class AutoAdvance {
   private eligible(id: string): boolean {
     if (this.manager.personal.router.status().threadId === id) return false;
     if (this.manager.coordination?.metadata(id)) return false;
+    if (this.manager.topicSupervision.isMutedChild(id)) return false;
     return !this.manager.personal.proactive.runs().some(
       run => (run.kind === 'prepare' || run.kind === 'sandbox' || run.kind === 'investigate') && run.threadId === id,
     );

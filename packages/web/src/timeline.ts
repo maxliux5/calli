@@ -230,6 +230,13 @@ export type SupervisionAction =
       at: string;
     }
   | {
+      action: 'accept';
+      targetId: string;
+      targetTitle: string;
+      note?: string;
+      at: string;
+    }
+  | {
       action: 'watch';
       active: boolean;
       mode?: 'watch' | 'loop';
@@ -301,6 +308,15 @@ function parseSupervisionAction(raw: unknown, fallbackTs: string): SupervisionAc
         action: 'stop',
         targetId: d.targetId,
         targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        at,
+      };
+    case 'accept':
+      if (typeof d.targetId !== 'string') return null;
+      return {
+        action: 'accept',
+        targetId: d.targetId,
+        targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        ...(typeof d.note === 'string' && d.note.trim() ? { note: d.note.trim() } : {}),
         at,
       };
     case 'watch':

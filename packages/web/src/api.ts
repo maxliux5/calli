@@ -282,6 +282,8 @@ export interface TopicSupervisionBranch {
   id: string;
   title: string;
   tag: string | null;
+  supervised?: boolean;
+  doneWhen?: string | null;
   status: 'running' | 'idle';
   done: boolean;
   archived: boolean;
@@ -353,6 +355,8 @@ export interface Thread {
   forkKind?: 'fork' | 'handoff' | 'ask' | null;
   /** Short purpose tag for a forked sub-conversation (e.g. "analyze one-pager", "write code"). */
   forkTag?: string | null;
+  /** True when this child branch is actively supervised by its topic root. */
+  supervised?: boolean;
   handover?: { sourceId: string; title: string; agent: string; mode?: 'continue' | 'branch'; automatic?: boolean; detached?: boolean; method?: 'resume' | 'summary'; sourceMoved?: boolean; sourceSeq?: number; /** Turns the source took on its own after the handover. */ followups?: number } | null;
   /**
    * The git worktree the thread runs in, when a fork was given one. `of` is the directory it would
@@ -1629,6 +1633,8 @@ export class Api {
     forkGroup?: string | null;
     /** Kind of derived thread nested under a parent topic. */
     forkKind?: 'fork' | 'handoff' | 'ask' | null;
+    /** Explicitly mark a child branch as supervised by its topic root. */
+    supervised?: boolean;
   }): Promise<Thread> {
     return this.request('POST', '/api/threads', input);
   }
@@ -1917,6 +1923,8 @@ export class Api {
       forkKind?: 'fork' | 'handoff' | 'ask' | null;
       /** Short purpose tag for a grouped forked sub-conversation. */
       forkTag?: string | null;
+      /** Explicitly enroll or release a child branch from topic main-chat supervision. */
+      supervised?: boolean;
     },
   ): Promise<Thread> {
     return this.request('PATCH', `/api/threads/${threadId}`, updates);
@@ -1977,6 +1985,7 @@ export class Api {
       continueFromSource?: boolean;
       forkKind?: 'fork' | 'handoff' | 'ask' | null;
       forkTag?: string | null;
+      supervised?: boolean;
       firstMessage?: string;
       images?: OutgoingImage[];
       references?: string[];
@@ -1994,6 +2003,7 @@ export class Api {
       ...(opts.continueFromSource ? { continueFromSource: true } : {}),
       ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
       ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
+      ...(opts.supervised ? { supervised: true } : {}),
       ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
       ...(opts.images?.length ? { images: opts.images } : {}),
       ...(opts.references?.length ? { references: opts.references } : {}),

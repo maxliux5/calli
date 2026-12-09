@@ -21,8 +21,9 @@ calli remote write MEMBER PATH --file FILE|- [--expect-hash HASH]
 calli related
 calli related answer THREAD_ID --request-id ID (--recommended | --option-id OPT | --answers-file FILE|-) [--reason TEXT]
 calli related say THREAD_ID --text-file FILE|- [--interrupt]
-calli related spawn [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--choose] [--worktree] (--text TEXT | --text-file FILE|-)
-calli related takeover THREAD_ID [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--worktree] [--interrupt] [--text TEXT | --text-file FILE|-]
+calli related spawn [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--choose] [--worktree] [--done CRITERION ...] (--text TEXT | --text-file FILE|-)
+calli related takeover THREAD_ID [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--worktree] [--interrupt] [--done CRITERION ...] [--text TEXT | --text-file FILE|-]
+calli related accept THREAD_ID [--note TEXT]
 calli related stop THREAD_ID
 calli related watch on|off|status [--interval MINUTES] [--goal TEXT | --goal-file FILE|-] [--max N]
 calli related finish --visibility silent|user --summary TEXT
@@ -49,7 +50,7 @@ Pages preview up to 4000 answer characters and the latest 30 tools per round; le
 Run answer.fullText.command to read a truncated answer, then each response's command to continue; null means the end.
 Do not combine --turn with --before or --turns. If calli is not on PATH, use "$CALLI_BIN_DIR/calli".
 calli related lists every conversation linked to this thread (subchats, teammates, handover ancestors and attached references) with live progress, pending prompts/options, and watch status.
-calli related answer/say/spawn/takeover/stop/watch/finish supervise local branches in the same topic fork family (safe single-use approvals and choices only; red-line actions are refused).
+calli related answer/say/spawn/takeover/accept/stop/watch/finish supervise local branches from the topic root (single-level only; safe single-use approvals and choices only; red-line actions are refused).
 Handover/related commands use CALLI_TOOLS_SOCKET or CALLI_HANDOVER_SOCKET; collaboration is not required.
 calli team ls
 calli team run NAME|ID [--cwd DIR] --task-file FILE|-
@@ -248,6 +249,9 @@ try {
         else if (flag === '--model') input.model = value;
         else if (flag === '--effort') input.effort = value;
         else if (flag === '--permission') input.permissionMode = value;
+        else if (flag === '--done') {
+          input.doneWhen = Array.isArray(input.doneWhen) ? [...input.doneWhen, value] : [value];
+        }
         else if (flag === '--text') input.text = value;
         else if (flag === '--text-file') input.text = readFileSync(value === '-' ? 0 : value, 'utf8');
         else throw new Error(`Invalid argument: ${flag}`);
@@ -273,8 +277,23 @@ try {
         else if (flag === '--model') input.model = value;
         else if (flag === '--effort') input.effort = value;
         else if (flag === '--permission') input.permissionMode = value;
+        else if (flag === '--done') {
+          input.doneWhen = Array.isArray(input.doneWhen) ? [...input.doneWhen, value] : [value];
+        }
         else if (flag === '--text') input.text = value;
         else if (flag === '--text-file') input.text = readFileSync(value === '-' ? 0 : value, 'utf8');
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      send(input, true);
+    } else if (sub === 'accept') {
+      const target = rest.shift();
+      if (!target || target.startsWith('--')) throw new Error('Give a thread ID from calli related.');
+      const input = { op: 'related.accept', target };
+      while (rest.length) {
+        const flag = rest.shift();
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--note') input.note = value;
         else throw new Error(`Invalid argument: ${flag}`);
       }
       send(input, true);
@@ -310,7 +329,7 @@ try {
       if (!input.visibility || !input.summary) throw new Error('Use calli related finish --visibility silent|user --summary TEXT.');
       send(input, true);
     } else {
-      throw new Error('Use calli related [answer|say|spawn|takeover|stop|watch|finish].');
+      throw new Error('Use calli related [answer|say|spawn|takeover|accept|stop|watch|finish].');
     }
   } else if (args[0] === 'remote') {
     const [, action, member, ...rest] = args;

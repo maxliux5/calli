@@ -6,10 +6,11 @@
 
 让 Calli 里每一个有接力分支的话题主会话，都默认拥有类似 Persona 主对话的督办体验：
 
-1. **按需查看与操控同族接力分支**：主会话通过 `calli related` 直接看到同话题下所有接力分支的实时状态、`[进度]`、最后回答预览以及当前阻塞的待答问题/审批（含完整选项与推荐项），并可直接代答、推进、打断纠偏或叫停，不再强依赖老协作模式或全局唯一的「助手」线程。
-2. **不回显刷屏**：子会话的过程与正文留在各自会话里；主对话时间线只保留紧凑状态卡、3 行折叠指令条、自动合并的代答胶囊（连续多次代答收成一条 `已代答 N 项`）以及后台巡检折叠行。
-3. **平时安静，按需盯梢与循环唤醒**：平时用户说一次推一轮；用户要求「盯着做完 / 定时看」时，通过 `calli related watch` 挂上事件驱动持续督办或定时循环唤醒，持久化到 `hub_settings`，支持随时停止并在全部分支完成后自动退休。
-4. **服务端硬守卫安全边界**：选择题、计划确认及非红线单次工具审批允许主会话代点，并在子会话与主会话双端留审计记录（标注「主对话代答/代批 + 理由」）；`allow_always`、删除/覆盖、推远端/合并发布、对外发消息、花钱、权限升级一律拒绝自动执行，由主对话汇总选项与推荐后请用户拍板。
+1. **单层主从，收口本机主从派活**：只有话题主会话（root）拥有派发与督办能力（`calli related spawn / answer / say / takeover / accept / stop / watch`）和底部三胶囊；子分支锁死为纯执行者（只保留只读 `calli history` / `calli related`，不注入派活/督办指令、不显示底部三胶囊、服务端拒绝子分支再 `spawn` / `watch` / 干预兄弟或主对话）。显式「协作（`coordination`）」退居跨机器 `agent@host`、固定团队模板与成员间 `@` 互发场景，不再与 `calli related spawn` 双轨混用。
+2. **手动分叉与受督办子任务分层**：`calli related spawn` / `takeover` 派出的子分支默认带 `supervised: true`（可选 `--done 验收要点`），进入底部三胶囊与持续督办；手动 `⑂ 分叉` / `⇄ 接力` / `划词追问` 默认 `supervised: false`，保持只读关联、不自动纳入督办也不插主对话卡片，需要时可在 `⋯` / 侧栏右键手动「纳入主对话督办」或由主对话显式接管。
+3. **防队列踩踏与人优先**：主对话对同一子分支发出的 `主对话推进：`（及主对话上的督办巡检唤醒）在排队时按 `replaceKey` 原地合并替换，最多保留最新一条；用户在子分支直接发消息时优先排在自动化推进之前，并触发 2 分钟人机退让期，避免主对话与人抢着指挥同一子分支。
+4. **验收闭环与服务端红线硬守卫**：选择题、计划确认及非红线单次工具审批允许主对话代点，并在双端留审计记录；红线操作一律拒绝自动执行。主对话核验证据不达标时用 `calli related say` 打回续做，达标后用 `calli related accept <id> [--note 摘要]` 标为已完成并收进「已完成」胶囊。
+5. **受督办子会话静音与主管汇总推送**：受主对话督办的子分支统一静音（不发原始审批/提问/失败/`calli notify`/定时推送、不刷 `unread` 绿点、不计入标签页 `(N)` 和侧栏待关注数、不向全局助手 `WorkerReports` / `AutoAdvance` / `TaskLedger` 重复上报或建重复事项），改由主对话在验收收尾或红线拍板时汇总为**一条**指向主对话的飞书推送；若子分支待答请求超时（默认 60 秒）仍未由主对话代答或上报，触发一次指向主对话的兜底汇总推送。手动分叉（`supervised: false`）或移出督办后立刻恢复独立推送。
 
 ## 参考与取舍
 
@@ -20,12 +21,15 @@
 
 ### CLI（复用 `CALLI_HANDOVER_SOCKET` / `CALLI_TOOLS_SOCKET` 会话范围凭证）
 
-- `calli related`：列出同话题关联会话，本地非归档分支附带 `progress`、`lastError`、`waiting`、`pending`（问题选项带 `recommended` 标记，审批带 `risk: 'safe' | 'redline'`）、`lastReplyPreview`、`canSupervise`，顶层附 `watch` 状态。
-- `calli related answer <THREAD_ID> --request-id <ID> (--option-id <OPT> | --recommended | --answers-file FILE|-) [--reason TEXT]`：在同族范围内代答问题/计划/非红线单次审批；触发红线或越界返回 403。
-- `calli related say <THREAD_ID> --text-file FILE|- [--interrupt]`：向同族分支发推进消息；带 `--interrupt` 时先取消对方运行中轮次再发送。
-- `calli related stop <THREAD_ID>`：停止同族分支当前轮次。
-- `calli related watch on|off|status [--interval MINUTES] [--goal TEXT | --goal-file FILE|-] [--max N]`：开启/关闭/查询持续督办或定时循环唤醒。
-- `calli related finish --visibility silent|user --summary TEXT`：标记当前后台督办轮次静默折叠或对外展示。
+- `calli related`：列出同话题关联会话，本地非归档分支附带 `supervised`、`doneWhen`、`progress`、`lastError`、`waiting`、`pending`（问题选项带 `recommended` 标记，审批带 `risk: 'safe' | 'redline'`）、`lastReplyPreview`、`canSupervise`，顶层附 `watch` 状态（子分支调用时均为只读，`canSupervise: false`、`watch: null`）。
+- `calli related spawn [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--choose] [--worktree] [--done CRITERION ...] (--text TEXT | --text-file FILE|-)`：仅主会话可用；派发纯执行子分支（`supervised: true`）并自动开启事件驱动督办。
+- `calli related takeover <THREAD_ID> [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--worktree] [--interrupt] [--done CRITERION ...] [--text TEXT | --text-file FILE|-]`：仅主会话可用；接手卡住/失败分支并将督办所有权平滑转移至新分支。
+- `calli related answer <THREAD_ID> --request-id <ID> (--option-id <OPT> | --recommended | --answers-file FILE|-) [--reason TEXT]`：仅主会话可用；在同族范围内代答问题/计划/非红线单次审批；触发红线或越界返回 403。
+- `calli related say <THREAD_ID> --text-file FILE|- [--interrupt]`：仅主会话可用；向同族分支发推进消息（排队时原地替换旧的未发推进且让位于用户消息）；带 `--interrupt` 时先取消对方运行中轮次再发送。
+- `calli related accept <THREAD_ID> [--note TEXT]`：仅主会话可用；验收达标后将子分支标为已完成并在主对话记录单行验收标记。
+- `calli related stop <THREAD_ID>`：仅主会话可用；停止同族分支当前轮次。
+- `calli related watch on|off|status [--interval MINUTES] [--goal TEXT | --goal-file FILE|-] [--max N]`：开启/关闭/查询持续督办或定时循环唤醒（仅主会话可开启 `on`，自动清理历史上遗留在子分支的 watch）。
+- `calli related finish --visibility silent|user --summary TEXT`：标记当前后台督办轮次静默折叠（同时标为 `quiet` 不刷未读、不推送）或对外展示并发送一条主对话汇总推送。
 
 ### HTTP 接口
 
@@ -35,7 +39,7 @@
 
 ## 事件与时间线同构
 
-- 新增 `supervision.action` 事件（落在主对话事件流），携带 `action: 'answer' | 'say' | 'stop' | 'watch' | 'finish'` 及结构化字段；`HistoryStore.record` / `partitionHistory` / `buildTimeline` / `/history/work` 四路径保持同构，不打断 `work` 块。
+- 新增 `supervision.action` 事件（落在主对话事件流），携带 `action: 'answer' | 'say' | 'stop' | 'accept' | 'watch' | 'finish' | 'branch'` 及结构化字段；`HistoryStore.record` / `partitionHistory` / `buildTimeline` / `/history/work` 四路径保持同构，不打断 `work` 块。
 - 子会话的 `input.resolved` 与 `approval.resolved` 增加可选 `answeredBy: { kind: 'supervisor', threadId, title, reason }`，子会话 `TraceLine` 清晰标出由主对话代答/代批，不冒充用户手点。
 - 后台督办/循环唤醒轮次在 `turn.started` 上携带 `channel: { kind: 'supervise', count, mode, label }`；当该轮成功执行 `finish --visibility silent` 且未出错时，时间线将整轮折叠为一行可展开的后台督办摘要。
 

@@ -67,3 +67,15 @@ test('waiting labels distinguish questions, plans, approvals and older daemons',
     assert.equal(attentionCount([pending], null), 1);
   }
 });
+
+test('attentionCount mutes supervised topic child branches while preserving manual forks and orphaned children', () => {
+  const root = thread('root', { unread: true });
+  const supervisedWaiting = thread('sup-wait', { forkGroup: root.id, supervised: true, waiting: true, waitingReason: 'approval' });
+  const supervisedUnread = thread('sup-unread', { forkGroup: root.id, supervised: true, unread: true });
+  const manualUnread = thread('manual-fork', { forkGroup: root.id, supervised: false, unread: true });
+  const orphanSupervised = thread('orphan-sup', { forkGroup: 'archived-root', supervised: true, unread: true });
+
+  // Root (1) + manualUnread (1) + orphanSupervised (1) = 3; supervised children under active root stay muted.
+  assert.equal(attentionCount([root, supervisedWaiting, supervisedUnread, manualUnread, orphanSupervised], null), 3);
+  assert.equal(attentionCount([root, supervisedWaiting, supervisedUnread], root.id), 0);
+});

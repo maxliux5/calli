@@ -528,9 +528,13 @@ test('calli related enriches branches, auto-answers recommended questions & safe
     assert.equal(sayRes.interrupted, true);
     await waitFor(() => h.manager.getThread(branchRun.id).status !== 'running');
 
-    // 7. Verify grouped fork emits inline `branch` handoff mark + structured `supervision.action` events & zero leak in <calli-forks>.
-    const forkedChild = await h.manager.forkThread(main.id, { grouped: true, lightweight: true, forkTag: '续接' });
+    // 7. Verify supervised fork emits inline `branch` handoff mark while manual fork stays quiet, & zero leak in <calli-forks>.
+    const manualFork = await h.manager.forkThread(main.id, { grouped: true, lightweight: true, forkTag: '手动探索' });
+    assert.equal(manualFork.supervised, false);
+    const forkedChild = await h.manager.forkThread(main.id, { grouped: true, lightweight: true, forkTag: '续接', supervised: true });
+    assert.equal(forkedChild.supervised, true);
     const actions = h.store.listEventsOfType(main.id, 'supervision.action').map((e) => e.data);
+    assert.ok(!actions.some((a) => a.action === 'branch' && a.targetId === manualFork.id), 'manual fork must not emit supervision branch card');
     assert.ok(actions.some((a) => a.action === 'branch' && a.targetId === forkedChild.id && a.tag === '续接'));
     assert.equal(actions.filter((a) => a.action === 'answer').length, 3);
     const sayAction = actions.find((a) => a.action === 'say')!;
@@ -582,14 +586,17 @@ test('an armed watch immediately answers recommended optional questions and safe
 
   try {
     const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '主线' });
-    const q = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '提问分支', forkGroup: main.id, forkKind: 'fork' });
-    const a = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '审批分支', forkGroup: main.id, forkKind: 'fork' });
+    const q = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '提问分支', forkGroup: main.id, forkKind: 'fork', supervised: true });
+    const a = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '审批分支', forkGroup: main.id, forkKind: 'fork', supervised: true });
+    const manualAsk = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '手动追问', forkGroup: main.id, forkKind: 'ask' });
     h.manager.topicSupervision.watch(main.id, { mode: 'on' });
 
     await h.manager.startTurn(q.id, { text: 'AUTO_QUESTION', fromUser: true });
     await h.manager.startTurn(a.id, { text: 'AUTO_APPROVAL', fromUser: true });
+    await h.manager.startTurn(manualAsk.id, { text: 'AUTO_APPROVAL', fromUser: true });
     await waitFor(() => h.manager.pendingInputs(q.id).length === 1);
     await waitFor(() => h.manager.pendingApprovals(a.id).length === 1);
+    await waitFor(() => h.manager.pendingApprovals(manualAsk.id).length === 1);
 
     await h.manager.topicSupervision.checkWatch(main.id, 'event');
 
@@ -598,16 +605,19 @@ test('an armed watch immediately answers recommended optional questions and safe
     assert.deepEqual(approvalDecisions[0], { optionId: 'once' });
     await waitFor(() => h.manager.getThread(q.id).status !== 'running');
     await waitFor(() => h.manager.getThread(a.id).status !== 'running');
+    assert.equal(h.manager.pendingApprovals(manualAsk.id).length, 1, 'unsupervised manual ask must not be auto-approved');
+    await h.manager.cancelTurn(manualAsk.id);
     assert.equal(h.store.listTurns(main.id).length, 0, 'safe requests should not consume an owner wakeup');
     const actions = h.store.listEventsOfType(main.id, 'supervision.action').map(e => e.data);
     assert.equal(actions.filter(x => x.action === 'answer').length, 2);
 
     // When autoApprove is disabled in Dispatch Settings, safe approvals stay pending for the owner instead of auto-answering.
     await h.manager.topicSupervision.patchDispatchSettings({ autoApprove: false });
+    const allowedBefore = approvalDecisions.filter((d) => 'optionId' in d).length;
     await h.manager.startTurn(a.id, { text: 'AUTO_APPROVAL', fromUser: true });
     await waitFor(() => h.manager.pendingApprovals(a.id).length === 1);
     await h.manager.topicSupervision.checkWatch(main.id, 'event');
-    assert.equal(approvalDecisions.length, 1);
+    assert.equal(approvalDecisions.filter((d) => 'optionId' in d).length, allowedBefore);
     assert.equal(h.manager.pendingApprovals(a.id).length, 1);
     await h.manager.cancelTurn(a.id);
   } finally {
@@ -749,7 +759,7 @@ test('continuous watch wakes main thread on branch block, deduplicates, supports
 
   try {
     const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '主线' });
-    const branch = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '子分支', forkGroup: main.id, forkKind: 'fork' });
+    const branch = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '子分支', forkGroup: main.id, forkKind: 'fork', supervised: true });
     const envTools = h.borrowing.environment(main.id)!;
 
     // 1. Arm event-driven watch via CLI & inspect via HTTP GET /api/threads/:id/supervision.
@@ -854,43 +864,80 @@ test('calli related spawn & takeover enable sub-agent delegation, child-to-root 
     assert.match(supPrompt, /<calli-forks>[\s\S]*calli related spawn[\s\S]*<\/calli-forks>/);
     assert.equal(askedText(supPrompt), supAsk);
 
-    // 3. Main chat spawns a worker branch (stuck) and a delegated supervisor sub-branch via real CLI.
+    // 3. Main chat spawns a worker branch (stuck) with acceptance criteria and a second pure worker branch.
     const mainEnv = h.borrowing.environment(main.id)!;
     const worker = await h.runCli(
-      ['related', 'spawn', '--tag', '排查', '--text', 'STUCK_TASK 排查内存泄漏'],
+      ['related', 'spawn', '--tag', '排查', '--done', '定位 OOM 根因', '--done', '补回归测试', '--text', 'STUCK_TASK 排查内存泄漏'],
       mainEnv,
     );
     assert.equal(worker.action, 'spawn');
     assert.equal(worker.tag, '排查');
+    assert.match(worker.doneWhen, /定位 OOM 根因/);
+    assert.equal(h.manager.getThread(worker.id).supervised, true);
     await waitFor(() => h.manager.getThread(worker.id).status === 'running');
 
-    const subSup = await h.runCli(
-      ['related', 'spawn', '--tag', '督办', '--text-file', '-'],
+    const childB = await h.runCli(
+      ['related', 'spawn', '--tag', '核对', '--text-file', '-'],
       mainEnv,
-      '由你盯住同话题的排查分支并在必要时推进',
+      '核对配置接线',
     );
-    assert.equal(subSup.action, 'spawn');
-    assert.equal(subSup.tag, '督办');
-    await waitFor(() => h.manager.getThread(subSup.id).status !== 'running');
+    assert.equal(childB.action, 'spawn');
+    assert.equal(childB.tag, '核对');
+    await waitFor(() => h.manager.getThread(childB.id).status !== 'running');
 
-    // 4. Delegated sub-agent sees sibling worker as supervisable, NEVER root main thread!
-    const subEnv = h.borrowing.environment(subSup.id)!;
+    // Child prompt gets read-only <calli-forks> + worker scope note, NEVER spawn/watch/supervise commands.
+    const childPrompt = String(h.store.listEventsOfType(childB.id, 'turn.started').at(-1)!.data.text);
+    assert.match(childPrompt, /只读参考/);
+    assert.match(childPrompt, /不要派生子分支/);
+    assert.doesNotMatch(childPrompt, /calli related spawn|calli related watch|calli related say/);
+
+    // 4. Single-level enforcement: child branches stay read-only on BOTH root and siblings; all write/supervise ops fail 403.
+    const subEnv = h.borrowing.environment(childB.id)!;
     const subListing = await h.runCli(['related'], subEnv);
     const rootEntry = subListing.threads.find((t: any) => t.id === main.id);
     const siblingEntry = subListing.threads.find((t: any) => t.id === worker.id);
     assert.equal(rootEntry.canSupervise, false);
-    assert.equal(siblingEntry.canSupervise, true);
+    assert.equal(siblingEntry.canSupervise, false);
+    assert.equal(subListing.watch, null);
 
     await assert.rejects(
       () => h.runCli(['related', 'say', main.id, '--text-file', '-'], subEnv, '试图反向指挥主对话'),
-      /子分支不能反向干预主对话/,
+      /子分支仅负责执行当前任务/,
     );
     await assert.rejects(
-      () => h.runCli(['related', 'takeover', main.id], subEnv),
-      /子分支不能反向干预主对话/,
+      () => h.runCli(['related', 'say', worker.id, '--text-file', '-'], subEnv, '试图横向指挥兄弟'),
+      /子分支仅负责执行当前任务/,
     );
+    await assert.rejects(
+      () => h.runCli(['related', 'spawn', '--text', '试图套娃派生'], subEnv),
+      /子分支仅负责执行当前任务/,
+    );
+    await assert.rejects(
+      () => h.runCli(['related', 'takeover', worker.id], subEnv),
+      /子分支仅负责执行当前任务/,
+    );
+    await assert.rejects(
+      () => h.runCli(['related', 'watch', 'on'], subEnv),
+      /子分支仅负责执行当前任务/,
+    );
+    const childWatchHttp = await h.req('PUT', `/api/threads/${childB.id}/supervision`, { goal: '非法挂督办' });
+    assert.equal(childWatchHttp.status, 403);
 
-    // 5. Taking over a running branch requires --interrupt; with --interrupt it stops source and hands off cleanly.
+    // Legacy watch persisted on a child branch self-heals on restart and never exposes view().
+    const legacyWatches = h.store.hubSetting<Record<string, any>>('topicSupervision.watches', {});
+    legacyWatches[childB.id] = {
+      ownerId: childB.id, mode: 'watch', intervalMinutes: null, goal: 'legacy',
+      maxAttempts: 12, attempts: 0, nextAt: null, lastFingerprint: null,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    };
+    h.store.saveHubSetting('topicSupervision.watches', legacyWatches);
+    assert.equal(h.manager.topicSupervision.view(childB.id), null);
+    const healer = new TopicSupervision(h.store, h.manager, 60_000, 50, 60_000);
+    healer.start();
+    assert.equal(h.store.hubSetting<Record<string, any>>('topicSupervision.watches', {})[childB.id], undefined);
+    healer.dispose();
+
+    // 5. Taking over a running branch requires --interrupt; with --interrupt it stops source, transfers supervision & doneWhen, and hands off cleanly.
     await assert.rejects(
       () => h.runCli(['related', 'takeover', worker.id, '--text', '直接接手'], mainEnv),
       /--interrupt/,
@@ -903,8 +950,20 @@ test('calli related spawn & takeover enable sub-agent delegation, child-to-root 
     assert.equal(taken.action, 'takeover');
     assert.equal(taken.fromId, worker.id);
     assert.equal(taken.interrupted, true);
+    assert.match(taken.doneWhen, /定位 OOM 根因/);
     await waitFor(() => h.manager.getThread(taken.id).status !== 'running');
     assert.equal(h.manager.getThread(taken.id).forkGroup, main.id, 'takeover stays flat under topic root');
+    assert.equal(h.manager.getThread(taken.id).supervised, true);
+    assert.equal(h.manager.getThread(worker.id).supervised, false, 'superseded branch yields supervision to takeover successor');
+
+    // 6. Accepting a verified branch marks it done and records a structured accept action.
+    const accepted = await h.runCli(['related', 'accept', taken.id, '--note', '回归测试全绿'], mainEnv);
+    assert.equal(accepted.action, 'accept');
+    assert.equal(accepted.done, true);
+    assert.ok(h.manager.getThread(taken.id).doneAt, 'accept marks branch doneAt');
+    const acceptAction = h.store.listEventsOfType(main.id, 'supervision.action').map((e) => e.data).find((d) => d.action === 'accept');
+    assert.equal(acceptAction?.targetId, taken.id);
+    assert.equal(acceptAction?.note, '回归测试全绿');
 
     // Main thread recorded all 3 inline branch handoff actions (2 spawns + 1 takeover).
     const branchActions = h.store.listEventsOfType(main.id, 'supervision.action')
@@ -1034,6 +1093,151 @@ test('dispatch settings API, --choose override, draft preferences, cross-agent p
     // Pushing back with `calli related say` re-arms supervision automatically.
     await h.runCli(['related', 'say', staleFallback.id, '--text-file', '-'], envTools, '请补充边界测试');
     assert.equal(h.manager.topicSupervision.view(main.id)?.active, true);
+  } finally {
+    await h.close();
+  }
+});
+
+test('supervision queue replaces pending nudges in place, prioritizes human turns, backs off during human cooldown, and stays decoupled from coordination', async () => {
+  let releaseBusy: (() => void) | null = null;
+  const deliveredOrder: string[] = [];
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks, signal) {
+      const asked = askedText(input.text);
+      if (asked.includes('LONG_WORK')) {
+        await new Promise<void>((resolve) => {
+          releaseBusy = resolve;
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        if (signal.aborted) return { stopReason: 'cancelled' };
+        hooks.emit({ type: 'message.delta', data: { text: '长任务结束' } });
+        return { stopReason: 'end_turn' };
+      }
+      deliveredOrder.push(asked);
+      hooks.emit({ type: 'message.delta', data: { text: `处理完成：${asked.slice(0, 40)}` } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '主线对话' });
+    const mainEnv = h.borrowing.environment(main.id)!;
+    const child = await h.runCli(['related', 'spawn', '--tag', '实现', '--text', 'LONG_WORK 写插件'], mainEnv);
+    await waitFor(() => h.manager.getThread(child.id).status === 'running');
+
+    // 1. Three consecutive `calli related say` nudges collapse to ONE in-place queued entry (latest text wins).
+    await h.runCli(['related', 'say', child.id, '--text-file', '-'], mainEnv, '第一次推进：查 runner');
+    await h.runCli(['related', 'say', child.id, '--text-file', '-'], mainEnv, '第二次推进：查出站');
+    await h.runCli(['related', 'say', child.id, '--text-file', '-'], mainEnv, '第三次推进：只保留最新指令');
+    const afterThreeSays = h.manager.threadView(child.id).queued;
+    assert.equal(afterThreeSays.length, 1, 'repeated supervision nudges must replace in place instead of stacking');
+    assert.match(afterThreeSays[0]!.text, /第三次推进：只保留最新指令/);
+
+    // 2. Human turn sent via HTTP jumps AHEAD of the queued supervision nudge and activates human-present cooldown.
+    const humanRes = await h.req('POST', `/api/threads/${child.id}/turns`, { text: 'wecom plugin 写了吗？', queue: true });
+    assert.equal(humanRes.status, 202);
+    const afterHuman = h.manager.threadView(child.id).queued;
+    assert.equal(afterHuman.length, 2);
+    assert.equal(afterHuman[0]!.text, 'wecom plugin 写了吗？', 'human turn must jump ahead of supervision nudge');
+    assert.match(afterHuman[1]!.text, /第三次推进：只保留最新指令/);
+
+    // Subsequent supervision say while human is active reports userActive=true and stays behind human turn.
+    const fourthSay = await h.runCli(['related', 'say', child.id, '--text-file', '-'], mainEnv, '第四次推进：仍在人后');
+    assert.equal(fourthSay.userActive, true);
+    const afterFourth = h.manager.threadView(child.id).queued;
+    assert.equal(afterFourth.length, 2);
+    assert.equal(afterFourth[0]!.text, 'wecom plugin 写了吗？');
+    assert.match(afterFourth[1]!.text, /第四次推进：仍在人后/);
+
+    // Releasing the busy turn delivers human turn BEFORE supervision nudge!
+    releaseBusy?.();
+    await waitFor(() => deliveredOrder.length >= 2 && h.manager.getThread(child.id).status !== 'running');
+    assert.equal(deliveredOrder[0], 'wecom plugin 写了吗？');
+    assert.match(deliveredOrder[1]!, /第四次推进：仍在人后/);
+
+    // 3. During human cooldown, routine idle checkWatch backs off instead of waking main.
+    const wokeWhileUserActive = await h.manager.topicSupervision.checkWatch(main.id, 'event');
+    assert.equal(wokeWhileUserActive, false, 'watch must yield while user recently spoke in child branch');
+
+    // 4. Side-chat ask refuses supervision until explicitly adopted via PATCH; detaching clears supervised.
+    const ask = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '划词追问', forkGroup: main.id, forkKind: 'ask' });
+    await assert.rejects(
+      () => h.runCli(['related', 'say', ask.id, '--text-file', '-'], mainEnv, '别动划词追问'),
+      /划词追问会话默认不纳入督办/,
+    );
+    const adoptRes = await h.req('PATCH', `/api/threads/${ask.id}`, { supervised: true });
+    assert.equal(adoptRes.status, 200);
+    assert.equal((await adoptRes.json()).supervised, true);
+    const detachRes = await h.req('PATCH', `/api/threads/${ask.id}`, { forkGroup: null });
+    assert.equal(detachRes.status, 200);
+    assert.equal((await detachRes.json()).supervised, false);
+
+    // 5. Explicit collaboration thread keeps single-track <calli-coordination> without calli related spawn cross-bleed.
+    const collabRoot = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '协作主控' });
+    await h.coordination.enable(collabRoot.id, { directories: [h.dir], agents: ['fake'] });
+    await h.manager.startTurn(collabRoot.id, { text: '帮我督办并派活写测试', fromUser: true });
+    await waitFor(() => h.manager.getThread(collabRoot.id).status !== 'running');
+    const collabPrompt = String(h.store.listEventsOfType(collabRoot.id, 'turn.started').at(-1)!.data.text);
+    assert.match(collabPrompt, /<calli-coordination>/);
+    assert.doesNotMatch(collabPrompt, /calli related spawn/, 'collaboration prompt must not dual-track calli related spawn');
+  } finally {
+    releaseBusy?.();
+    await h.close();
+  }
+});
+
+test('supervised children stay muted on unread/notice, wake supervisor on child notice, and silent supervision finishes quietly', async () => {
+  const wakePrompts: string[] = [];
+  let finishSilentOwnerId: string | null = null;
+  let silentSupervision: TopicSupervision | null = null;
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks) {
+      if (input.text.includes('<calli-supervision-wake>')) {
+        wakePrompts.push(input.text);
+        if (finishSilentOwnerId && silentSupervision) {
+          silentSupervision.finish(finishSilentOwnerId, { visibility: 'silent', summary: '已静默转交核验' });
+        }
+        hooks.emit({ type: 'message.delta', data: { text: '安静巡检完成' } });
+        return { stopReason: 'end_turn' };
+      }
+      hooks.emit({ type: 'message.delta', data: { text: '子任务结果\n[进度] 待验收：单测通过' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  silentSupervision = h.manager.topicSupervision;
+
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '主线' });
+    const mainEnv = h.borrowing.environment(main.id)!;
+
+    // 1. Spawned supervised child finishes its hub-driven turn WITHOUT marking child unread, and carries mute prompt rule.
+    const spawned = await h.runCli(['related', 'spawn', '--tag', '执行', '--text', '完成子任务并回报'], mainEnv);
+    await waitFor(() => h.manager.getThread(spawned.id).status !== 'running');
+    assert.equal(h.store.getThread(spawned.id)?.unread, false, 'supervised child completion must not mark child unread');
+    const childStartPrompt = String(h.store.listEventsOfType(spawned.id, 'turn.started').at(-1)!.data.text);
+    assert.match(childStartPrompt, /不要调用 `calli notify`/);
+
+    // 2. Child calling notice() stays muted (no unread) and wakes the supervising root with its message.
+    await h.manager.updateThread(main.id, { unread: false });
+    finishSilentOwnerId = main.id;
+    h.manager.notice(spawned.id, '发现配置冲突，需要主对话决定');
+    assert.equal(h.store.getThread(spawned.id)?.unread, false);
+    const woke = await h.manager.topicSupervision.checkWatch(main.id, 'event');
+    assert.equal(woke, true);
+    await waitFor(() => h.manager.getThread(main.id).status !== 'running');
+    assert.match(wakePrompts.at(-1) ?? '', /发现配置冲突，需要主对话决定/);
+    // Silent finish marked the root turn quiet -> root stays read (unread: false) with quiet: true on turn.done.
+    assert.equal(h.store.getThread(main.id)?.unread, false, 'silent supervision finish must keep root unread=false');
+    const lastRootDone = h.store.listEventsOfType(main.id, 'turn.done').at(-1);
+    assert.equal(lastRootDone?.data.quiet, true);
+
+    // 3. Direct human message in the child still marks unread on finish, and accept() clears unread cleanly.
+    await h.manager.startTurn(spawned.id, { text: '我手动问你一句', fromUser: true });
+    await waitFor(() => h.manager.getThread(spawned.id).status !== 'running');
+    assert.equal(h.store.getThread(spawned.id)?.unread, true);
+    await h.runCli(['related', 'accept', spawned.id, '--note', '已核验'], mainEnv);
+    assert.equal(h.store.getThread(spawned.id)?.unread, false);
+    assert.ok(h.store.getThread(spawned.id)?.doneAt);
   } finally {
     await h.close();
   }

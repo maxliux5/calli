@@ -392,8 +392,8 @@ export class FeishuChat {
     const origin = turnOrigin(started ?? { data: ev.data });
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
     let target = ev.turnId ? this.bound.get(ev.turnId) : undefined;
-    // A turn started on the web is only echoed if asked for, and only in a thread that began here.
-    if (!target && this.getSettings().echoWeb && this.store.feishuLastOf(threadId) && !ev.data.quiet) target = this.store.feishuLastOf(threadId) ?? undefined;
+    // A turn started on the web is only echoed if asked for, and only in a thread that began here (never muted supervised children).
+    if (!target && !this.manager.topicSupervision.isMutedChild(threadId) && this.getSettings().echoWeb && this.store.feishuLastOf(threadId) && !ev.data.quiet) target = this.store.feishuLastOf(threadId) ?? undefined;
     if (!target) return;
     const title = this.store.getThread(threadId)?.title ?? '';
     if (waiting) {

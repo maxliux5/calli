@@ -361,6 +361,19 @@ export class TaskLedger {
       return null;
     }
 
+    // Supervised topic child branches also roll up to their supervising topic root rather than creating duplicate matters.
+    const topicRoot = this.manager.topicSupervision.supervisorOf(threadId);
+    if (topicRoot) {
+      const rootTodos = this.linkedTodos(topicRoot.id);
+      if (rootTodos.length) {
+        for (const todo of rootTodos) {
+          if (!this.store.todoThreadIds(todo.id).includes(threadId)) this.store.linkTodoThread(todo.id, threadId);
+        }
+        return rootTodos[0];
+      }
+      return null;
+    }
+
     const ref: EvidenceRef | null = trigger.turnId && trigger.seq !== undefined
       ? { threadId, turnId: trigger.turnId, seq: trigger.seq }
       : null;

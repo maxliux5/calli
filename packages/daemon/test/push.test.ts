@@ -154,3 +154,116 @@ test('category switches, quiet completion and imported waiting do not enqueue; n
     assert.ok(!h.sent()[0].input.includes('打开：'));
   } finally { await h.close(); }
 });
+
+test('supervised topic child branches are muted for raw pushes and roll up into one consolidated root push with fallback', async () => {
+  const prevFallback = process.env.CALLI_TOPIC_PUSH_FALLBACK_MS;
+  process.env.CALLI_TOPIC_PUSH_FALLBACK_MS = '80';
+  const h = await setup();
+  try {
+    h.push.putSettings({ enabled: true, waiting: true, failure: true, notice: true, scheduled: true, baseUrl: 'https://example.invalid' });
+    const root = h.thread;
+    const supervisedChild = await h.manager.createThread({
+      agent: 'claude',
+      cwd: h.dir,
+      title: '受督办子分支',
+      forkGroup: root.id,
+      forkKind: 'fork',
+      supervised: true,
+    });
+    const manualFork = await h.manager.createThread({
+      agent: 'claude',
+      cwd: h.dir,
+      title: '手动分叉',
+      forkGroup: root.id,
+      forkKind: 'fork',
+    });
+    const emitOn = (threadId: string, type: EventType, data: Record<string, unknown> = {}, turnId = 't1') =>
+      (h.manager as any).emitThreadEvent(threadId, turnId, type, data);
+
+    // 1. Supervised child mutes raw failure, scheduled completion, agent.notice (also no unread), and resolved waiting.
+    emitOn(supervisedChild.id, 'turn.started', {}, 'err-1');
+    emitOn(supervisedChild.id, 'turn.error', { message: 'transient child error' }, 'err-1');
+    emitOn(supervisedChild.id, 'turn.started', { scheduled: true }, 'sched-1');
+    emitOn(supervisedChild.id, 'turn.done', {}, 'sched-1');
+    h.manager.notice(supervisedChild.id, 'child raw notice');
+    assert.equal(h.store.getThread(supervisedChild.id)?.unread, false, 'muted supervised child notice must not mark child unread');
+
+    // A waiting request resolved before fallback timeout sends zero pushes.
+    emitOn(supervisedChild.id, 'turn.started', {}, 'wait-resolved');
+    emitOn(supervisedChild.id, 'approval.request', { approvalId: 'sup-a1', title: 'run tests' }, 'wait-resolved');
+    emitOn(supervisedChild.id, 'approval.resolved', { approvalId: 'sup-a1' }, 'wait-resolved');
+    await new Promise(r => setTimeout(r, 140));
+    assert.equal(h.sent().length, 0, 'all raw pushes on supervised child stay muted');
+
+    // 2. Unsupervised manual fork keeps normal standalone push behavior.
+    emitOn(manualFork.id, 'turn.started', {}, 'manual-err');
+    emitOn(manualFork.id, 'turn.error', { message: 'manual fail' }, 'manual-err');
+    await wait(() => h.sent().length === 1);
+    assert.match(h.sent()[0].input, /一轮失败 · 手动分叉/);
+    assert.match(h.sent()[0].input, new RegExp(`/#/thread/${manualFork.id}`));
+
+    // 3. Supervised child with genuinely stuck pending input triggers ONE deterministic fallback push pointing to the topic root.
+    emitOn(supervisedChild.id, 'turn.started', {}, 'wait-stuck');
+    const pendingPromise = h.manager.inputs.request(supervisedChild.id, 'wait-stuck', {
+      id: 'sup-q1',
+      title: '是否推送到远端',
+      kind: 'question',
+      questions: [{ id: 'q1', question: '确认推送？', options: [{ value: 'yes', label: '推送' }] }],
+    });
+    await wait(() => h.sent().length === 2);
+    assert.match(h.sent()[1].input, /督办待你处理 · Reminder/);
+    assert.match(h.sent()[1].input, /受督办子分支/);
+    assert.match(h.sent()[1].input, new RegExp(`/#/thread/${root.id}`));
+    h.manager.inputs.cancel(supervisedChild.id, 'sup-q1', true);
+    await pendingPromise;
+
+    // 4. Supervisor explicit finish(--visibility user) pushes ONE consolidated summary pointing to root and suppresses child fallback.
+    emitOn(supervisedChild.id, 'turn.started', {}, 'wait-sup-handled');
+    const handledPromise = h.manager.inputs.request(supervisedChild.id, 'wait-sup-handled', {
+      id: 'sup-q2',
+      title: '红线确认',
+      kind: 'question',
+      questions: [{ id: 'q1', question: '确认删除？', options: [{ value: 'no', label: '取消' }] }],
+    });
+    h.manager.topicSupervision.finish(root.id, {
+      visibility: 'user',
+      summary: '子分支触发红线删除确认，已暂停等待你拍板',
+    });
+    await wait(() => h.sent().length === 3);
+    assert.match(h.sent()[2].input, /督办待你处理 · Reminder/);
+    assert.match(h.sent()[2].input, /红线删除确认/);
+    assert.match(h.sent()[2].input, new RegExp(`/#/thread/${root.id}`));
+    // Fallback timer for sup-q2 was cleared by supervisor push -> still only 3 pushes after waiting past timeout.
+    await new Promise(r => setTimeout(r, 140));
+    assert.equal(h.sent().length, 3);
+    h.manager.inputs.cancel(supervisedChild.id, 'sup-q2', true);
+    await handledPromise;
+
+    // 5. Silent supervision wake turn never pushes; settled non-silent supervision wake turn pushes ONE summary automatically.
+    await h.manager.topicSupervision.accept(root.id, { target: supervisedChild.id, note: '单测通过' });
+    emitOn(root.id, 'turn.started', { channel: { kind: 'supervise', count: 1, mode: 'watch', label: '督办巡检' } }, 'sup-silent');
+    emitOn(root.id, 'supervision.action', { action: 'finish', visibility: 'silent', summary: '安静巡检无异常', at: new Date().toISOString() }, 'sup-silent');
+    emitOn(root.id, 'turn.done', { stopReason: 'end_turn', quiet: true }, 'sup-silent');
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(h.sent().length, 3, 'silent supervision wake must not push');
+
+    emitOn(root.id, 'turn.started', { channel: { kind: 'supervise', count: 1, mode: 'watch', label: '督办验收' } }, 'sup-summary');
+    emitOn(root.id, 'message.delta', { text: '子分支已完成验收：16/16 单测通过，改动已核对。' }, 'sup-summary');
+    emitOn(root.id, 'turn.done', { stopReason: 'end_turn' }, 'sup-summary');
+    await wait(() => h.sent().length === 4);
+    assert.match(h.sent()[3].input, /督办完成 · Reminder/);
+    assert.match(h.sent()[3].input, /16\/16 单测通过/);
+    assert.match(h.sent()[3].input, new RegExp(`/#/thread/${root.id}`));
+
+    // 6. Removing supervision immediately unmutes the child for standalone pushes.
+    await h.manager.updateThread(supervisedChild.id, { supervised: false });
+    emitOn(supervisedChild.id, 'turn.started', {}, 'after-unsupervise');
+    emitOn(supervisedChild.id, 'turn.error', { message: 'standalone failure' }, 'after-unsupervise');
+    await wait(() => h.sent().length === 5);
+    assert.match(h.sent()[4].input, /一轮失败 · 受督办子分支/);
+  } finally {
+    if (prevFallback === undefined) delete process.env.CALLI_TOPIC_PUSH_FALLBACK_MS;
+    else process.env.CALLI_TOPIC_PUSH_FALLBACK_MS = prevFallback;
+    await h.close();
+  }
+});
