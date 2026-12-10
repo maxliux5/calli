@@ -1,4 +1,4 @@
-<!-- reviewed-through: 3f2553ee (2026-12-09) -->
+<!-- reviewed-through: 607d468e (2026-12-10) -->
 # 从已合入的改动里学到的
 
 这个仓库的代码大多由 agent 写、改、合入。这里记的是：哪些改动后来又要返工，返工的那一类问题本该被哪条规则拦住。改代码前先读一遍。
@@ -211,9 +211,11 @@
 
 为什么：会话历史存在“原始事件流 / 实时增量 / 后端 `partitionHistory` 摘要投影 / 懒加载 `/history/work` 详情水合”四条渲染路径。早期取消轮次在前端 `buildTimeline` 里把已流出的正文硬折进停止态工作块，导致用户中断等待型任务（如定时汇报）后已看到的正文被藏进折叠块；同时后端 `partitionHistory` 在取消轮次上仍把早期 `note` 提升到摘要，而 `/history/work` 复用 `buildTimeline` 渲染单工作块切片时因缺少 `answer` 误把块尾 `note` 提升丢掉，且陈旧工作块快照会盖掉实时已折入的本地 `note`。既有对齐测试只核对了 `steps` 和 `thoughts`，漏测了 `notes` 与取消态/水合路径。
 
-证据：`61b7221`（11-30）保留取消轮次已流出正文、同步 `partitionHistory` 取消终态判定、给 `/history/work` 终结事件标 `workDetail: true` 防止 `closeTurn` 误提 `note`、补充 `mergeWorkEntries` 保留陈旧快照漏掉的本地 `note`，并在 `packages/daemon/test/history.test.ts` 与 `packages/web/test/history.test.ts` 补齐 `notes` 及取消态四路径一致断言。
+证据：
+- `61b7221`（11-30）保留取消轮次已流出正文、同步 `partitionHistory` 取消终态判定、给 `/history/work` 终结事件标 `workDetail: true` 防止 `closeTurn` 误提 `note`、补充 `mergeWorkEntries` 保留陈旧快照漏掉的本地 `note`，并在 `packages/daemon/test/history.test.ts` 与 `packages/web/test/history.test.ts` 补齐 `notes` 及取消态四路径一致断言
+- `607d468e`（12-09）「正文＋尾随工具＋一行收尾尾巴」的轮次，answer 被判成那行尾巴、真正的回复折进工作块 note；按「收尾文字仅一行且短于末轮工具前 remark 三倍以上」判定 remark 为正文、尾巴读在其下，web `buildTimeline` 与 daemon `partitionHistory` 同步判定，两边各补测试
 
-出现天数：1。**规则**：改时间线折行、取消/出错终态或工作块 `note` 提升逻辑时，必须同步检查后端 `partitionHistory`/`HistoryStore.work` 与前端 `buildTimeline`/`hydrateWork`；复用 `buildTimeline` 渲染局部切片（如工作块详情）时须显式关闭全轮次提升逻辑，并在 `packages/web/test/history.test.ts` 中覆盖原始事件、实时流转、刷新重载、工作块展开（含陈旧快照）四路径的可见正文、`steps`、`thoughts` 与 `notes` 一致性。
+出现天数：2。**规则**：改时间线折行、取消/出错终态或工作块 `note` 提升逻辑时，必须同步检查后端 `partitionHistory`/`HistoryStore.work` 与前端 `buildTimeline`/`hydrateWork`；复用 `buildTimeline` 渲染局部切片（如工作块详情）时须显式关闭全轮次提升逻辑，并在 `packages/web/test/history.test.ts` 中覆盖原始事件、实时流转、刷新重载、工作块展开（含陈旧快照）四路径的可见正文、`steps`、`thoughts` 与 `notes` 一致性。
 
 ### 19. 跟随 React 状态的镜像 ref 要在更新点同步写，乐观过渡要测「结算早于渲染」的快速路径
 
@@ -424,4 +426,15 @@
 归类：无新增归类。
 
 本次没有条目出现天数变化，没有条目需要升级。
+
+## 2026-12-10 复盘
+
+范围 `3f2553ee..607d468e`：共 2 条（无 merge），其中 fix 1 条、docs 1 条、无 revert。跳过 1 条 docs：
+
+- 跳过 `2ad2943e`（12-09）：前一次每晚复盘记录本身。
+
+归类：
+- `607d468e`（12-09）「正文＋尾随工具＋一行收尾尾巴」的轮次把真正的回复折进工作块、answer 只剩尾巴一行，前后端折行判定同步修并各补测试 → 条目 18 追加证据，天数 1 → 2
+
+本次没有条目新满 3 天需要升级（条目 18 增至 2 天）。
 
