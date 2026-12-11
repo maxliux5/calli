@@ -102,13 +102,35 @@ export interface Thought {
   endedAt: string;
 }
 
+/** A question or plan approval the agent asked. `ended` on a cancelled answer means the turn ran out under it. */
+export type InputItem = { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; dispatch?: import('./api').DispatchPromptData; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: SupervisorAttribution };
+
+export type ApprovalItem = {
+  kind: 'approval';
+  key: string;
+  turnId: string;
+  approvalId: string;
+  title: string;
+  options: ApprovalOption[];
+  decision: { optionId: string } | { cancelled: true } | null;
+  /** What is about to be written, when the agent says. */
+  diffs: FileDiff[];
+  /** The shell command about to run, when the request is for one. */
+  command: string | null;
+  /** Present when a supervising main conversation answered this approval. */
+  answeredBy?: SupervisorAttribution;
+};
+
 /** What a turn's work is made of, in the order it happened. */
 export type WorkEntry =
   | { kind: 'thought'; thought: Thought }
   | { kind: 'step'; step: Step }
   | { kind: 'compaction'; key: string; id: string; status: string; automatic?: boolean }
   /** Something the agent said on the way, before going on to do more. */
-  | { kind: 'note'; key: string; text: string };
+  | { kind: 'note'; key: string; text: string }
+  /** An ordinary question or tool approval resolved inside this turn's continuous work stream. */
+  | InputItem
+  | ApprovalItem;
 
 /** A turn another agent of the team started: who sent it and what it is, apart from its text. */
 export interface CoordinationNote {
@@ -389,7 +411,7 @@ export type Item =
    * A question or plan approval the agent asked. `ended` on a cancelled answer means the turn ran
    * out under it (stopped, failed), not that the user chose to leave it unanswered.
    */
-  | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; dispatch?: import('./api').DispatchPromptData; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: SupervisorAttribution }
+  | InputItem
   /** Structured topic main-chat supervision event (auto-answer, push instruction, watch toggle, silent finish). */
   | { kind: 'supervision'; key: string; turnId: string; data: SupervisionAction }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
@@ -425,21 +447,7 @@ export type Item =
   | { kind: 'stopped'; key: string; turnId: string; startedAt: string; endedAt: string; timed: boolean }
   /** Only shown until the active turn produces its first visible output. */
   | { kind: 'waiting'; key: string; turnId: string; startedAt: string; phase: 'preparing' | 'response' }
-  | {
-      kind: 'approval';
-      key: string;
-      turnId: string;
-      approvalId: string;
-      title: string;
-      options: ApprovalOption[];
-      decision: { optionId: string } | { cancelled: true } | null;
-      /** What is about to be written, when the agent says. */
-      diffs: FileDiff[];
-      /** The shell command about to run, when the request is for one. */
-      command: string | null;
-      /** Present when a supervising main conversation answered this approval. */
-      answeredBy?: SupervisorAttribution;
-    }
+  | ApprovalItem
   /** The agent's task list for a turn. Later updates replace the entries in place. */
   | { kind: 'plan'; key: string; turnId: string; entries: PlanEntry[]; done: boolean }
   /** Files a turn changed, shown once after everything else in the turn. */
@@ -744,9 +752,10 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   type Plan = Extract<Item, { kind: 'plan' }>;
 
   // The turn that has started and not ended yet, with the items of it that are still being written.
-  const open: { turn: string | null; startedAt: string; work: Work | null; answer: Answer | null; plan: Plan | null } = {
+  const open: { turn: string | null; startedAt: string; blockStartedAt: string; work: Work | null; answer: Answer | null; plan: Plan | null } = {
     turn: null,
     startedAt: '',
+    blockStartedAt: '',
     work: null,
     answer: null,
     plan: null,
@@ -761,7 +770,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
     const turnId = open.turn ?? '';
     const { answer } = open;
     if (!open.work) {
-      open.work = { kind: 'work', key, turnId, entries: [], steps: [], startedAt: open.startedAt || ts, endedAt: null, done: false, timed: !imported.has(turnId) };
+      open.work = { kind: 'work', key, turnId, entries: [], steps: [], startedAt: open.blockStartedAt || ts, endedAt: null, done: false, timed: !imported.has(turnId) };
       // Before the remark if there is one, so the note keeps its place on screen.
       const at = answer ? items.indexOf(answer) : -1;
       if (at >= 0) items.splice(at, 0, open.work);
@@ -776,21 +785,35 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
     return open.work;
   };
 
+  /** Closes the open work block before a plan card so work after the card opens its own block and timer. */
+  const splitWork = () => {
+    if (open.work) {
+      open.work.done = true;
+      for (const entry of open.work.entries) {
+        if (entry.kind === 'compaction' && entry.status === 'in_progress') entry.status = 'interrupted';
+      }
+    }
+    open.work = null;
+    open.answer = null;
+    open.blockStartedAt = '';
+  };
+
   /** Ends the open turn's items. A turn that ended gets its duration; one that was cut off keeps its last sign of life. */
   const closeTurn = (endedAt?: string, keepNotes = false) => {
     const { answer, plan } = open;
-    // A card that asked the user something ended the block above it, so a turn can hold several
-    // work blocks. All of them are finished here; only the last can hand its closing remark over
-    // as the answer. Blocks with no turn at all came from events that arrived after their turn
-    // had already ended (two daemons once wrote overlapping): they are closed too, or they would
-    // read as working forever.
+    // A plan card ends the block above it, so a turn can hold several work blocks. Any still-open
+    // block finishes here (earlier closed blocks keep their own endedAt); only the last can hand
+    // its closing remark over as the answer. Blocks with no turn at all came from events that
+    // arrived after their turn had already ended (two daemons once wrote overlapping): they are
+    // closed too, or they would read as working forever.
     const works = items.filter((it): it is Work => it.kind === 'work' && (it.turnId === open.turn || (open.turn === null && it.turnId === '' && !it.done)));
     for (const work of works) {
+      const alreadyDone = work.done;
       work.done = true;
       for (const entry of work.entries) {
         if (entry.kind === 'compaction' && entry.status === 'in_progress') entry.status = 'interrupted';
       }
-      if (endedAt) work.endedAt = endedAt;
+      if (endedAt && !alreadyDone) work.endedAt = endedAt;
     }
     const last = works.at(-1);
     if (last && !last.stopped && !keepNotes) {
@@ -812,7 +835,9 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
     }
     for (const item of items) if (item.turnId === open.turn) {
       if (item.kind === 'proposal') item.done = true;
-      if (item.kind === 'input' && !item.answer) item.answer = { cancelled: true, ended: true };
+    }
+    for (const req of timelineRequests(items)) if (req.turnId === open.turn && req.kind === 'input' && !req.answer) {
+      req.answer = { cancelled: true, ended: true };
     }
     if (answer) answer.done = true;
     if (plan) plan.done = true;
@@ -823,6 +848,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
     // Not the last turn's start: a block made by events that arrive later must not inherit it,
     // or its timer would count from a turn that is already over.
     open.startedAt = '';
+    open.blockStartedAt = '';
   };
 
   for (const ev of events) {
@@ -856,13 +882,15 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       continue;
     }
     // Keep complete events received after a historical snapshot. They also hydrate deferred
-    // entries when expanded, including updates for tools whose starts predate this connection.
-    if (ev.type === 'tool.update' || ev.type === 'tool.end') {
+    // entries when expanded, including updates for tools and decisions that predate this connection.
+    const isPlanCardInput = ev.type === 'input.request' && ev.data.kind === 'plan' && Boolean(ev.data.plan);
+    if (ev.type === 'tool.update' || ev.type === 'tool.end' || ev.type === 'input.resolved' || ev.type === 'approval.resolved') {
       for (const item of items) if (item.kind === 'work' && item.turnId === turn && item.deferred && ev.seq > item.deferred.version) {
         (item.liveEvents ??= []).push(ev);
       }
     } else if (open.work?.deferred && ev.seq > open.work.deferred.version
-      && ['tool.start', 'reasoning.delta', 'message.delta', 'message.replace', 'context.compaction', 'turn.done', 'turn.error'].includes(ev.type)) {
+      && (['tool.start', 'reasoning.delta', 'message.delta', 'message.replace', 'context.compaction', 'approval.request', 'turn.done', 'turn.error'].includes(ev.type)
+        || (ev.type === 'input.request' && !isPlanCardInput))) {
       (open.work.liveEvents ??= []).push(ev);
     }
 
@@ -878,6 +906,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         if (open.turn !== null || open.work !== null) closeTurn();
         open.turn = turn;
         open.startedAt = ev.ts;
+        open.blockStartedAt = ev.ts;
         running = true;
         if (ev.data.imported) imported.add(turn);
         const shown = String(ev.data.displayText ?? ev.data.text ?? '');
@@ -1087,9 +1116,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         const id = String(ev.data.id ?? 'plan');
         let proposal = items.find((it): it is Extract<Item, { kind: 'proposal' }> => it.kind === 'proposal' && it.turnId === turn && it.id === id);
         if (!proposal) {
-          // The card stands where the turn has got to; what the agent does after it goes below.
-          open.work = null;
-          open.answer = null;
+          // The plan card stands where the turn has got to; work before it finishes here and what follows goes below.
+          splitWork();
           proposal = { kind: 'proposal', key, turnId: turn, id, text: '', done: false };
           items.push(proposal);
         }
@@ -1097,29 +1125,45 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         else proposal.text += String(ev.data.text ?? '');
         break;
       }
-      case 'input.request':
-        // The question interrupts the turn's flow: work that goes on after it lands below it.
-        open.work = null;
-        open.answer = null;
+      case 'input.request': {
         // An answered-in-advance request (full access approves a plan itself) arrives with the
         // decision attached: recorded, never asked.
-        items.push({ kind: 'input', key, turnId: turn, inputId: String(ev.data.inputId), title: ev.data.title, inputKind: ev.data.kind, plan: ev.data.plan, ...(ev.data.dispatch ? { dispatch: ev.data.dispatch as import('./api').DispatchPromptData } : {}), questions: ev.data.questions ?? [], answer: (ev.data.auto as import('./api').UserInputAnswer | undefined) ?? null, ...(ev.data.auto ? { auto: true } : {}) });
-        break;
-      case 'input.resolved':
-        for (const it of items) if (it.kind === 'input' && it.inputId === ev.data.inputId) {
-          // `reason: 'ended'`: the turn ran out under the question, not that the user skipped it.
-          it.answer = ev.data.reason === 'ended' ? { cancelled: true, ended: true } : ev.data.answer;
-          const by = parseAnsweredBy(ev.data.answeredBy);
-          if (by) it.answeredBy = by;
+        const inputItem: InputItem = { kind: 'input', key, turnId: turn, inputId: String(ev.data.inputId), title: ev.data.title, inputKind: ev.data.kind, plan: ev.data.plan, ...(ev.data.dispatch ? { dispatch: ev.data.dispatch as import('./api').DispatchPromptData } : {}), questions: ev.data.questions ?? [], answer: (ev.data.auto as import('./api').UserInputAnswer | undefined) ?? null, ...(ev.data.auto ? { auto: true } : {}) };
+        if (isPlanCardInput) {
+          // A native plan approval renders a plan card, so it ends the work block above it.
+          splitWork();
+          items.push(inputItem);
+        } else if (open.work) {
+          // An ordinary question stays inside the active work block instead of splitting it in two.
+          workBlock(key, ev.ts).entries.push(inputItem);
+        } else {
+          open.answer = null;
+          items.push(inputItem);
         }
         break;
+      }
+      case 'input.resolved': {
+        const answer = ev.data.reason === 'ended' ? { cancelled: true as const, ended: true as const } : ev.data.answer;
+        const by = parseAnsweredBy(ev.data.answeredBy);
+        for (const it of items) {
+          if (it.kind === 'input' && it.inputId === ev.data.inputId) {
+            // `reason: 'ended'`: the turn ran out under the question, not that the user skipped it.
+            it.answer = answer;
+            if (by) it.answeredBy = by;
+          } else if (it.kind === 'work') {
+            for (const entry of it.entries) if (entry.kind === 'input' && entry.inputId === ev.data.inputId) {
+              entry.answer = answer;
+              if (by) entry.answeredBy = by;
+              it.endedAt = ev.ts;
+            }
+          }
+        }
+        break;
+      }
 
       case 'approval.request': {
         const toolCall = (ev.data.toolCall ?? {}) as { content?: unknown; rawInput?: { command?: unknown } };
-        // Like a question: what the agent does once it is granted goes below the card.
-        open.work = null;
-        open.answer = null;
-        items.push({
+        const approvalItem: ApprovalItem = {
           kind: 'approval',
           key,
           turnId: turn,
@@ -1129,7 +1173,14 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           decision: null,
           diffs: diffsOf(toolCall.content),
           command: typeof toolCall.rawInput?.command === 'string' ? toolCall.rawInput.command : null,
-        });
+        };
+        if (open.work) {
+          // A tool approval stays inside the active work block so one turn keeps one working header.
+          workBlock(key, ev.ts).entries.push(approvalItem);
+        } else {
+          open.answer = null;
+          items.push(approvalItem);
+        }
         break;
       }
 
@@ -1140,6 +1191,12 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           if (it.kind === 'approval' && it.approvalId === id) {
             it.decision = ev.data.decision ?? null;
             if (by) it.answeredBy = by;
+          } else if (it.kind === 'work') {
+            for (const entry of it.entries) if (entry.kind === 'approval' && entry.approvalId === id) {
+              entry.decision = ev.data.decision ?? null;
+              if (by) entry.answeredBy = by;
+              it.endedAt = ev.ts;
+            }
           }
         }
         break;
@@ -1189,7 +1246,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   // Acknowledgements and usage do not count as output; tool/approval/history rows do.
   if (running && waiting && !items.some(it => it.turnId === waiting!.turnId && it.kind !== 'user')) items.push(waiting);
   const withSummaries = addTurnSummaries(items, finished, stopped);
-  const awaitingApproval = running && items.some((it) => (it.kind === 'approval' && it.decision === null) || (it.kind === 'input' && it.answer === null));
+  const awaitingApproval = running && timelineRequests(items).some((it) => (it.kind === 'approval' && it.decision === null) || (it.kind === 'input' && it.answer === null));
   return {
     items: withVoiceItems(withSummaries, events, speech),
     lastSeq,
@@ -1450,7 +1507,23 @@ export const stepActive = (step: Step) => step.status === 'in_progress' || step.
 export type WorkSection =
   | { kind: 'note'; key: string; text: string }
   | Extract<WorkEntry, { kind: 'compaction' }>
+  | InputItem
+  | ApprovalItem
   | { kind: 'run'; key: string; entries: Extract<WorkEntry, { kind: 'thought' | 'step' }>[]; steps: Step[] };
+
+/** Every question or tool approval in the timeline, including ones embedded inside a work block, in display order. */
+export function timelineRequests(items: readonly Item[]): Array<InputItem | ApprovalItem> {
+  const out: Array<InputItem | ApprovalItem> = [];
+  for (const it of items) {
+    if (it.kind === 'input' || it.kind === 'approval') out.push(it);
+    else if (it.kind === 'work') {
+      for (const entry of it.entries) {
+        if (entry.kind === 'input' || entry.kind === 'approval') out.push(entry);
+      }
+    }
+  }
+  return out;
+}
 
 export function compactionLabel(entry: Extract<WorkEntry, { kind: 'compaction' }>): string {
   switch (entry.status) {
@@ -1466,7 +1539,7 @@ export function compactionLabel(entry: Extract<WorkEntry, { kind: 'compaction' }
 export function workSections(entries: WorkEntry[]): WorkSection[] {
   const out: WorkSection[] = [];
   for (const entry of entries) {
-    if (entry.kind === 'note' || entry.kind === 'compaction') {
+    if (entry.kind === 'note' || entry.kind === 'compaction' || entry.kind === 'input' || entry.kind === 'approval') {
       out.push(entry);
       continue;
     }
@@ -1504,15 +1577,25 @@ export function liveWorkFromEvents(item: Extract<Item, { kind: 'work' }>): Extra
   const live = item.liveEvents ?? [];
   if (!live.length) return undefined;
   const first = live.reduce((n, event) => Math.min(n, event.seq), Number.POSITIVE_INFINITY);
+  const threadId = live[0]?.threadId ?? '';
   const started: StoredEvent = {
-    threadId: live[0]?.threadId ?? '',
+    threadId,
     turnId: item.turnId,
-    seq: Number.isFinite(first) ? first - 1 : 0,
+    seq: Number.isFinite(first) ? first - 2 : 0,
     type: 'turn.started',
     ts: item.startedAt,
     data: { text: '' },
   };
-  const events = live.some(event => event.type === 'turn.started') ? live : [started, ...live];
+  // Open the work block before any live events so a leading question or approval stays embedded in it.
+  const opened: StoredEvent = {
+    threadId,
+    turnId: item.turnId,
+    seq: Number.isFinite(first) ? first - 1 : 1,
+    type: 'history.work',
+    ts: item.startedAt,
+    data: { count: 0, version: Number.isFinite(first) ? first - 1 : 1, files: [] },
+  };
+  const events = live.some(event => event.type === 'turn.started') ? live : [started, opened, ...live];
   return buildTimeline([...events].sort((a, b) => a.seq - b.seq)).items.find((it): it is Extract<Item, { kind: 'work' }> => it.kind === 'work');
 }
 

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MAX_QUEUED, type AgentInfo, type Api, type ModelOption, type SlashCommand, type Thread, type WorkMode } from '../api';
 import { historyPage, refreshHistoryPage, mergeHistory, mergeHistoryPage, peekCachedPage, prependHistory, watchHistory } from '../history';
 import { createOptimisticTurn, maxEventSeq, mergeOptimisticEvents, useOptimisticTurns } from '../optimistic';
-import { buildTimeline, type StoredEvent } from '../timeline';
+import { buildTimeline, timelineRequests, type StoredEvent } from '../timeline';
 import { useReadingPosition } from '../use-reading-position';
 import { restoreVideos, type PreparedVideo } from '../videos';
 import { ActionSheet, type SheetTarget } from './ActionSheet';
@@ -59,7 +59,7 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
   const callbacks = useRef({ onClose, onChange, onNotesChange });
   callbacks.current = { onClose, onChange, onNotesChange };
   const timeline = useMemo(() => buildTimeline(displayEvents), [displayEvents]);
-  const waiting = useMemo(() => timeline.items.flatMap((item): SheetTarget[] =>
+  const waiting = useMemo(() => timelineRequests(timeline.items).flatMap((item): SheetTarget[] =>
     item.kind === 'approval' && item.decision === null ? [{ kind: 'approval', item }]
       : item.kind === 'input' && item.answer === null ? [{ kind: item.inputKind === 'plan' ? 'plan-approval' : 'question', item }] : []), [timeline]);
   const reportError = (e: unknown) => setError(e instanceof Error ? e.message : String(e));

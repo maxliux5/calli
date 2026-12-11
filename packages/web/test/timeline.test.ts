@@ -18,6 +18,7 @@ import {
   stepFile,
   stepStatusLabel,
   stepTitle,
+  timelineRequests,
   toMarkdown,
   turnPreviews,
   workHasFollowingOutput,
@@ -1062,32 +1063,108 @@ test('a plan gate full access answered itself arrives recorded, never waiting', 
   assert.equal(item.plan, '## 实施计划\n\n1. 阅读代码');
 });
 
-test('work after a question, plan or approval lands below the card, and tools started above still get their result', () => {
+test('ordinary questions and approvals stay inside the active work block in chronological order', () => {
+  for (const kind of ['input', 'approval'] as const) {
+    seq = 0;
+    const req = kind === 'input'
+      ? ev('input.request', { inputId: 'q1', title: '范围', questions: [{ id: 'scope', question: '范围？', options: [{ value: '桌面', label: '桌面' }] }] }, 't1', '2026-10-10T00:01:00.000Z')
+      : ev('approval.request', { approvalId: 'ap1', title: 'Run', options: [{ optionId: 'ok', name: '允许这一次', kind: 'allow_once' }] }, 't1', '2026-10-10T00:01:00.000Z');
+    const resolved = kind === 'input'
+      ? ev('input.resolved', { inputId: 'q1', answer: { answers: { scope: ['桌面'] } } }, 't1', '2026-10-10T00:01:20.000Z')
+      : ev('approval.resolved', { approvalId: 'ap1', decision: { optionId: 'ok' } }, 't1', '2026-10-10T00:01:20.000Z');
+    const base = [
+      ev('turn.started', { text: 'go' }, 't1', '2026-10-10T00:00:00.000Z'),
+      ev('reasoning.delta', { text: 'thinking above' }, 't1', '2026-10-10T00:00:05.000Z'),
+      ev('tool.start', { id: 'above', title: 'read', kind: 'read' }, 't1', '2026-10-10T00:00:10.000Z'),
+      ev('tool.end', { id: 'above', status: 'completed', output: 'ok' }, 't1', '2026-10-10T00:00:50.000Z'),
+      req,
+    ];
+    const waitingTl = buildTimeline(base);
+    assert.equal(waitingTl.awaitingApproval, true, `${kind}: embedded request still marks timeline waiting`);
+    assert.equal(waitingTl.items.filter(i => i.kind === 'work').length, 1, `${kind}: stays in the single work block`);
+    assert.equal(timelineRequests(waitingTl.items).length, 1, `${kind}: discoverable via timelineRequests`);
+
+    const runningAfter = buildTimeline([
+      ...base,
+      resolved,
+      ev('reasoning.delta', { text: 'thinking below' }, 't1', '2026-10-10T00:01:25.000Z'),
+      ev('tool.start', { id: 'below', title: 'test', kind: 'execute' }, 't1', '2026-10-10T00:01:30.000Z'),
+    ]);
+    assert.equal(runningAfter.awaitingApproval, false);
+    const runningWorks = runningAfter.items.filter((i): i is Extract<(typeof runningAfter.items)[number], { kind: 'work' }> => i.kind === 'work');
+    assert.equal(runningWorks.length, 1, `${kind}: resuming after resolution never opens a second working header`);
+    assert.equal(runningWorks[0].done, false);
+    assert.deepEqual(
+      workSections(runningWorks[0].entries).map(s => s.kind),
+      ['run', kind, 'run'],
+      `${kind}: sections keep before-steps, resolved trace, and after-thinking in order`,
+    );
+
+    const finished = buildTimeline([
+      ...base,
+      resolved,
+      ev('reasoning.delta', { text: 'thinking below' }, 't1', '2026-10-10T00:01:25.000Z'),
+      ev('tool.end', { id: 'below', status: 'completed' }, 't1', '2026-10-10T00:01:35.000Z'),
+      ev('message.delta', { text: 'answer' }, 't1', '2026-10-10T00:01:40.000Z'),
+      ev('turn.done', {}, 't1', '2026-10-10T00:01:45.000Z'),
+    ]);
+    assert.equal(finished.items.filter(i => i.kind === 'work').length, 1);
+    const reqAfter = timelineRequests(finished.items)[0];
+    assert.ok(reqAfter && (reqAfter.kind === 'input' ? reqAfter.answer : reqAfter.decision));
+
+    // If the turn fails while an embedded question is unanswered, closeTurn marks it ended.
+    if (kind === 'input') {
+      const failed = buildTimeline([...base, ev('turn.error', { code: 'interrupted' }, 't1', '2026-10-10T00:01:10.000Z')]);
+      const endedReq = timelineRequests(failed.items)[0];
+      assert.ok(endedReq?.kind === 'input');
+      assert.deepEqual(endedReq.answer, { cancelled: true, ended: true });
+      assert.equal(failed.awaitingApproval, false);
+    }
+  }
+});
+
+test('plan cards close the earlier work block with its own timing and start a fresh block below', () => {
   for (const card of [
-    ev('input.request', { inputId: 'q1', title: '范围', questions: [{ id: 'scope', question: '范围？', options: [{ value: '桌面', label: '桌面' }] }] }),
-    ev('approval.request', { approvalId: 'ap', title: 'Run', options: [{ optionId: 'ok', name: '允许这一次', kind: 'allow_once' }] }),
-    ev('plan.delta', { id: 'plan', text: '# 方案' }),
+    ev('plan.delta', { id: 'plan', text: '# 方案' }, 't1', '2026-10-10T00:01:00.000Z'),
+    ev('input.request', {
+      inputId: 'p1', title: '计划已准备好', kind: 'plan', plan: '# 方案',
+      questions: [{ id: 'approval', question: '是否执行？', options: [{ value: 'go', label: '开始执行' }] }],
+    }, 't1', '2026-10-10T00:01:00.000Z'),
   ]) {
     seq = 0;
-    const events = [
-      ev('turn.started', { text: 'go' }),
-      ev('reasoning.delta', { text: 'thinking above' }),
-      ev('tool.start', { id: 'above', title: 'read', kind: 'read' }),
+    const mid = [
+      ev('turn.started', { text: 'go' }, 't1', '2026-10-10T00:00:00.000Z'),
+      ev('reasoning.delta', { text: 'thinking above' }, 't1', '2026-10-10T00:00:10.000Z'),
+      ev('tool.start', { id: 'above', title: 'read', kind: 'read' }, 't1', '2026-10-10T00:00:20.000Z'),
+      ev('tool.end', { id: 'above', status: 'completed', output: 'result' }, 't1', '2026-10-10T00:00:50.000Z'),
       card,
-      ev('reasoning.delta', { text: 'thinking below' }),
-      ev('tool.end', { id: 'above', status: 'completed', output: 'result' }),
-      ev('message.delta', { text: 'answer' }),
-      ev('turn.done', {}),
+      ev('reasoning.delta', { text: 'thinking below' }, 't1', '2026-10-10T00:02:00.000Z'),
     ];
-    const tl = buildTimeline(events);
+    // While still running after the plan card, only the second block is running — never two crabs.
+    const live = buildTimeline(mid);
+    const liveWorks = live.items.filter((i): i is Extract<(typeof live.items)[number], { kind: 'work' }> => i.kind === 'work');
+    assert.equal(liveWorks.length, 2, `${card.type}: plan card splits work`);
+    assert.equal(liveWorks[0].done, true, `${card.type}: pre-plan block closes immediately`);
+    assert.equal(liveWorks[0].startedAt, '2026-10-10T00:00:00.000Z');
+    assert.equal(liveWorks[0].endedAt, '2026-10-10T00:00:50.000Z');
+    assert.equal(liveWorks[1].done, false, `${card.type}: post-plan block is the only active work`);
+    assert.equal(liveWorks[1].startedAt, '2026-10-10T00:02:00.000Z', `${card.type}: post-plan block starts its own timer`);
+
+    const tl = buildTimeline([
+      ...mid,
+      ev('message.delta', { text: 'answer' }, 't1', '2026-10-10T00:02:20.000Z'),
+      ev('turn.done', {}, 't1', '2026-10-10T00:02:30.000Z'),
+    ]);
     const kinds = tl.items.map(i => i.kind);
-    const cardAt = kinds.indexOf(card.type === 'input.request' ? 'input' : card.type === 'approval.request' ? 'approval' : 'proposal');
-    const works = tl.items.filter(i => i.kind === 'work');
-    assert.equal(works.length, 2, `${card.type}: the card ends the block above it`);
-    assert.ok(tl.items.indexOf(works[0]) < cardAt && cardAt < tl.items.indexOf(works[1]), `${card.type}: the new block is below the card`);
-    assert.ok(works[0].kind === 'work' && works[0].steps[0].output === 'result', `${card.type}: a tool started above the card still gets its result`);
-    assert.ok(works[1].kind === 'work' && works[1].entries[0].kind === 'thought', `${card.type}: thinking after the card goes into the new block`);
-    assert.ok(works.every(w => w.kind === 'work' && w.done), `${card.type}: every block is done when the turn ends`);
+    const cardAt = kinds.indexOf(card.type === 'input.request' ? 'input' : 'proposal');
+    const works = tl.items.filter((i): i is Extract<(typeof tl.items)[number], { kind: 'work' }> => i.kind === 'work');
+    assert.equal(works.length, 2);
+    assert.ok(tl.items.indexOf(works[0]) < cardAt && cardAt < tl.items.indexOf(works[1]));
+    assert.equal(works[0].steps[0].output, 'result');
+    assert.equal(works[0].endedAt, '2026-10-10T00:00:50.000Z', `${card.type}: closeTurn preserves pre-plan endedAt`);
+    assert.equal(works[1].startedAt, '2026-10-10T00:02:00.000Z');
+    assert.equal(works[1].endedAt, '2026-10-10T00:02:30.000Z');
+    assert.ok(works.every(w => w.done));
   }
 });
 
@@ -1097,8 +1174,7 @@ test('only the last work block hands its closing remark over as the answer', () 
     ev('turn.started', { text: 'go' }),
     ev('message.delta', { text: '第一段话' }),
     ev('tool.start', { id: 'a', title: 'ls', kind: 'execute' }),
-    ev('input.request', { inputId: 'q1', title: '范围', questions: [{ id: 'scope', question: '范围？', options: [] }] }),
-    ev('input.resolved', { inputId: 'q1', answer: { cancelled: true } }),
+    ev('plan.delta', { id: 'plan', text: '# 方案' }),
     ev('message.delta', { text: '最后一段话' }),
     ev('tool.start', { id: 'b', title: 'ls', kind: 'execute' }),
     ev('turn.done', {}),

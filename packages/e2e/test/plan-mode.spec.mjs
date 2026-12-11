@@ -240,8 +240,12 @@ test('tool approvals are asked in the sheet, with the command one tap away', { t
       await sheet.getByRole('button', { name: '允许这一次', exact: true }).waitFor();
       if (shots) await page.screenshot({ path: join(shots, `approval-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
       await sheet.getByRole('button', { name: '允许这一次', exact: true }).click();
-      await page.getByText('已允许 · 运行命令', { exact: true }).waitFor();
       await page.getByRole('button', { name: '停止', exact: true }).waitFor({ state: 'hidden' });
+      const workToggle = page.locator('.row.work .work-toggle[aria-expanded="false"]', { hasText: '用时' });
+      await workToggle.waitFor();
+      assert.equal(await page.locator('.row.work').count(), 1, 'tool approval stays inside the single work block');
+      await workToggle.click();
+      await page.locator('.work-body').getByText('已允许 · 运行命令', { exact: true }).waitFor();
     } finally { await context.close(); }
   }
 });

@@ -53,7 +53,7 @@ import { attentionCount, pageTitle } from './notices';
 import { folderName } from './paths';
 import { ThreadPlace } from './components/ThreadPlace';
 import { PERMISSION_LABELS, PERMISSION_ORDER, permissionHint, startingPermission } from './permissions';
-import { buildTimeline, noteImageKey, toMarkdown, turnPreviews, type NoteImage, type StoredEvent, type Timeline } from './timeline';
+import { buildTimeline, noteImageKey, timelineRequests, toMarkdown, turnPreviews, type NoteImage, type StoredEvent, type Timeline } from './timeline';
 import { newerBuildAvailable } from './version';
 import { AppearancePanel } from './components/AppearancePanel';
 import { ActionSheet, type SheetTarget } from './components/ActionSheet';
@@ -1123,7 +1123,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // composer's place.
   const waiting = useMemo(() => {
     const candidates: Array<{ order: number; target: SheetTarget }> = [];
-    timeline.items.forEach((it, order) => {
+    timelineRequests(timeline.items).forEach((it, order) => {
       if (it.kind === 'approval' && it.decision === null) candidates.push({ order, target: { kind: 'approval', item: it } });
       else if (it.kind === 'input' && it.answer === null) candidates.push({ order, target: { kind: it.inputKind === 'plan' ? 'plan-approval' : 'question', item: it } });
     });
@@ -1132,7 +1132,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         const it = timeline.items[i];
         if (it.kind === 'user' && !it.coordination) break;
         if (it.kind === 'proposal' && it.done) {
-          if (planSkip !== it.key) candidates.push({ order: i, target: { kind: 'hub-plan', item: it } });
+          if (planSkip !== it.key) candidates.push({ order: candidates.length, target: { kind: 'hub-plan', item: it } });
           break;
         }
       }

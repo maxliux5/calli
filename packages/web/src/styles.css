@@ -11517,6 +11517,10 @@ div.file-card:hover { background: var(--surface); }
   line-height: 1.5;
 }
 
+.work-body .trace-line {
+  padding: 4px 0;
+}
+
 .trace-line > svg {
   flex: none;
   margin-top: 2px;

@@ -7,7 +7,7 @@ import { cachedRouterThreadId, rememberRouterThreadId } from '../history-cache';
 import { useReadingPosition } from '../use-reading-position';
 import { replaceRun, startConflict, askingPins, needTarget } from '../proactive';
 import { buildDesk, briefStatus, type BriefStatus } from '../desk';
-import { buildTimeline, type StoredEvent } from '../timeline';
+import { buildTimeline, timelineRequests, type StoredEvent } from '../timeline';
 import { restoreVideos } from '../videos';
 import { useChatChromeOverlap, useMinWidth } from '../hooks';
 import { t } from '../i18n';
@@ -173,7 +173,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   const readingPosition = useReadingPosition(scroll, stick, threadId, events, '', Boolean(previewId));
   const displayEvents = useMemo(() => mergeOptimisticEvents(events, optimistic.turns, threadId), [events, optimistic.turns, threadId]);
   const timeline = useMemo(() => buildTimeline(displayEvents), [displayEvents]);
-  const waiting = useMemo(() => timeline.items.flatMap((item): SheetTarget[] =>
+  const waiting = useMemo(() => timelineRequests(timeline.items).flatMap((item): SheetTarget[] =>
     item.kind === 'approval' && item.decision === null ? [{ kind: 'approval', item }]
       : item.kind === 'input' && item.answer === null ? [{ kind: item.inputKind === 'plan' ? 'plan-approval' : 'question', item }] : []), [timeline]);
   const running = timeline.running || thread?.status === 'running';

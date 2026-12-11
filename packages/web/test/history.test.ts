@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../daemon/src/store';
-import { buildTimeline, hydrateHistoryFiles, liveWorkFromEvents, mergeWorkEntries, type Item, type StoredEvent } from '../src/timeline';
+import { buildTimeline, hydrateHistoryFiles, liveWorkFromEvents, mergeWorkEntries, timelineRequests, workSections, type Item, type StoredEvent } from '../src/timeline';
 import { historyPage, hydrateWork, mergeHistory, mergeHistoryPage, prependHistory, refreshHistoryPage, watchHistory, type HistoryPage } from '../src/history';
 import type { EventType } from '../../daemon/src/events';
 import type { Api } from '../src/api';
@@ -395,5 +395,94 @@ test('supervision.action, silent supervision channel, and answeredBy stay isomor
     const approvalItem = reloadedTl.items.find((i): i is Extract<Item, { kind: 'approval' }> => i.kind === 'approval')!;
     assert.equal(approvalItem.answeredBy?.kind, 'supervisor');
     assert.equal(approvalItem.answeredBy?.reason, '本地单测');
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('mid-work questions and approvals stay in one projected work block across reload, hydration and reconnect', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-embedded-req-'));
+  const store = new Store(dir);
+  store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: 'test', permissionMode: 'default', model: null, effort: null });
+  const add = (turn: string, type: EventType, data: Record<string, unknown>) => store.appendEvent('th', turn, type, data);
+  try {
+    // 1. Mid-work ordinary question + approval remain inside a single work block.
+    add('t1', 'turn.started', { text: '建表工单' });
+    add('t1', 'tool.start', { id: 's1', kind: 'read', title: 'schema.sql' });
+    add('t1', 'tool.end', { id: 's1', status: 'completed', output: 'CREATE TABLE ...' });
+    add('t1', 'input.request', {
+      inputId: 'q-ddl',
+      title: '索引版本',
+      questions: [{ id: 'idx', header: '索引', question: '采用哪版索引？', options: [{ value: 'v2', label: '合入 3 处优化' }] }],
+    });
+
+    // Reload while still waiting on the embedded question: ActionSheet target is immediately available.
+    const waitingPage = await store.history.page('th');
+    const waitingTl = buildTimeline(waitingPage.events);
+    assert.equal(waitingTl.awaitingApproval, true);
+    assert.equal(waitingTl.items.filter(i => i.kind === 'work').length, 1);
+    assert.equal(timelineRequests(waitingTl.items).length, 1);
+
+    // Resolve live, think, ask an approval, resolve it, and finish.
+    const liveEvents = [
+      add('t1', 'input.resolved', { inputId: 'q-ddl', answer: { answers: { idx: ['v2'] } } }),
+      add('t1', 'reasoning.delta', { text: 'Updating SQL files' }),
+      add('t1', 'approval.request', {
+        approvalId: 'ap-run',
+        title: '运行校验',
+        options: [{ optionId: 'once', name: '允许', kind: 'allow_once' }],
+        toolCall: { rawInput: { command: 'bits validate' } },
+      }),
+      add('t1', 'approval.resolved', { approvalId: 'ap-run', decision: { optionId: 'once' } }),
+      add('t1', 'tool.start', { id: 's2', kind: 'execute', title: 'bits validate' }),
+      add('t1', 'tool.end', { id: 's2', status: 'completed', output: 'ok' }),
+      add('t1', 'message.delta', { text: '工单已创建。' }),
+      add('t1', 'turn.done', { stopReason: 'end_turn' }),
+    ];
+
+    const liveTl = buildTimeline(mergeHistory(waitingPage.events, liveEvents));
+    assert.equal(liveTl.awaitingApproval, false);
+    const liveWorks = liveTl.items.filter((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work');
+    assert.equal(liveWorks.length, 1, 'live continuation after question and approval stays in one work block');
+    assert.equal(liveWorks[0].count, 2);
+
+    // liveWorkFromEvents also keeps a leading live input/approval inside the work block.
+    const liveLocal = liveWorkFromEvents(liveWorks[0])!;
+    assert.ok(liveLocal.entries.some(e => e.kind === 'approval' && e.approvalId === 'ap-run' && e.decision));
+
+    // Reloaded summary matches raw timeline and lazy /history/work preserves exact chronological order.
+    const reloadedPage = await store.history.page('th');
+    const reloadedTl = buildTimeline(reloadedPage.events);
+    const rawTl = buildTimeline(store.listEvents('th'));
+    assert.deepEqual(visible(reloadedTl.items), visible(rawTl.items));
+    assert.equal(reloadedTl.items.filter(i => i.kind === 'work').length, 1);
+
+    const work = reloadedTl.items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    const detail = await store.history.work('th', 't1', work.deferred!.id);
+    const hydrated = buildTimeline(detail.events).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    assert.deepEqual(
+      workSections(hydrated.entries).map(s => s.kind),
+      ['run', 'input', 'run', 'approval', 'run'],
+    );
+    const reqs = timelineRequests([hydrated]);
+    assert.equal(reqs.length, 2);
+    assert.ok(reqs[0].kind === 'input' && reqs[0].answer && 'answers' in reqs[0].answer);
+    assert.ok(reqs[1].kind === 'approval' && reqs[1].decision && 'optionId' in reqs[1].decision);
+
+    // 2. A closing remark before an embedded question with no text afterwards still promotes cleanly.
+    add('t2', 'turn.started', { text: '只确认一下' });
+    add('t2', 'tool.start', { id: 'p1', kind: 'read', title: 'a.ts' });
+    add('t2', 'tool.end', { id: 'p1', status: 'completed' });
+    add('t2', 'message.delta', { text: '已核对，确认后即可。' });
+    add('t2', 'input.request', { inputId: 'q2', title: '继续？', questions: [{ id: 'go', question: '继续？', options: [] }] });
+    add('t2', 'input.resolved', { inputId: 'q2', answer: { cancelled: true } });
+    add('t2', 'turn.done', { stopReason: 'end_turn' });
+
+    const page2 = await store.history.page('th');
+    assert.deepEqual(visible(buildTimeline(page2.events).items), visible(buildTimeline(store.listEvents('th')).items));
+    assert.ok(buildTimeline(page2.events).items.some(i => i.kind === 'assistant' && i.turnId === 't2' && i.text === '已核对，确认后即可。'));
+
+    // 3. Reconnect snapshot keeps embedded requests intact too.
+    const since = await store.history.since('th', 0);
+    const reset = mergeHistory([], [{ threadId: 'th', turnId: null, type: 'history.reset', seq: since.snapshotSeq, ts: '', data: since }]);
+    assert.deepEqual(visible(buildTimeline(reset).items), visible(buildTimeline(store.listEvents('th')).items));
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

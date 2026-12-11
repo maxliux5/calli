@@ -30,7 +30,8 @@ const visibleVoice = (table: string) => `NOT (${table}.type='voice.message' AND 
 ))`;
 const eventOf = (r: Row): HistoryEvent => ({ threadId: r.thread_id, turnId: r.turn_id, seq: r.seq, type: r.type, ts: r.ts, data: JSON.parse(r.data) });
 const isWork = (e: HistoryEvent) => e.type === 'history.thought' || e.type === 'context.compaction' || e.type === 'history.tool.start';
-const isBoundary = (e: HistoryEvent) => ['input.request', 'approval.request', 'plan.delta', 'plan.completed'].includes(e.type);
+const isPlanCardInput = (e: HistoryEvent) => e.type === 'input.request' && e.data.kind === 'plan' && Boolean(e.data.plan);
+const isPlanBoundary = (e: HistoryEvent) => e.type === 'plan.delta' || e.type === 'plan.completed' || isPlanCardInput(e);
 /** The rendered text of one stretch of streamed messages, with replacements applied. */
 const stretchText = (stretch: HistoryEvent[]): string => {
   let text = '';
@@ -118,9 +119,12 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
     if (list.length) blockImages.set(seq, list);
   };
   let block: HistoryEvent | undefined;
+  let blockAnchor: HistoryEvent | undefined;
   let answer: HistoryEvent[] = [];
   let lastNote: HistoryEvent[] = [];
   const tools = new Map<string, { block: HistoryEvent; data: Record<string, any> }>();
+  const embeddedInputs = new Map<string, HistoryEvent>();
+  const embeddedApprovals = new Map<string, HistoryEvent>();
   const plans = new Set<string>();
   const flushAnswer = () => { summary.push(...answer); answer = []; };
   const finish = (stopped = false) => {
@@ -134,17 +138,18 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
         const closing = [...lastNote].reverse().find(e => e.type === 'message.delta');
         if (closing) closing.data = { ...closing.data, text: String(closing.data.text ?? '') + '\n\n' };
       }
-      const at = summary.indexOf(block);
+      const at = summary.indexOf(blockAnchor ?? block);
       summary.splice(at + 1, 0, ...lastNote);
     }
-    flushAnswer(); block = undefined; lastNote = [];
+    flushAnswer(); block = undefined; blockAnchor = undefined; lastNote = [];
   };
   for (const ev of events) {
-    if (ev.type === 'turn.started') { finish(); tools.clear(); plans.clear(); summary.push(ev); continue; }
+    if (ev.type === 'turn.started') { finish(); tools.clear(); embeddedInputs.clear(); embeddedApprovals.clear(); plans.clear(); summary.push(ev); continue; }
     if (ev.type === 'message.delta' || ev.type === 'message.replace') { answer.push(ev); continue; }
     if (isWork(ev)) {
       if (!block) {
         block = { ...ev, type: 'history.work', data: { count: 0, version: ev.seq, files: [], endedAt: ev.ts } };
+        blockAnchor = block;
         blocks.set(block.seq, []); summary.push(block); lastNote = [];
       }
       const entries = blocks.get(block.seq)!;
@@ -172,11 +177,39 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
       }
       continue;
     }
-    if (isBoundary(ev)) {
+    if (isPlanBoundary(ev)) {
       const plan = ev.type === 'plan.delta' || ev.type === 'plan.completed';
       const id = String(ev.data.id ?? 'plan');
-      if (!plan || !plans.has(id)) { flushAnswer(); block = undefined; lastNote = []; }
+      if (!plan || !plans.has(id)) { flushAnswer(); block = undefined; blockAnchor = undefined; lastNote = []; }
       if (plan) plans.add(id);
+    } else if (ev.type === 'input.request' || ev.type === 'approval.request') {
+      if (block) {
+        const entries = blocks.get(block.seq)!;
+        if (answer.length) { entries.push(...answer); lastNote = answer; answer = []; }
+        entries.push(ev);
+        block.data.version = Math.max(Number(block.data.version), ev.seq);
+        block.data.endedAt = ev.ts;
+        if (ev.type === 'input.request') embeddedInputs.set(String(ev.data.inputId), block);
+        else embeddedApprovals.set(String(ev.data.approvalId), block);
+        summary.push(ev);
+        blockAnchor = ev;
+        continue;
+      }
+      flushAnswer();
+      summary.push(ev);
+      continue;
+    } else if (ev.type === 'input.resolved' || ev.type === 'approval.resolved') {
+      const owner = ev.type === 'input.resolved'
+        ? embeddedInputs.get(String(ev.data.inputId))
+        : embeddedApprovals.get(String(ev.data.approvalId));
+      if (owner) {
+        blocks.get(owner.seq)!.push(ev);
+        owner.data.version = Math.max(Number(owner.data.version), ev.seq);
+        owner.data.endedAt = ev.ts;
+        if (owner === block) blockAnchor = ev;
+      }
+      summary.push(ev);
+      continue;
     }
     if (ev.type === 'supervision.action') { flushAnswer(); summary.push(ev); continue; }
     if (ev.type === 'turn.done' || ev.type === 'turn.error') finish(ev.type === 'turn.done' && ev.data.stopReason === 'cancelled');

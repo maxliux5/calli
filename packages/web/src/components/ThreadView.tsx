@@ -1834,7 +1834,7 @@ function WorkGroup({
   const local = useMemo(() => liveWorkFromEvents(item), [item]);
   const loaded = useMemo(() => resource.value ? buildTimeline(hydrateWork(resource.value.events, item.liveEvents ?? [], resource.value.version)).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work') : undefined, [resource.value, item.liveEvents]);
   const count = item.count ?? item.steps.length;
-  const entries = loaded ? mergeWorkEntries(loaded.entries, item.entries) : (local?.entries ?? item.entries);
+  const entries = loaded ? mergeWorkEntries(loaded.entries, item.entries) : (local?.entries ?? (item.deferred && resource.loading ? [] : item.entries));
   const sections = workSections(entries);
   const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
   const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
@@ -1871,6 +1871,10 @@ function WorkGroup({
                 <IconCompact size={18} />
                 <span>{compactionLabel(section)}</span>
               </div>
+            ) : section.kind === 'input' ? (
+              <TraceLine key={section.key} mark={questionTrace(section)} />
+            ) : section.kind === 'approval' ? (
+              <TraceLine key={section.key} mark={approvalTrace(section, roots)} />
             ) : (
               // Only the trailing thought stretch (with no answer emitted after it yet) is live; any still-running tool stays visible across sections.
               <StepRun key={section.key} run={section} live={thoughtLive && i === sections.length - 1} running={running} roots={roots} fold={!item.stopped} openThoughts={!!item.stopped} />

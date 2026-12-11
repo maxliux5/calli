@@ -144,7 +144,14 @@ export function mergeHistory(previous: StoredEvent[], updates: StoredEvent[]): S
   for (const ev of updates) {
     if (ev.type === 'history.reset') {
       const turns = new Set<string>(ev.data.turns);
-      const received = out.flatMap(e => e.type === 'history.work' ? e.data.liveEvents ?? [] : e.type.startsWith('tool.') || e.type === 'reasoning.delta' ? [e] : []) as StoredEvent[];
+      const isWorkLocal = (e: StoredEvent) =>
+        e.type.startsWith('tool.')
+        || e.type === 'reasoning.delta'
+        || e.type === 'approval.request'
+        || e.type === 'approval.resolved'
+        || e.type === 'input.resolved'
+        || (e.type === 'input.request' && !(e.data.kind === 'plan' && e.data.plan));
+      const received = out.flatMap(e => e.type === 'history.work' ? e.data.liveEvents ?? [] : isWorkLocal(e) ? [e] : []) as StoredEvent[];
       const starts = new Map(received.filter(e => e.type === 'tool.start').map(e => [`${e.turnId}:${e.data.id}`, e.seq]));
       const snapshot = ev.data.events as StoredEvent[];
       const events = snapshot.map((event, i) => {

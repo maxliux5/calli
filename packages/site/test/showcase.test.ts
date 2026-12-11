@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { ShowcaseApi, HandoverShowcaseApi } from '../src/ShowcaseApi';
 import { SCENARIOS } from '../src/scenarios';
 import { DemoApi, DemoError } from '../../web/src/demo/DemoApi';
-import { buildTimeline, type StoredEvent } from '../../web/src/timeline';
+import { buildTimeline, timelineRequests, type StoredEvent } from '../../web/src/timeline';
 
 function setup() {
   const tasks = new Set<() => void>();
@@ -66,7 +66,7 @@ for (const decision of ['allow', 'always', 'reject', 'cancel']) {
       drain();
       const events = await api.eventsTail(id);
       const timeline = buildTimeline(events);
-      const approval = timeline.items.find(item => item.kind === 'approval');
+      const approval = timelineRequests(timeline.items).find(item => item.kind === 'approval');
       assert.ok(approval?.kind === 'approval' && approval.decision);
       assert.equal(timeline.running, false);
       const testRan = events.some(e => e.type === 'tool.start' && e.data.id === 'showcase-test');
