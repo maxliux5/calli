@@ -259,10 +259,12 @@ export function sidebarUrl(webUrl: string): string {
   return `https://applink.feishu.cn/client/web_url/open?mode=sidebar-semi&url=${encodeURIComponent(webUrl)}`;
 }
 
-export function threadWebUrl(baseUrl: string, threadId: string | null): string {
+export function threadWebUrl(baseUrl: string, threadId: string | null, hostId?: string | null): string {
   const clean = baseUrl.trim().replace(/\/+$/, '');
   if (!clean || !isSafeHttpUrl(clean)) return '';
-  return threadId ? `${clean}/#/thread/${encodeURIComponent(threadId)}` : clean;
+  if (!threadId) return clean;
+  const machine = hostId && hostId !== 'local' ? `?machine=${encodeURIComponent(hostId)}` : '';
+  return `${clean}/#/thread/${encodeURIComponent(threadId)}${machine}`;
 }
 
 export function deskWebUrl(baseUrl: string): string {

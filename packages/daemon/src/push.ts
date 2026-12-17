@@ -844,7 +844,7 @@ export class PushService {
   }
 
   /** Sends a rich structured DecisionBrief (up to 2,000 chars) through the normal push pipeline. */
-  sendDecisionBrief(key: string, title: string, body: string, assistantThreadId: string | null): PushRecord | null {
+  sendDecisionBrief(key: string, title: string, body: string, assistantThreadId: string | null, hostId?: string | null): PushRecord | null {
     if (this.stopped || !this.settings().enabled) return null;
     const settings = this.settings(), now = this.now();
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
@@ -856,7 +856,7 @@ export class PushService {
       return record;
     }
     const bounded = [...body.trim()].slice(0, 2000).join('');
-    const openUrl = threadWebUrl(settings.baseUrl, assistantThreadId) || deskWebUrl(settings.baseUrl);
+    const openUrl = threadWebUrl(settings.baseUrl, assistantThreadId, hostId) || deskWebUrl(settings.baseUrl);
     const card = buildDecisionBriefCard({
       title,
       body: bounded,
@@ -869,8 +869,8 @@ export class PushService {
   }
 
   /** A completed Lark-triggered research turn owns its own single result card. */
-  sendResearchBrief(key: string, title: string, body: string, threadId: string): PushRecord | null {
-    const record = this.sendDecisionBrief(key, title, body, threadId);
+  sendResearchBrief(key: string, title: string, body: string, threadId: string, hostId?: string | null): PushRecord | null {
+    const record = this.sendDecisionBrief(key, title, body, threadId, hostId);
     if (record?.result === 'queued') {
       this.lastThreadPush.set(threadId, this.now());
       this.cancelDoneTimer(threadId);

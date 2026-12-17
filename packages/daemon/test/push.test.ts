@@ -15,9 +15,16 @@ import { BorrowingService } from '../src/borrowing.js';
 import { borrowingServer } from '../src/borrowing-server.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
 import { PushService } from '../src/push.js';
+import { threadWebUrl } from '../src/lark/card.js';
 import type { EventType } from '../src/events.js';
 const exec = promisify(execFile);
 const wait = async (fn: () => boolean | Promise<boolean>) => { for (let i = 0; i < 500; i++) { if (await fn()) return; await new Promise(r => setTimeout(r, 10)); } throw new Error('timed out'); };
+
+test('thread web URLs add the machine query only for a remote host', () => {
+  assert.equal(threadWebUrl('https://calli.example/', 'thread 1'), 'https://calli.example/#/thread/thread%201');
+  assert.equal(threadWebUrl('https://calli.example', 'thread-1', 'local'), 'https://calli.example/#/thread/thread-1');
+  assert.equal(threadWebUrl('https://calli.example', 'thread-1', 'devbox'), 'https://calli.example/#/thread/thread-1?machine=devbox');
+});
 async function setup(options: { executable?: string; timeoutMs?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-push-'));
   const log = join(dir, 'calls'), config = join(dir, 'config'); writeFileSync(log, ''); writeFileSync(config, '{}');
@@ -38,7 +45,7 @@ async function setup(options: { executable?: string; timeoutMs?: number } = {}) 
   const emit = (type: EventType, data: Record<string, unknown> = {}, turnId = 'turn') => (manager as any).emitThreadEvent(thread.id, turnId, type, data);
   const api = (path: string, method = 'GET', body?: unknown) => fetch(base + '/api/push/' + path, { method, headers: { Authorization: 'Bearer test', 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
   const cli = (args: string[], extra = {}) => exec(process.execPath, [resolve('bin/calli'), ...args], { env: { ...process.env, ...service.environment(thread.id), ...extra } });
-  return { dir, store, manager, push, service, thread, emit, api, cli, calls, sent, config, advance: (ms: number) => { now += ms; }, async close() {
+  return { dir, store, manager, push, service, thread, base, emit, api, cli, calls, sent, config, advance: (ms: number) => { now += ms; }, async close() {
     push.dispose(); await service.dispose(); await manager.shutdown();
     await new Promise<void>(r => socket.close(() => r())); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true });
   } };
@@ -122,6 +129,23 @@ test('CLI hashes long record keys to 44 characters and sends decision briefs as 
     assert.ok(!call.input.includes('"tag":"form"'));
   } finally { await h.close(); }
 });
+test('remote research turns accept a visible bubble and proactive origin without pretending to be a person', async () => {
+  const h = await setup(); try {
+    let received: any;
+    (h.manager as any).startTurn = async (_id: string, input: unknown) => { received = input; return { turnId: 'turn-remote' }; };
+    const response = await fetch(`${h.base}/api/threads/${h.thread.id}/turns`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'hidden research prompt', displayText: '来自飞书的调研', proactive: true }),
+    });
+    assert.equal(response.status, 202);
+    assert.equal(received.text, 'hidden research prompt');
+    assert.equal(received.displayText, '来自飞书的调研');
+    assert.equal(received.proactive, true);
+    assert.equal(received.fromUser, undefined);
+  } finally { await h.close(); }
+});
+
 test('research cards cancel the pending AgentDone and mark the thread as recently pushed', async () => {
   const h = await setup(); try {
     h.push.putSettings({ enabled: true, baseUrl: 'https://example.invalid', done: 'always', doneDelaySeconds: 60 });
@@ -136,6 +160,10 @@ test('research cards cancel the pending AgentDone and mark the thread as recentl
     assert.equal(card.schema, '2.0');
     assert.ok(h.sent()[0].input.includes('结论'));
     assert.ok(h.sent()[0].input.includes(`/#/thread/${h.thread.id}`));
+    assert.ok(!h.sent()[0].input.includes('?machine='));
+    h.push.sendResearchBrief('research:remote-1:turn', '[调研] 远端', '远端结论', 'remote-1', 'devbox');
+    await wait(() => h.sent().length === 2);
+    assert.ok(h.sent()[1].input.includes('/#/thread/remote-1?machine=devbox'));
   } finally { await h.close(); }
 });
 

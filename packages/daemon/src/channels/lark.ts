@@ -346,13 +346,28 @@ export class LarkChannel {
       selfTriggers = normalizeSelfTriggerSettings(merged);
     }
     catch { throw new HttpError(400, 'invalid self trigger settings'); }
-    if (selfTriggers.cwd) {
-      if (!isAbsolute(selfTriggers.cwd)) throw new HttpError(400, 'invalid self trigger cwd');
-      const target = resolve(selfTriggers.cwd);
-      const allowed = this.personal.manager?.allowedWorkdirs;
-      if (allowed && !isWithinWorkdirs(target, allowed)) throw new HttpError(400, 'self trigger cwd is not in allowed workdirs');
-      if (allowed && (!existsSync(target) || !statSync(target).isDirectory())) throw new HttpError(400, 'self trigger cwd does not exist');
-      selfTriggers = { ...selfTriggers, cwd: target };
+    const allowed = this.personal.manager?.allowedWorkdirs;
+    const checkLocalCwd = (cwd: string, error: string) => {
+      if (!isAbsolute(cwd)) throw new HttpError(400, error);
+      const target = resolve(cwd);
+      if (allowed && !isWithinWorkdirs(target, allowed)) throw new HttpError(400, `${error}: not in allowed workdirs`);
+      if (allowed && (!existsSync(target) || !statSync(target).isDirectory())) throw new HttpError(400, `${error}: directory does not exist`);
+      return target;
+    };
+    // The shared cwd belongs to the fixed target. A remote target validates it on that machine;
+    // auto/local may fall back here, so it must remain a usable local directory.
+    if (selfTriggers.cwd && (selfTriggers.targetHost === 'auto' || selfTriggers.targetHost === 'local')) {
+      selfTriggers = { ...selfTriggers, cwd: checkLocalCwd(selfTriggers.cwd, 'invalid self trigger cwd') };
+    } else if (selfTriggers.cwd && !isAbsolute(selfTriggers.cwd)) {
+      throw new HttpError(400, 'invalid self trigger cwd');
+    }
+    if (selfTriggers.routes?.some(route => route.hostId === 'local' && route.cwd)) {
+      selfTriggers = {
+        ...selfTriggers,
+        routes: selfTriggers.routes.map(route => route.hostId === 'local' && route.cwd
+          ? { ...route, cwd: checkLocalCwd(route.cwd, 'invalid route cwd') }
+          : route),
+      };
     }
     const list = (v: unknown, people: boolean) => {
       if (!Array.isArray(v) || v.length > 50) throw new HttpError(400, 'watch list must have at most 50 entries');

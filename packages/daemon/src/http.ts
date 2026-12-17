@@ -1449,7 +1449,18 @@ export function createHttpServer(deps: HttpDeps): Server {
         await manager.coordination?.previewMentions(threadId, typeof body.text === 'string' ? body.text : '', body.mentions, body.collaboration);
         await manager.coordination?.userSpoke(threadId);
         manager.topicSupervision.noteUserSpoke(threadId);
-        return sendJson(res, 202, await manager.startTurn(threadId, { text: body.text, images: body.images, videos: body.videos, references: body.references, queue: body.queue, mentions: body.mentions, collaboration: body.collaboration, workMode: body.workMode, fromUser: true }));
+        return sendJson(res, 202, await manager.startTurn(threadId, {
+          text: body.text,
+          images: body.images,
+          videos: body.videos,
+          references: body.references,
+          queue: body.queue,
+          mentions: body.mentions,
+          collaboration: body.collaboration,
+          workMode: body.workMode,
+          ...(typeof body.displayText === 'string' ? { displayText: body.displayText.slice(0, 30_000) } : {}),
+          ...(body.proactive === true ? { proactive: true } : { fromUser: true }),
+        }));
       }
 
       if (method === 'POST' && sub === 'videos' && !parts[4]) {

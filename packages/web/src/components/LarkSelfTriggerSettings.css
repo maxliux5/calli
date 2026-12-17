@@ -4,6 +4,21 @@
 .lark-self-trigger-add input { width: 10em; min-width: 0; height: 30px; padding: 0 11px; font: inherit; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-pill); }
 .lark-self-trigger-add input:focus { border-color: var(--border-strong); outline: 1px solid var(--border-strong); outline-offset: 1px; }
 .lark-self-trigger-dir { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.lark-route-list { flex-direction: column; align-items: flex-end; gap: 6px; }
+.lark-route-rule { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 30px; padding: 0 4px 0 11px; border: 1px solid var(--border); border-radius: var(--radius-pill); }
+.lark-route-keywords { overflow: hidden; max-width: 18em; text-overflow: ellipsis; white-space: nowrap; }
+.lark-route-arrow, .lark-route-host { flex: none; color: var(--muted); font-size: 12px; }
+.lark-route-cwd { overflow: hidden; max-width: 16em; color: var(--faint); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.lark-route-editor { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; width: 100%; }
+.lark-route-input { height: 30px; min-width: 0; padding: 0 11px; font: inherit; font-size: 12px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-pill); }
+.lark-route-input:focus { border-color: var(--border-strong); outline: 1px solid var(--border-strong); outline-offset: 1px; }
+.lark-route-keywords-input { width: 14em; }
+.lark-route-cwd-input { width: 17em; }
+.lark-route-host-picker { min-height: 30px; font-size: 12px; }
+.lark-route-host-option { display: flex; justify-content: space-between; gap: 12px; }
+.lark-route-host-option small { color: var(--faint); }
+.lark-route-add { align-self: flex-end; }
+.lark-route-error { flex: 1 1 100%; margin: 0; }
 .lark-self-trigger-error { margin: 0 0 8px; color: var(--warn); font-size: 12px; line-height: 1.5; text-align: right; }
 .lark-self-trigger-status { margin: 2px 0 10px; color: var(--muted); font-size: 12px; line-height: 1.5; text-align: right; }
 @media (max-width: 640px) {
@@ -11,5 +26,12 @@
   .lark-self-trigger-body .lark-items { justify-content: flex-start; }
   .lark-self-trigger-add { flex: 1 1 100%; justify-content: flex-end; }
   .lark-self-trigger-add input { flex: 1; max-width: 15em; }
+  .lark-route-list { align-items: flex-start; }
+  .lark-route-rule { max-width: 100%; }
+  .lark-route-keywords { max-width: 10em; }
+  .lark-route-cwd { display: none; }
+  .lark-route-editor { justify-content: flex-start; }
+  .lark-route-keywords-input, .lark-route-cwd-input { flex: 1 1 100%; width: auto; max-width: none; }
+  .lark-route-error { text-align: left; }
   .lark-self-trigger-error, .lark-self-trigger-status { text-align: left; }
 }

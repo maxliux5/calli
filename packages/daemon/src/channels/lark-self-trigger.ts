@@ -1,16 +1,27 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import type { ResolvedLarkChannelSettings } from './lark.js';
 import { localIso } from './lark-time.js';
+
+export interface LarkSelfTriggerRouteRule {
+  keywords: string[];
+  hostId: string;
+  cwd?: string | null;
+  agent?: string | null;
+}
 
 export interface LarkSelfTriggerSettings {
   enabled: boolean;
   phrases: string[];
   pollIntervalSec: number;
-  /** Optional project/workspace directory for new research threads; null opens an independent scratch thread. */
+  /** Default working directory on the selected machine; null opens that machine's scratch/default directory. */
   cwd?: string | null;
+  /** 'auto' chooses by repository and content, 'local' forces this machine, otherwise a registered host id. */
+  targetHost?: string;
+  /** Deterministic keyword rules, evaluated in order before the default target. */
+  routes?: LarkSelfTriggerRouteRule[];
 }
 
 export interface LarkSelfTriggerStatus {
@@ -68,6 +79,10 @@ type CursorFile = { version: 1; identities: Record<string, Cursor> };
 
 const DEFAULT_PHRASES = ['我看看', '我试试'];
 const DEFAULT_INTERVAL_SEC = 15;
+const MAX_ROUTE_RULES = 20;
+const MAX_ROUTE_KEYWORDS = 20;
+const HOST_ID_PATTERN = /^[\w.-]{1,64}$/;
+const AGENT_ID_PATTERN = /^[\w.@:-]{1,128}$/;
 const MAX_SEEN = 500;
 const MAX_CONTEXT_MESSAGES = 20;
 const MAX_CONTEXT_CHARS = 12_000;
@@ -80,6 +95,8 @@ const MAX_SEARCH_PAGES = 20;
 
 const object = (value: unknown): ObjectValue => value && typeof value === 'object' && !Array.isArray(value) ? value as ObjectValue : {};
 const clip = (value: unknown, max: number) => [...String(value ?? '').replace(/\s+/g, ' ').trim()].slice(0, max).join('');
+const INVISIBLE_CHARS = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+const stripInvisibleChars = (value: string): string => value.replace(INVISIBLE_CHARS, '');
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[\w:-]{1,200}$/.test(value);
 function senderOpenId(row: ObjectValue): string | null {
   const sender = row.sender ?? row.creator ?? row.sender_id;
@@ -88,10 +105,25 @@ function senderOpenId(row: ObjectValue): string | null {
 }
 
 export function defaultSelfTriggerSettings(): LarkSelfTriggerSettings {
-  return { enabled: false, phrases: [...DEFAULT_PHRASES], pollIntervalSec: DEFAULT_INTERVAL_SEC, cwd: null };
+  return { enabled: false, phrases: [...DEFAULT_PHRASES], pollIntervalSec: DEFAULT_INTERVAL_SEC, cwd: null, targetHost: 'auto', routes: [] };
 }
 
-/** Validate and trim user-configured phrases. Missing fields retain backward-compatible defaults. */
+function normalizeRouteCwd(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || [...value].length > 500 || /[\u0000-\u001f\u007f]/.test(value)) throw new Error('invalid route cwd');
+  const cwd = value.trim();
+  if (!cwd) return undefined;
+  if (!isAbsolute(cwd)) throw new Error('invalid route cwd');
+  return cwd;
+}
+
+function normalizeRouteAgent(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || !AGENT_ID_PATTERN.test(value.trim())) throw new Error('invalid route agent');
+  return value.trim();
+}
+
+/** Validate and trim user-configured phrases and routing rules. Missing fields retain backward-compatible defaults. */
 export function normalizeSelfTriggerSettings(input: unknown): LarkSelfTriggerSettings {
   if (input === undefined) return defaultSelfTriggerSettings();
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('invalid self triggers');
@@ -105,7 +137,7 @@ export function normalizeSelfTriggerSettings(input: unknown): LarkSelfTriggerSet
   const phrases: string[] = [];
   const seen = new Set<string>();
   for (const raw of rawPhrases) {
-    const phrase = raw.trim();
+    const phrase = stripInvisibleChars(raw).trim();
     if (!phrase) continue;
     if ([...phrase].length > 40) throw new Error('phrase too long');
     const fold = phrase.toLocaleLowerCase();
@@ -118,18 +150,55 @@ export function normalizeSelfTriggerSettings(input: unknown): LarkSelfTriggerSet
     const trimmed = value.cwd.trim();
     if (trimmed) cwd = trimmed;
   }
-  return { enabled, phrases, pollIntervalSec, cwd };
+  const targetHost = value.targetHost === undefined ? 'auto' : value.targetHost;
+  if (typeof targetHost !== 'string' || !HOST_ID_PATTERN.test(targetHost.trim())) throw new Error('invalid target host');
+  const rawRoutes = value.routes === undefined ? [] : value.routes;
+  if (!Array.isArray(rawRoutes) || rawRoutes.length > MAX_ROUTE_RULES) throw new Error('invalid routes');
+  const routes: LarkSelfTriggerRouteRule[] = rawRoutes.map(raw => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid route');
+    const rule = raw as ObjectValue;
+    const hostId = typeof rule.hostId === 'string' ? rule.hostId.trim() : rule.hostId;
+    if (typeof hostId !== 'string' || !HOST_ID_PATTERN.test(hostId) || hostId === 'auto') throw new Error('invalid route host');
+    if (!Array.isArray(rule.keywords) || rule.keywords.length < 1
+      || rule.keywords.some(keyword => typeof keyword !== 'string')) throw new Error('invalid route keywords');
+    const keywords: string[] = [];
+    const seenKeywords = new Set<string>();
+    for (const rawKeyword of rule.keywords) {
+      const keyword = rawKeyword.trim();
+      if (!keyword) continue;
+      if ([...keyword].length > 40) throw new Error('route keyword too long');
+      const fold = keyword.toLocaleLowerCase();
+      if (seenKeywords.has(fold)) continue;
+      seenKeywords.add(fold); keywords.push(keyword);
+    }
+    if (!keywords.length || keywords.length > MAX_ROUTE_KEYWORDS) throw new Error('invalid route keywords');
+    const routeCwd = normalizeRouteCwd(rule.cwd);
+    const agent = normalizeRouteAgent(rule.agent);
+    return { keywords, hostId, ...(routeCwd ? { cwd: routeCwd } : {}), ...(agent ? { agent } : {}) };
+  });
+  const normalizedTarget = targetHost.trim();
+  return { enabled, phrases, pollIntervalSec, cwd, targetHost: normalizedTarget, routes };
 }
 
 /** Remove mentions and terminal punctuation/particles, then require the whole sentence to match. */
 function normalizeTriggerText(text: string): string {
-  return text
+  let value = stripInvisibleChars(text).trim().replace(/[\u00a0\u3000]/g, ' ');
+  value = value
     .replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '')
     .replace(/<at\b[^>]*\/>/gi, '')
     .replace(/@_user_\d+\b/g, '')
     .replace(/@_all\b/g, '')
+    .trim();
+  // Mentions are removed before Han-to-Han spacing is collapsed: the space after
+  // a mention is also the boundary that keeps it separate from the trigger phrase.
+  value = value
     .replace(/^(?:@[^\s]+\s+)+/u, '')
+    .replace(/(?:\s+@[^\s]+)+$/u, '')
+    .replace(/(?<=[\p{Script=Han}])@[^\s]+$/u, '')
     .trim()
+    .replace(/\s+/gu, ' ')
+    .replace(/(?<=[\p{Script=Han}])\s+(?=[\p{Script=Han}])/gu, '');
+  return value
     .replace(/(?:[\s。．.，,！!！?？~～…、；;：:？]|[哈呀吧呢啊哦])+$/u, '')
     .trim()
     .toLocaleLowerCase();
@@ -139,7 +208,8 @@ export function matchSelfTriggerPhrase(text: unknown, phrases: readonly string[]
   if (typeof text !== 'string') return null;
   const stripped = normalizeTriggerText(text);
   if (!stripped) return null;
-  return phrases.find(phrase => normalizeTriggerText(phrase.trim()) === stripped)?.trim() ?? null;
+  const match = phrases.find(phrase => normalizeTriggerText(phrase) === stripped);
+  return match ? stripInvisibleChars(match).trim() : null;
 }
 
 export function extractSelfTriggerLinks(text: string, max = 12): string[] {
@@ -205,7 +275,7 @@ export function contextMessage(input: unknown): LarkContextMessage | null {
     url: messageUrl(row),
     threadId: validId(row.thread_id ?? object(row.thread).id) ? row.thread_id ?? object(row.thread).id : null,
     rootId: validId(row.root_id) ? row.root_id : null,
-    parentId: validId(row.parent_id ?? row.upper_message_id) ? row.parent_id ?? row.upper_message_id : null,
+    parentId: validId(row.parent_id ?? row.upper_message_id ?? row.reply_to) ? row.parent_id ?? row.upper_message_id ?? row.reply_to : null,
   };
 }
 
@@ -268,11 +338,24 @@ export function researchThreadTitle(context: Pick<LarkResearchContext, 'trigger'
   return [...`[调研] ${subject(context)}`].slice(0, 40).join('');
 }
 
+export interface LarkResearchRouteDisplay {
+  hostLabel: string;
+  reason?: string;
+  fallbackNote?: string;
+}
+
 /** Readable user-bubble view of the captured Lark context so the thread opens with the source messages visible. */
-export function formatResearchDisplayText(context: LarkResearchContext): string {
+export function formatResearchDisplayText(context: LarkResearchContext, route?: string | LarkResearchRouteDisplay | null): string {
   const chat = context.trigger.chatName ? `「${context.trigger.chatName}」` : '';
   const triggerText = cleanDisplayText(context.trigger.text) || context.trigger.text;
   const header = `来自飞书${chat}的调研（${triggerText}）${context.trigger.url ? ` · [查看原消息](${context.trigger.url})` : ''}`;
+  const routeLines: string[] = [];
+  if (typeof route === 'string') {
+    if (route) routeLines.push(route);
+  } else if (route) {
+    if (route.fallbackNote) routeLines.push(route.fallbackNote);
+    if (route.hostLabel) routeLines.push(`路由目标：${route.hostLabel}${route.reason ? `（${route.reason}）` : ''}`);
+  }
   const ordered = [...(context.parent ? [context.parent] : []), ...context.before];
   const unique = [...new Map(ordered.map(message => [message.id, message])).values()];
   const quotes = unique.slice(-8).map(message => {
@@ -282,7 +365,7 @@ export function formatResearchDisplayText(context: LarkResearchContext): string 
     const body = clip(cleanDisplayText(message.text), 500) || '[空消息]';
     return `> **${label}**：${body}`;
   });
-  const lines = [header, ...quotes];
+  const lines = [...(routeLines.length ? [routeLines.join('\n')] : []), header, ...quotes];
   if (context.links.length) lines.push(`相关链接：${context.links.slice(0, 5).join(' · ')}`);
   if (context.imageCount > 0 && context.images.length < context.imageCount) {
     lines.push(`附图：已附加 ${context.images.length}/${context.imageCount} 张`);
@@ -576,7 +659,7 @@ export class LarkSelfTrigger {
 
   private parsePosition(row: ObjectValue | null | undefined): number | null {
     if (!row) return null;
-    const raw = row.thread_message_position;
+    const raw = row.thread_message_position ?? row.message_position;
     if (raw === undefined || raw === null || raw === '') return null;
     const num = Number(raw);
     return Number.isInteger(num) ? num : null;
@@ -599,7 +682,7 @@ export class LarkSelfTrigger {
           resolvedTrigger = {
             ...resolvedTrigger,
             rootId: validId(raw.root_id) ? raw.root_id : resolvedTrigger.rootId,
-            parentId: validId(raw.parent_id ?? raw.upper_message_id) ? (raw.parent_id ?? raw.upper_message_id) : resolvedTrigger.parentId,
+            parentId: validId(raw.parent_id ?? raw.upper_message_id ?? raw.reply_to) ? (raw.parent_id ?? raw.upper_message_id ?? raw.reply_to) : resolvedTrigger.parentId,
           };
           if (triggerPos === null) triggerPos = this.parsePosition(raw);
         }
@@ -664,8 +747,15 @@ export class LarkSelfTrigger {
           const triggerMs = resolvedTrigger.at ? Date.parse(resolvedTrigger.at) : NaN;
           const recent: LarkContextMessage[] = [];
           for (const row of recentRows) {
+            const rowId = row.message_id ?? row.id;
+            if (rowId === resolvedTrigger.id) {
+              if (triggerPos === null) triggerPos = this.parsePosition(row);
+              continue;
+            }
             const message = contextMessage(row);
-            if (!message || message.id === resolvedTrigger.id || message.id === parent?.id) continue;
+            if (!message || message.id === parent?.id) continue;
+            const rowPos = this.parsePosition(row);
+            if (triggerPos !== null && rowPos !== null && rowPos >= triggerPos) continue;
             if (Number.isFinite(triggerMs) && message.at && Date.parse(message.at) > triggerMs) continue;
             rawRows.set(message.id, row);
             recent.push(message);

@@ -1,16 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { LarkChannel, type LarkChannelSettings } from '../src/channels/lark.js';
 import {
   buildResearchPrompt,
+  formatResearchDisplayText,
   matchSelfTriggerPhrase,
+  normalizeSelfTriggerSettings,
   researchThreadTitle,
   type LarkResearchContext,
 } from '../src/channels/lark-self-trigger.js';
 import { LarkResearchCoordinator } from '../src/lark-research.js';
+import { matchRepositoryRoute, resolveResearchRoute, type ResearchRouteMachine } from '../src/lark-research-router.js';
 import { Store } from '../src/store.js';
 import type { StoredEvent } from '../src/events.js';
 
@@ -20,7 +23,15 @@ const baseSettings: LarkChannelSettings = {
   selfTriggers: { enabled: true, phrases: ['我看看', '我试试'], pollIntervalSec: 15 },
 };
 
-function setup(initial: object = {}) {
+async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const started = Date.now();
+  while (!condition()) {
+    if (Date.now() - started > timeoutMs) throw new Error('timed out waiting for condition');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+function setup(initial: object = {}, allowedWorkdirs?: string[]) {
   const directory = mkdtempSync(join(tmpdir(), 'calli-self-trigger-test-'));
   const data = join(directory, 'fixture.json');
   const log = join(directory, 'calls.jsonl');
@@ -34,7 +45,7 @@ function setup(initial: object = {}) {
     now: () => clock,
     createResearch: async (context: LarkResearchContext) => { research.push(context); return { threadId: 'research-thread', turnId: 'turn-1' }; },
   };
-  let channel = new LarkChannel(store, { directory: () => directory } as any, options);
+  let channel = new LarkChannel(store, { directory: () => directory, manager: { allowedWorkdirs } } as any, options);
   return {
     store, research, options, directory,
     get channel() { return channel; },
@@ -42,17 +53,29 @@ function setup(initial: object = {}) {
     advance(seconds: number) { clock = new Date(clock.getTime() + seconds * 1000); },
     config(value: object) { writeFileSync(data, JSON.stringify(value)); },
     calls(): string[][] { return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)); },
-    async restart() { await channel.dispose(); channel = new LarkChannel(store, { directory: () => directory } as any, options); return channel; },
+    async restart() { await channel.dispose(); channel = new LarkChannel(store, { directory: () => directory, manager: { allowedWorkdirs } } as any, options); return channel; },
     async close() { await channel.dispose(); store.close(); rmSync(directory, { recursive: true, force: true }); },
   };
 }
 
-test('whole-sentence matching strips mentions and terminal particles but never substrings', () => {
+test('whole-sentence matching strips mentions, invisible characters and incidental whitespace without joining English words', () => {
   const phrases = ['我看看', '我试试', 'Look'];
   assert.equal(matchSelfTriggerPhrase('我看看', phrases), '我看看');
   assert.equal(matchSelfTriggerPhrase('  <at user_id="ou_fake">bot</at> 我看看哈。 ', phrases), '我看看');
   assert.equal(matchSelfTriggerPhrase('@_user_1 我试试呀～', phrases), '我试试');
   assert.equal(matchSelfTriggerPhrase('look!', phrases), 'Look');
+  assert.equal(matchSelfTriggerPhrase('  我看看  ', phrases), '我看看');
+  assert.equal(matchSelfTriggerPhrase('\u3000我看看\u3000', phrases), '我看看', 'full-width spaces');
+  assert.equal(matchSelfTriggerPhrase('\u00a0我看看\u00a0', phrases), '我看看', 'non-breaking spaces');
+  assert.equal(matchSelfTriggerPhrase('\u200b我看看\u200b', phrases), '我看看', 'zero-width spaces');
+  assert.equal(matchSelfTriggerPhrase('\n\t我看看\r\n', phrases), '我看看', 'tabs and newlines');
+  assert.equal(matchSelfTriggerPhrase('  @某人 我看看', phrases), '我看看', 'leading mention after outer spaces');
+  assert.equal(matchSelfTriggerPhrase('我看看 @某人', phrases), '我看看', 'trailing mention');
+  assert.equal(matchSelfTriggerPhrase('我看看@某人', phrases), '我看看', 'trailing mention without a space after Han text');
+  assert.equal(matchSelfTriggerPhrase('  \u200b@某人\u3000我 看看  ', phrases), '我看看', 'mixed invisible and Han-to-Han spacing');
+  assert.equal(matchSelfTriggerPhrase('我 看 看', phrases), '我看看');
+  assert.equal(matchSelfTriggerPhrase('look   now\n', ['look now']), 'look now', 'English word spacing is preserved and collapsed');
+  assert.equal(matchSelfTriggerPhrase('looknow', ['look now']), null, 'English words are not joined');
   assert.equal(matchSelfTriggerPhrase('昨天我看看日志发现报错', phrases), null);
   assert.equal(matchSelfTriggerPhrase('我看看日志', phrases), null);
   assert.equal(matchSelfTriggerPhrase('请帮我看看', phrases), null);
@@ -65,9 +88,11 @@ test('old settings gain defaults and save validates, trims and deduplicates phra
   try {
     h.store.saveHubSetting('personalLarkChannel', { enabled: true, people: [], chats: [], intervalMin: 120,
       workHours: baseSettings.workHours });
-    assert.deepEqual(h.channel.settings().selfTriggers, { enabled: false, phrases: ['我看看', '我试试'], pollIntervalSec: 15, cwd: null });
+    assert.deepEqual(h.channel.settings().selfTriggers, { enabled: false, phrases: ['我看看', '我试试'], pollIntervalSec: 15, cwd: null, targetHost: 'auto', routes: [] });
     const saved = h.channel.save({ ...baseSettings, selfTriggers: { enabled: true, phrases: [' 我看看 ', '我看看', '我试试', '  '], pollIntervalSec: 30 } });
-    assert.deepEqual(saved.selfTriggers, { enabled: true, phrases: ['我看看', '我试试'], pollIntervalSec: 30, cwd: null });
+    assert.deepEqual(saved.selfTriggers, { enabled: true, phrases: ['我看看', '我试试'], pollIntervalSec: 30, cwd: null, targetHost: 'auto', routes: [] });
+    const invisible = normalizeSelfTriggerSettings({ phrases: ['\u200b 我看看 \ufeff', '\u00a0我试试\u3000', '\u200b我看看'] });
+    assert.deepEqual(invisible.phrases, ['我看看', '我试试'], 'configured phrases lose invisible edges and deduplicate after cleaning');
     let materialClears = 0;
     h.store.clearSignalMaterials = () => { materialClears++; };
     h.channel.save({ ...baseSettings, selfTriggers: { enabled: true, phrases: ['我看看'], pollIntervalSec: 60 } });
@@ -82,6 +107,61 @@ test('old settings gain defaults and save validates, trims and deduplicates phra
     ]) assert.throws(() => h.channel.save({ ...baseSettings, selfTriggers: invalid }), /invalid self trigger/);
     const empty = h.channel.save({ ...baseSettings, selfTriggers: { enabled: true, phrases: [], pollIntervalSec: 15 } });
     assert.deepEqual(empty.selfTriggers?.phrases, []);
+  } finally { await h.close(); }
+});
+
+test('routing settings normalize defaults, trim rules and reject unsafe or oversized values', () => {
+  const settings = normalizeSelfTriggerSettings({
+    targetHost: ' devbox ',
+    routes: [{ keywords: [' 客服 ', '客服', 'billing'], hostId: ' devbox ', cwd: ' /srv/project ', agent: ' claude ' }],
+  });
+  assert.equal(settings.targetHost, 'devbox');
+  assert.deepEqual(settings.routes, [{ keywords: ['客服', 'billing'], hostId: 'devbox', cwd: '/srv/project', agent: 'claude' }]);
+  const duplicates = normalizeSelfTriggerSettings({ routes: [{ keywords: Array.from({ length: 21 }, () => 'same'), hostId: 'local' }] });
+  assert.equal(duplicates.routes?.[0].keywords.length, 1);
+  for (const invalid of [
+    { targetHost: 'bad host' },
+    { targetHost: null },
+    { routes: {} },
+    { routes: Array.from({ length: 21 }, (_, i) => ({ keywords: ['x'], hostId: `h${i}` })) },
+    { routes: [{ keywords: [], hostId: 'devbox' }] },
+    { routes: [{ keywords: Array.from({ length: 21 }, (_, i) => `k${i}`), hostId: 'devbox' }] },
+    { routes: [{ keywords: [''], hostId: 'devbox' }] },
+    { routes: [{ keywords: ['字'.repeat(41)], hostId: 'devbox' }] },
+    { routes: [{ keywords: ['x'], hostId: 'auto' }] },
+    { routes: [{ keywords: ['x'], hostId: 'bad host' }] },
+    { routes: [{ keywords: ['x'], hostId: 'devbox', cwd: 'relative/path' }] },
+    { routes: [{ keywords: ['x'], hostId: 'devbox', cwd: `/${'a'.repeat(500)}` }] },
+    { routes: [{ keywords: ['x'], hostId: 'devbox', agent: 'bad agent' }] },
+  ]) assert.throws(() => normalizeSelfTriggerSettings(invalid), undefined, JSON.stringify(invalid).slice(0, 120));
+});
+
+test('only local cwd values are checked against allowed workdirs; remote paths are validated remotely', async () => {
+  const allowedWorkdirs: string[] = [];
+  const h = setup({}, allowedWorkdirs);
+  try {
+    const allowed = join(h.directory, 'allowed');
+    allowedWorkdirs.push(allowed);
+    mkdirSync(allowed, { recursive: true });
+    const outside = join(h.directory, 'outside');
+    mkdirSync(outside, { recursive: true });
+    const trigger = { enabled: true, phrases: ['我看看'], pollIntervalSec: 15 };
+    h.channel.save({ ...baseSettings, selfTriggers: { ...trigger, targetHost: 'devbox', cwd: outside } });
+    assert.throws(() => h.channel.save({ ...baseSettings, selfTriggers: { ...trigger, targetHost: 'devbox', cwd: 'relative/path' } }), /invalid self trigger cwd/);
+    assert.throws(() => h.channel.save({ ...baseSettings, selfTriggers: { ...trigger, targetHost: 'local', cwd: outside } }), /invalid self trigger cwd/);
+    h.channel.save({ ...baseSettings, selfTriggers: {
+      ...trigger, targetHost: 'auto', cwd: null,
+      routes: [{ keywords: ['客服'], hostId: 'devbox', cwd: outside }],
+    } });
+    assert.throws(() => h.channel.save({ ...baseSettings, selfTriggers: {
+      ...trigger, targetHost: 'auto', cwd: null,
+      routes: [{ keywords: ['客服'], hostId: 'local', cwd: outside }],
+    } }), /invalid route cwd/);
+    const saved = h.channel.save({ ...baseSettings, selfTriggers: {
+      ...trigger, targetHost: 'auto', cwd: null,
+      routes: [{ keywords: ['客服'], hostId: 'local', cwd: allowed }],
+    } });
+    assert.equal(saved.selfTriggers?.routes?.[0].cwd, allowed);
   } finally { await h.close(); }
 });
 
@@ -200,6 +280,47 @@ test('a missing search relation is verified with mget and quoted replies include
   } finally { await h.close(); }
 });
 
+test('ordinary reply_to references trigger and message_position excludes later same-minute replies', async () => {
+  const h = setup();
+  try {
+    h.channel.save(baseSettings);
+    await h.channel.scanSelfTriggers();
+    const at = '1765929600000';
+    const trigger = {
+      message_id: 'reply-position-trigger', chat_id: 'oc_test', reply_to: 'om_parent',
+      message_position: '42', create_time: at, content: '@某人 我看看',
+    };
+    h.config({
+      searchMessages: [trigger],
+      messagesById: {
+        om_parent: { message_id: 'om_parent', chat_id: 'oc_test', sender: { name: '同事' }, create_time: at,
+          content: '被引用原消息 https://example.com/reply-parent' },
+      },
+      recent: {
+        oc_test: [
+          { message_id: 'om_after', chat_id: 'oc_test', create_time: at, message_position: '43', content: '触发后的回复' },
+          trigger,
+          { message_id: 'om_before', chat_id: 'oc_test', create_time: at, message_position: '41', content: '触发前的同分钟消息' },
+        ],
+      },
+    });
+    h.advance(20);
+    const scanned = await h.channel.scanSelfTriggers();
+    assert.equal(scanned.count, 1);
+    assert.equal(scanned.lastError, null);
+    assert.equal(h.research.length, 1);
+    const context = h.research[0];
+    assert.equal(context.trigger.parentId, 'om_parent');
+    assert.equal(context.parent?.id, 'om_parent');
+    const ids = context.before.map(message => message.id);
+    assert.ok(ids.includes('om_parent'));
+    assert.ok(ids.includes('om_before'));
+    assert.ok(!ids.includes('om_after'), 'position filtering removes a later reply even at the same minute');
+    assert.match(context.links.join('\n'), /example\.com\/reply-parent/);
+    assert.ok(h.calls().some(args => args[1] === '+messages-mget' && args.includes('om_parent')));
+  } finally { await h.close(); }
+});
+
 test('CLI failures expose only stable error codes and do not advance the durable scan start', async () => {
   const h = setup();
   try {
@@ -263,7 +384,10 @@ function researchContext(overrides: Partial<LarkResearchContext> = {}): LarkRese
   };
 }
 
-function coordinatorSetup(options: { vision?: boolean; noAgent?: boolean; fastTerminal?: boolean; pushThrows?: boolean; scratch?: boolean; configuredCwd?: string | null } = {}) {
+function coordinatorSetup(options: {
+  vision?: boolean; noAgent?: boolean; fastTerminal?: boolean; pushThrows?: boolean; scratch?: boolean; configuredCwd?: string | null;
+  hosts?: any; pollMs?: number; remoteTimeoutMs?: number; allowedWorkdirs?: string[]; selfTriggers?: Record<string, unknown>; now?: () => number;
+} = {}) {
   let listener: ((event: StoredEvent) => void) | null = null;
   const creates: any[] = [];
   const starts: any[] = [];
@@ -272,7 +396,10 @@ function coordinatorSetup(options: { vision?: boolean; noAgent?: boolean; fastTe
   const events: StoredEvent[] = [];
   const manager = {
     personal: { resolvedSettings: async () => ({ agent: options.noAgent ? null : 'fixture', model: 'model-a', directory: '/tmp/fake-personal' }) },
-    ...(options.configuredCwd !== undefined ? { lark: { settings: () => ({ selfTriggers: { cwd: options.configuredCwd } }) } } : {}),
+    ...(options.configuredCwd !== undefined || options.selfTriggers !== undefined ? {
+      lark: { settings: () => ({ selfTriggers: { ...(options.configuredCwd !== undefined ? { cwd: options.configuredCwd } : {}), ...options.selfTriggers } }) },
+    } : {}),
+    ...(options.allowedWorkdirs !== undefined ? { allowedWorkdirs: options.allowedWorkdirs } : {}),
     ...(options.scratch !== undefined ? { workdirsConfig: () => ({ scratch: options.scratch }) } : {}),
     listAgents: async () => [{ id: 'fixture', available: true, capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'], defaultPermissionMode: 'auto_edit' } }],
     createThread: async (input: any) => { creates.push(input); return { id: 'research-1' }; },
@@ -290,9 +417,10 @@ function coordinatorSetup(options: { vision?: boolean; noAgent?: boolean; fastTe
   };
   const store = { listTurnEvents: () => events };
   const push = { sendResearchBrief: (...args: any[]) => { if (options.pushThrows) throw new Error('push unavailable'); pushes.push(args); return { result: 'queued' }; } };
-  const coordinator = new LarkResearchCoordinator(store as any, manager as any, push as any, code => errors.push(code));
+  const coordinator = new LarkResearchCoordinator(store as any, manager as any, push as any, code => errors.push(code), options.hosts,
+    { remotePollIntervalMs: options.pollMs ?? 5, remoteTimeoutMs: options.remoteTimeoutMs ?? 30_000, ...(options.now ? { now: options.now } : {}) });
   return {
-    coordinator, creates, starts, pushes, errors, events,
+    coordinator, manager, creates, starts, pushes, errors, events,
     emit(event: Partial<StoredEvent> & { type: string }) {
       const full = { threadId: 'research-1', seq: 2, turnId: 'turn-1', ts: new Date().toISOString(), data: {}, ...event } as StoredEvent;
       events.push(full); listener?.(full);
@@ -362,6 +490,284 @@ test('push failures stay silent and never propagate through turn event dispatch'
   assert.doesNotThrow(() => h.emit({ type: 'turn.done', data: {} }));
   assert.deepEqual(h.errors, ['research_push_failed']);
   h.coordinator.dispose();
+});
+
+function remoteHosts(options: { failCreate?: boolean; status?: string } = {}) {
+  const calls: Array<{ method: string; path: string; body: any }> = [];
+  const hosts = {
+    calls,
+    list: () => [{ id: 'devbox', label: 'Devbox', status: 'online' as const }],
+    call: async (_id: string, method: string, path: string, body?: unknown) => {
+      calls.push({ method, path, body });
+      if (method === 'GET' && path === '/api/agents') return [
+        { id: 'other', available: true, capabilities: { images: false } },
+        { id: 'fixture', available: true, capabilities: { images: true } },
+      ];
+      if (method === 'GET' && path === '/api/config') return { workdirs: ['/srv/workspace'], scratch: true };
+      if (method === 'POST' && path === '/api/threads') {
+        if (options.failCreate) throw new Error('relay unavailable');
+        return { id: 'remote-1' };
+      }
+      if (method === 'POST' && path === '/api/threads/remote-1/turns') return { turnId: 'remote-turn-1' };
+      if (method === 'GET' && path === '/api/threads/remote-1') return { status: options.status ?? 'idle', waiting: false };
+      if (method === 'GET' && path === '/api/threads/remote-1/events?all') return [
+        { threadId: 'remote-1', turnId: 'remote-turn-1', type: 'message.delta', data: { text: '远端结论：已查明' } },
+        { threadId: 'remote-1', turnId: 'remote-turn-1', type: 'turn.done', data: {} },
+      ];
+      throw new Error(`unexpected remote call ${method} ${path}`);
+    },
+  };
+  return hosts;
+}
+
+test('remote research creates an independent thread, sends visible context without a Lark channel and pushes a machine link', async () => {
+  const hosts = remoteHosts();
+  const h = coordinatorSetup({ hosts, pollMs: 2, selfTriggers: { targetHost: 'devbox' } });
+  const context = researchContext({
+    imageCount: 1,
+    images: [{ messageId: 'om_parent', key: 'img_1', mimeType: 'image/png', data: 'aW1hZ2U=' }],
+  });
+  const result = await h.coordinator.start(context);
+  assert.deepEqual(result, { threadId: 'remote-1', turnId: 'remote-turn-1' });
+  const create = hosts.calls.find(call => call.method === 'POST' && call.path === '/api/threads')!;
+  assert.equal(create.body.agent, 'fixture', 'prefers the same agent id as this machine');
+  assert.equal(create.body.cwd, '');
+  assert.equal(create.body.scratch, true);
+  assert.equal(create.body.permissionMode, undefined);
+  assert.equal(create.body.title, context.title);
+  const turn = hosts.calls.find(call => call.method === 'POST' && call.path === '/api/threads/remote-1/turns')!;
+  assert.equal(turn.body.proactive, true);
+  assert.equal(turn.body.channel, undefined);
+  assert.equal(turn.body.permissionMode, undefined);
+  assert.match(turn.body.displayText, /路由目标：Devbox（固定目标机器）/);
+  assert.match(turn.body.displayText, /来自飞书「测试群」/);
+  assert.equal(turn.body.images.length, 1, 'remote agent capabilities decide image forwarding');
+  await waitFor(() => h.pushes.length === 1);
+  assert.equal(h.pushes[0][0], 'lark-self-trigger:remote-1:remote-turn-1');
+  assert.match(h.pushes[0][2], /远端结论：已查明/);
+  assert.equal(h.pushes[0][3], 'remote-1');
+  assert.equal(h.pushes[0][4], 'devbox');
+  h.coordinator.dispose();
+});
+
+test('an explicit route agent wins and a non-vision remote agent receives no image bytes', async () => {
+  const hosts = remoteHosts({ status: 'running' });
+  const h = coordinatorSetup({
+    hosts, pollMs: 60_000,
+    selfTriggers: { targetHost: 'local', routes: [{ keywords: ['我看看'], hostId: 'devbox', agent: 'other' }] },
+  });
+  const context = researchContext({ imageCount: 1, images: [{ messageId: 'om_parent', key: 'img_1', mimeType: 'image/png', data: 'aW1hZ2U=' }] });
+  await h.coordinator.start(context);
+  const create = hosts.calls.find(call => call.method === 'POST' && call.path === '/api/threads')!;
+  const turn = hosts.calls.find(call => call.method === 'POST' && call.path === '/api/threads/remote-1/turns')!;
+  assert.equal(create.body.agent, 'other');
+  assert.equal(turn.body.images, undefined);
+  h.coordinator.dispose();
+});
+
+test('remote idle status without this turn terminal events keeps polling instead of sending an empty card', async () => {
+  const hosts = remoteHosts();
+  const originalCall = hosts.call;
+  let terminalAvailable = false;
+  let eventReads = 0;
+  hosts.call = async (id, method, path, body) => {
+    if (method === 'GET' && path === '/api/threads/remote-1/events?all') {
+      eventReads++;
+      if (!terminalAvailable) return [];
+    }
+    return originalCall(id, method, path, body);
+  };
+  const h = coordinatorSetup({ hosts, pollMs: 2, selfTriggers: { targetHost: 'devbox' } });
+  await h.coordinator.start(researchContext());
+  await waitFor(() => eventReads > 0);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(h.pushes.length, 0, 'an idle view without a terminal event must not send a generic empty result');
+  terminalAvailable = true;
+  await waitFor(() => h.pushes.length === 1);
+  assert.match(h.pushes[0][2], /远端结论：已查明/);
+  h.coordinator.dispose();
+});
+
+test('remote failure status records research_turn_failed without a success card', async () => {
+  const hosts = remoteHosts({ status: 'error' });
+  const h = coordinatorSetup({ hosts, pollMs: 2, selfTriggers: { targetHost: 'devbox' } });
+  await h.coordinator.start(researchContext());
+  await waitFor(() => h.errors.includes('research_turn_failed'));
+  assert.equal(h.pushes.length, 0);
+  h.coordinator.dispose();
+});
+
+test('a remote create RPC failure falls back to a local research thread with a top-line notice', async () => {
+  const hosts = remoteHosts({ failCreate: true });
+  const h = coordinatorSetup({ hosts, scratch: true, configuredCwd: null, selfTriggers: { targetHost: 'devbox' } });
+  const result = await h.coordinator.start(researchContext());
+  assert.equal(result?.threadId, 'research-1');
+  assert.equal(h.creates.length, 1);
+  assert.equal(h.creates[0].scratch, true);
+  assert.match(h.starts[0].displayText.split('\n')[0], /^原目标机器「Devbox」当前离线\/不可达，已自动回退本机调研$/);
+  assert.match(h.starts[0].displayText.split('\n')[1], /^路由目标：本机/);
+  h.coordinator.dispose();
+});
+
+test('remote tracking stops at the bounded thirty-minute window and dispose clears its timers', async () => {
+  const hosts = remoteHosts({ status: 'running' });
+  let now = 10_000;
+  const h = coordinatorSetup({ hosts, pollMs: 2, remoteTimeoutMs: 50, now: () => now, selfTriggers: { targetHost: 'devbox' } });
+  await h.coordinator.start(researchContext());
+  now += 100;
+  await waitFor(() => h.errors.includes('research_turn_timeout'));
+  assert.equal((h.coordinator as any).remoteJobs.size, 0);
+  h.coordinator.dispose();
+  assert.equal((h.coordinator as any).remoteJobs.size, 0);
+});
+
+test('route decisions use ordered keywords before the fixed target and search chat, context and links', async () => {
+  const context = researchContext({
+    trigger: { ...researchContext().trigger, chatName: '研发群', text: '我看看' },
+    parent: { ...researchContext().parent!, text: '帮忙排查 https://example.com/billing-api 的问题' },
+  });
+  const hosts = {
+    list: () => [{ id: 'devbox', label: 'Devbox', status: 'online' as const }],
+    call: async () => { throw new Error('no discovery expected'); },
+  };
+  const route = await resolveResearchRoute({
+    context,
+    hosts,
+    settings: {
+      enabled: true, phrases: ['我看看'], pollIntervalSec: 15, targetHost: 'local', cwd: '/local/default',
+      routes: [
+        { keywords: ['not-there'], hostId: 'local' },
+        { keywords: ['BILLING'], hostId: 'devbox', cwd: '/srv/billing', agent: 'remote-claude' },
+      ],
+    },
+  });
+  assert.deepEqual(route, {
+    hostId: 'devbox', hostLabel: 'Devbox', cwd: '/srv/billing', agent: 'remote-claude',
+    reason: '命中关键词「BILLING」',
+  });
+
+  const fixed = await resolveResearchRoute({
+    context, hosts,
+    settings: { enabled: true, phrases: [], pollIntervalSec: 15, targetHost: 'devbox', cwd: '/srv/default' },
+  });
+  assert.equal(fixed.hostId, 'devbox');
+  assert.equal(fixed.cwd, '/srv/default');
+  assert.equal(fixed.reason, '固定目标机器');
+});
+
+test('an offline or unknown explicit remote target falls back to local with a visible note', async () => {
+  const context = researchContext();
+  for (const list of [
+    () => [{ id: 'devbox', label: 'Devbox', status: 'offline' as const }],
+    () => [],
+  ]) {
+    const route = await resolveResearchRoute({
+      context,
+      hosts: { list, call: async () => undefined },
+      settings: { enabled: true, phrases: [], pollIntervalSec: 15, targetHost: 'devbox', cwd: '/local/default' },
+    });
+    assert.equal(route.hostId, 'local');
+    assert.equal(route.cwd, '/local/default');
+    assert.match(route.fallbackNote ?? '', /原目标机器「(?:Devbox|devbox)」当前离线\/不可达，已自动回退本机调研/);
+  }
+  const text = formatResearchDisplayText(context, { hostLabel: '本机', reason: '目标机器不可用，回退本机', fallbackNote: '回退原因' });
+  assert.equal(text.split('\n')[0], '回退原因');
+  assert.match(text.split('\n')[1], /^路由目标：本机/);
+});
+
+test('repository matching normalizes separators, ignores generic or ambiguous names and chooses a unique machine', () => {
+  const machines: ResearchRouteMachine[] = [
+    { hostId: 'local', hostLabel: '本机', directories: [{ name: 'code', path: '/home/test/code' }] },
+    { hostId: 'devbox', hostLabel: 'Devbox', directories: [
+      { name: 'ecom_video_diagnosis', path: '/srv/code/ecom_video_diagnosis' },
+      { name: 'x', path: '/srv/code/x' },
+      { name: 'tmp', path: '/srv/code/tmp' },
+    ] },
+  ];
+  assert.equal(matchRepositoryRoute(machines, '看看 ecom-video-diagnosis 的报错')?.hostId, 'devbox');
+  assert.equal(matchRepositoryRoute(machines, '看看 ecom-video-diagnosis 的报错')?.cwd, '/srv/code/ecom_video_diagnosis');
+  assert.equal(matchRepositoryRoute(machines, '看看 x 和 tmp'), null);
+  const ambiguous: ResearchRouteMachine[] = [...machines,
+    { hostId: 'other', hostLabel: 'Other', directories: [{ name: 'ecom-video-diagnosis', path: '/other/ecom-video-diagnosis' }] }];
+  assert.equal(matchRepositoryRoute(ambiguous, '看看 ecom_video_diagnosis'), null, 'same repository on two machines is ambiguous');
+  assert.equal(matchRepositoryRoute(ambiguous, 'Devbox 上的 ecom-video-diagnosis')?.hostId, 'devbox',
+    'naming the machine resolves an ambiguous repository name');
+});
+
+test('auto routing discovers remote roots once per 60 seconds and uses a unique repository path', async () => {
+  let configCalls = 0;
+  let directoryCalls = 0;
+  let now = 10_000;
+  const cache = new Map();
+  const hosts = {
+    list: () => [{ id: 'devbox', label: 'Devbox', status: 'online' as const }],
+    call: async (_id: string, _method: string, path: string) => {
+      if (path === '/api/config') { configCalls++; return { workdirs: ['/srv/code'] }; }
+      if (path.startsWith('/api/project-directories')) {
+        directoryCalls++;
+        return { directories: [{ name: 'ecom_video_diagnosis', path: '/srv/code/ecom_video_diagnosis' }] };
+      }
+      throw new Error(`unexpected ${path}`);
+    },
+  };
+  const options = {
+    context: researchContext({ parent: { ...researchContext().parent!, text: 'ecom-video-diagnosis 排查' } }),
+    hosts, cache, now: () => now,
+    manager: { workdirsConfig: () => ({ workdirs: [] }), askOnce: async () => { throw new Error('must not classify'); } },
+    settings: { enabled: true, phrases: [], pollIntervalSec: 15, targetHost: 'auto' },
+  } as const;
+  const first = await resolveResearchRoute(options);
+  assert.equal(first.hostId, 'devbox');
+  assert.equal(first.cwd, '/srv/code/ecom_video_diagnosis');
+  await resolveResearchRoute(options);
+  assert.equal(configCalls, 1, 'directory discovery is cached');
+  now += 60_001;
+  await resolveResearchRoute(options);
+  assert.equal(configCalls, 2, 'cache expires after 60 seconds');
+  assert.equal(directoryCalls, 2);
+});
+
+test('model fallback validates host and discovered cwd, and safely uses local on bad JSON, host, path or timeout', async () => {
+  const makeHosts = () => ({
+    list: () => [{ id: 'devbox', label: 'Devbox', status: 'online' as const }],
+    call: async (_id: string, _method: string, path: string) => {
+      if (path === '/api/config') return { workdirs: ['/srv/code'] };
+      if (path.startsWith('/api/project-directories')) return { directories: [{ name: 'billing', path: '/srv/code/billing' }] };
+      throw new Error(`unexpected ${path}`);
+    },
+  });
+  const settings = { enabled: true, phrases: [], pollIntervalSec: 15, targetHost: 'auto', cwd: '/local/default' };
+  const context = researchContext({ parent: { ...researchContext().parent!, text: '这段内容没有仓库名' } });
+  let prompt = '';
+  const valid = await resolveResearchRoute({
+    context, settings, hosts: makeHosts(), localAgent: 'fixture', manager: {
+      workdirsConfig: () => ({ workdirs: [] }),
+      askOnce: async (_agent, text) => { prompt = text; return JSON.stringify({ hostId: 'devbox', cwd: '/srv/code/billing', reason: '群名和内容' }); },
+    },
+  });
+  assert.equal(valid.hostId, 'devbox');
+  assert.equal(valid.cwd, '/srv/code/billing');
+  assert.match(valid.reason, /群名和内容/);
+  assert.match(prompt, /devbox/);
+  assert.match(prompt, /\/srv\/code\/billing/);
+
+  for (const output of [
+    'not json',
+    JSON.stringify({ hostId: 'missing', cwd: null }),
+    JSON.stringify({ hostId: 'devbox', cwd: '/not/discovered' }),
+  ]) {
+    const fallback = await resolveResearchRoute({
+      context, settings, hosts: makeHosts(), localAgent: 'fixture', cache: new Map(),
+      manager: { workdirsConfig: () => ({ workdirs: [] }), askOnce: async () => output },
+    });
+    assert.equal(fallback.hostId, 'local');
+    assert.equal(fallback.cwd, '/local/default');
+  }
+  const timeout = await resolveResearchRoute({
+    context, settings, hosts: makeHosts(), localAgent: 'fixture', cache: new Map(), modelTimeoutMs: 5,
+    manager: { workdirsConfig: () => ({ workdirs: [] }), askOnce: () => new Promise(resolve => setTimeout(() => resolve('{}'), 30)) },
+  });
+  assert.equal(timeout.hostId, 'local');
 });
 
 test('research prompt notes partial image downloads and title stays bounded', () => {

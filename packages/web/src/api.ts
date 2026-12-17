@@ -633,11 +633,20 @@ export interface PersonalPlan {
 }
 export interface LastPersonalBrief { text: string; sentAt: string }
 export interface BriefSettings { enabled: boolean; morning: string; evening: string; deep?: boolean }
+export interface LarkSelfTriggerRouteRule {
+  keywords: string[];
+  hostId: string;
+  cwd?: string | null;
+  agent?: string | null;
+}
 export interface LarkSelfTriggerSettings {
   enabled: boolean;
   phrases: string[];
   pollIntervalSec: number;
   cwd?: string | null;
+  /** 'auto', 'local', or a registered machine id. */
+  targetHost?: string;
+  routes?: LarkSelfTriggerRouteRule[];
 }
 export interface LarkSelfTriggerStatus {
   active: boolean;
