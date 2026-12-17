@@ -182,6 +182,12 @@ test('schedules: create, list, preview; the page shows words and next runs', asy
   assert.ok(previewTz.fires[0].endsWith('T01:00:00.000Z'));
 });
 
+test('schedules: a new schedule defaults to one fixed thread', async () => {
+  const created = await createSchedule({ ...scheduleBody, mode: undefined, name: '默认固定会话' });
+  assert.equal(created.mode, 'same');
+  assert.equal(created.threadId, null);
+});
+
 test('schedules: refuse what could never run', async () => {
   const cases: Array<Record<string, unknown>> = [
     { ...scheduleBody, cron: '99 * * * *' },
