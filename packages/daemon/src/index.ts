@@ -126,6 +126,7 @@ async function main(): Promise<void> {
   const workerReports = new WorkerReports(manager);
   workerReports.start();
   const push = new PushService(store, manager);
+  push.start();
   manager.personal.supervision.attachPush(push);
   const feishu = new FeishuChat(store, manager);
   void feishu.configure();

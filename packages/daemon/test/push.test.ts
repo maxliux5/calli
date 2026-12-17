@@ -51,8 +51,11 @@ test('push settings persist, test uses bot argv/stdin, safe links, scrubbed envi
     assert.equal((await h.api('settings', 'PUT', { enabled: true, baseUrl: 'https://example.invalid' })).status, 200);
     h.emit('turn.started'); h.emit('approval.request', { approvalId: 'a', title: 'private command' });
     await wait(() => h.sent().length === 1);
-    const call = h.sent()[0]; assert.deepEqual(call.args.slice(0, 8), ['im', '+messages-send', '--as', 'bot', '--user-id', 'test-recipient', '--markdown', '-']);
-    assert.match(call.input, /等你批准/); assert.match(call.input, new RegExp(`/#/thread/${h.thread.id}`)); assert.ok(!call.input.includes('private command'));
+    const call = h.sent()[0]; assert.deepEqual(call.args.slice(0, 8), ['im', '+messages-send', '--as', 'bot', '--user-id', 'test-recipient', '--msg-type', 'interactive']);
+    assert.equal(call.args[8], '--content'); assert.equal(call.args[9], '-');
+    assert.equal(call.args[10], '--idempotency-key'); assert.match(call.args[11], /^[0-9a-f]{44}$/);
+    const interactive = JSON.parse(call.input); assert.equal(interactive.schema, '2.0');
+    assert.match(call.input, /等你批准/); assert.match(call.input, new RegExp(`/#/thread/${h.thread.id}`)); assert.ok(call.input.includes('private command'), 'CLI cards show the tool name; privacy mode hides it');
     assert.ok(h.calls().every(c => c.credentials.length === 0));
     assert.equal((await h.api('test', 'POST')).status, 202); await wait(() => h.sent().length === 2);
     assert.equal(h.store.hubSetting<any>('push', {}).enabled, true);
@@ -71,14 +74,14 @@ test('live trigger matrix excludes normal completion, historical/terminal/contro
       h.emit('turn.started', origin, String(i)); h.emit(type, end, String(i));
     }
     assert.equal((await h.push.status()).records.length, 0);
-    h.emit('turn.started', {}, 'error'); h.emit('turn.error', { message: 'private error' }, 'error');
+    h.emit('turn.started', {}, 'error'); h.emit('turn.error', { message: 'private error token=supersecretvalue' }, 'error');
     h.emit('turn.started', { scheduled: true }, 'schedule'); h.emit('turn.done', {}, 'schedule');
     h.emit('turn.started', {}, 'input'); h.emit('input.request', { inputId: 'q' }, 'input');
     h.emit('input.request', { inputId: 'q' }, 'input'); h.emit('input.resolved', { inputId: 'q' }, 'input');
     h.emit('input.request', { inputId: 'p', kind: 'plan' }, 'input');
     await wait(() => h.sent().length === 4);
     assert.deepEqual((await h.push.status()).records.map(r => r.kind), ['plan', 'question', 'scheduled', 'failure']);
-    assert.ok(h.sent().every(c => !c.input.includes('private error')));
+    assert.ok(h.sent().every(c => !c.input.includes('supersecretvalue')), 'failure cards redact credentials before leaving the host');
   } finally { await h.close(); }
 });
 test('notice and global limits drop excess work and retain only twenty records', async () => {
@@ -95,7 +98,49 @@ for (const mode of ['fail', 'timeout']) test(`push ${mode} retries twice with id
     writeFileSync(h.config, JSON.stringify({ [mode]: true })); h.push.test();
     await wait(() => h.sent().length === 3); await wait(async () => (await h.push.status()).records[0].result === 'failed');
     assert.equal(new Set(h.sent().map(c => c.args.at(-1))).size, 1);
+    assert.ok(h.sent().every(c => /^[0-9a-f]{44}$/.test(c.args.at(-1))));
+    assert.equal(h.sent()[0].args[6], '--msg-type');
+    assert.equal(h.sent()[1].args[6], '--markdown', 'card failure falls back to Markdown');
     assert.ok(!(await h.push.status()).records[0].reason!.includes('untrusted'));
+  } finally { await h.close(); }
+});
+test('CLI hashes long record keys to 44 characters and sends decision briefs as interactive cards', async () => {
+  const h = await setup(); try {
+    h.push.putSettings({ enabled: true, baseUrl: 'https://example.invalid' });
+    const longKey = `decision:${'x'.repeat(120)}`;
+    const record = h.push.sendDecisionBrief(longKey, '是否合并', '**是否合并**\n1. 合并（推荐）\n2. 暂缓', null)!;
+    await wait(() => h.sent().length === 1);
+    await wait(() => record.result === 'sent');
+    const call = h.sent()[0];
+    assert.equal(call.args[6], '--msg-type'); assert.equal(call.args[7], 'interactive');
+    const key = call.args.at(-1);
+    assert.match(key, /^[0-9a-f]{44}$/);
+    assert.ok(!call.args.includes(longKey));
+    const card = JSON.parse(call.input);
+    assert.equal(card.schema, '2.0');
+    assert.ok(call.input.includes('决策简报'));
+    assert.ok(!call.input.includes('"tag":"form"'));
+  } finally { await h.close(); }
+});
+test('CLI completion cards omit the reply-to-continue hint because CLI has no inbound listener', async () => {
+  const h = await setup(); try {
+    h.push.putSettings({
+      enabled: true,
+      baseUrl: 'https://example.invalid',
+      done: 'always',
+      doneDelaySeconds: 0,
+      quietHours: { enabled: false, start: '00:00', end: '00:00', timeZone: 'Asia/Shanghai' },
+    });
+    h.emit('turn.started', {}, 'done-cli');
+    h.store.updateThread(h.thread.id, { unread: true });
+    h.emit('turn.done', {}, 'done-cli');
+    await wait(() => h.sent().length === 1);
+    await wait(async () => (await h.push.status()).records.some(record => record.kind === 'done' && record.result === 'sent'));
+    const call = h.sent()[0];
+    assert.equal(call.args[6], '--msg-type'); assert.equal(call.args[7], 'interactive');
+    const card = JSON.parse(call.input);
+    assert.equal(card.header.template, 'green');
+    assert.ok(!call.input.includes('直接回复这张卡'), 'CLI users must not be told to reply when no WebSocket listener exists');
   } finally { await h.close(); }
 });
 test('missing CLI and unavailable bot are explicit and never send; restart never replays history', async () => {

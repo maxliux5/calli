@@ -854,6 +854,12 @@ export class ThreadManager {
       continueFromSource?: boolean;
       forkKind?: ForkKind | null;
       forkTag?: string | null;
+      /** Mark the forked child as actively supervised by the topic root (dispatched sub-task). */
+      supervised?: boolean;
+      /** Preferred branch name or task text; sanitized into `calli/<slug>`. */
+      branchName?: string;
+      /** Title hint for the branch when no explicit branch name or tag yields a slug. */
+      title?: string;
       firstMessage?: string;
       images?: unknown[];
       references?: string[];

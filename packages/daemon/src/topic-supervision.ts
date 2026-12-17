@@ -527,7 +527,7 @@ export class TopicSupervision {
       this.armFallback(requestId, root.id, threadId, kind, String(event.data.title ?? ''));
       return true;
     }
-    if (kind === 'failure' || kind === 'notice' || kind === 'confirmation' || kind === 'scheduled') {
+    if (kind === 'failure' || kind === 'notice' || kind === 'confirmation' || kind === 'scheduled' || kind === 'done') {
       return true;
     }
     return false;
@@ -760,6 +760,11 @@ export class TopicSupervision {
 
   private watches(): Record<string, TopicWatchRecord> {
     return this.store.hubSetting<Record<string, TopicWatchRecord>>(WATCHES_KEY, {});
+  }
+
+  /** True when `threadId` is a supervised child branch muted in favor of consolidated topic-root reporting. */
+  isSupervisedBranch(threadId: string): boolean {
+    return this.isMutedChild(threadId);
   }
 
   private saveWatches(watches: Record<string, TopicWatchRecord>): void {
@@ -1293,6 +1298,8 @@ export class TopicSupervision {
         lightweight: true,
         forkKind: 'fork',
         forkTag: tag,
+        supervised: true,
+        ...(branchName ? { branchName } : {}),
         agent: agent!,
         ...(forkModel !== undefined ? { model: forkModel } : {}),
         ...(forkEffort !== undefined ? { effort: forkEffort } : {}),
@@ -1541,6 +1548,8 @@ export class TopicSupervision {
         continueFromSource: true,
         forkKind: 'handoff',
         forkTag: tag,
+        supervised: true,
+        ...(branchName ? { branchName } : {}),
         ...(agent ? { agent } : {}),
         ...(forkModel !== undefined ? { model: forkModel } : {}),
         ...(forkEffort !== undefined ? { effort: forkEffort } : {}),

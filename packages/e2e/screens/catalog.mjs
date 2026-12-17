@@ -101,6 +101,7 @@ export const SCREENS = [
     desktopSkip: true, // the desktop list is already in the thread screen
   },
   { id: 'settings', name: '设置', hash: () => '#/settings', ready: '.settings-page' },
+  { id: 'settings-push', name: '推送通知设置', hash: () => '#/settings/push', ready: '.push-card' },
   { id: 'settings-dispatch', name: '任务派发设置', hash: () => '#/settings/dispatch', ready: '.dispatch-settings-block' },
   { id: 'agents', name: '智能体', hash: () => '#/agents', ready: '.main' },
   { id: 'activity', name: '活动', hash: () => '#/activity', ready: '.main' },

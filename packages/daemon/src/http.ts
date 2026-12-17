@@ -471,6 +471,15 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (path === '/api/push/settings' && method === 'PUT') return sendJson(res, 200, deps.push.putSettings(await readJson(req)));
       if (path === '/api/push/status' && method === 'GET') return sendJson(res, 200, await deps.push.status(url.searchParams.get('summary') === 'true'));
       if (path === '/api/push/test' && method === 'POST') return sendJson(res, 202, deps.push.test());
+      if (path === '/api/push/register' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 200, await deps.push.startRegister(typeof body.domain === 'string' ? body.domain : undefined));
+      }
+      if (path === '/api/push/register' && method === 'DELETE') return sendJson(res, 200, deps.push.cancelRegister());
+      if (path === '/api/push/credentials' && method === 'PUT') return sendJson(res, 200, await deps.push.saveCredentials(await readJson(req)));
+      if (path === '/api/push/credentials' && method === 'DELETE') return sendJson(res, 200, deps.push.clearCredentials());
+      if (path === '/api/push/pair' && method === 'POST') return sendJson(res, 200, deps.push.startPairing());
+      if (path === '/api/push/owner' && method === 'DELETE') return sendJson(res, 200, deps.push.unpair());
     }
 
     if (path.startsWith('/api/feishu/')) {
@@ -1678,6 +1687,9 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(body?.continueFromSource === true ? { continueFromSource: true } : {}),
             ...(body?.forkKind === 'fork' || body?.forkKind === 'handoff' || body?.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
             ...(typeof body?.forkTag === 'string' ? { forkTag: body.forkTag } : {}),
+            ...(body?.supervised === true ? { supervised: true } : {}),
+            ...(typeof body?.branchName === 'string' ? { branchName: body.branchName } : {}),
+            ...(typeof body?.title === 'string' ? { title: body.title } : {}),
             ...(typeof body?.firstMessage === 'string' ? { firstMessage: body.firstMessage } : {}),
             ...(Array.isArray(body?.images) && body.images.length ? { images: body.images } : {}),
             ...(Array.isArray(body?.references) && body.references.length ? { references: body.references } : {}),

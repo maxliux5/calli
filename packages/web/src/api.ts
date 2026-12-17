@@ -698,9 +698,55 @@ export interface TodoNote { text: string; updatedAt: string | null; threadId: st
 export interface PetStatus { id: string; commit: string; installed: boolean; installing: boolean; error: string | null; clips: Record<string, number>; frameMs: number }
 export interface TodoSummaryStatus { threadId: string | null; running: boolean; days: number | null; startedAt: string | null }
 export interface Wish { id: string; threadId: string; text: string; createdAt: string }
-export interface PushSettings { enabled: boolean; recipient: string; baseUrl: string; waiting: boolean; failure: boolean; notice: boolean; scheduled: boolean }
+export type PushTransport = 'native' | 'cli';
+export type DonePushMode = 'off' | 'long' | 'always';
+export interface PushQuietHours { enabled: boolean; start: string; end: string; timeZone: string }
+export interface PushSettings {
+  enabled: boolean;
+  recipient: string;
+  baseUrl: string;
+  waiting: boolean;
+  failure: boolean;
+  notice: boolean;
+  scheduled: boolean;
+  transport?: PushTransport;
+  appId?: string;
+  domain?: string;
+  done?: DonePushMode;
+  longTurnSeconds?: number;
+  doneDelaySeconds?: number;
+  nudgeMinutes?: number;
+  quietHours?: PushQuietHours;
+  privacyMode?: boolean;
+}
 export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
-export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; records: PushRecord[]; dropped: number }
+export interface NativePushStatus {
+  configured: boolean;
+  hasSecret: boolean;
+  appId: string;
+  domain: string;
+  botName: string;
+  connected: boolean;
+  error: string | null;
+  lastEventAt: string | null;
+  paired: boolean;
+  register: { state: 'idle' | 'waiting' | 'done' | 'failed'; url: string | null; reason: string | null };
+  pairing: { code: string; expiresAt: string } | null;
+  configureNote: string | null;
+  consoleUrl: string;
+}
+export interface PushStatus {
+  cli: boolean;
+  botReady: boolean;
+  recipient: string;
+  reason: string | null;
+  records: PushRecord[];
+  dropped: number;
+  transport?: PushTransport;
+  native?: NativePushStatus;
+  openCards?: number;
+  inQuietHours?: boolean;
+}
 export interface FeishuSettings { enabled: boolean; agent: string; cwd: string; owner: string; echoWeb: boolean }
 export type FeishuRealtime = 'off' | 'connecting' | 'live' | 'console-off' | 'busy-elsewhere' | 'unavailable' | 'error';
 export interface FeishuRecord { key: string; at: string; direction: 'in' | 'out'; threadId: string | null; title: string; result: 'received' | 'sent' | 'failed' | 'dropped'; reason: string | null }
@@ -1492,6 +1538,12 @@ export class Api {
   savePushSettings(value: PushSettings): Promise<PushSettings> { return this.request('PUT', '/api/push/settings', value); }
   pushStatus(full = false): Promise<PushStatus> { return this.request('GET', `/api/push/status${full ? '' : '?summary=true'}`); }
   testPush(): Promise<PushRecord> { return this.request('POST', '/api/push/test', {}); }
+  startPushRegister(domain?: string): Promise<NativePushStatus> { return this.request('POST', '/api/push/register', domain ? { domain } : {}); }
+  cancelPushRegister(): Promise<NativePushStatus> { return this.request('DELETE', '/api/push/register'); }
+  savePushCredentials(input: { appId: string; appSecret?: string; domain?: string }): Promise<NativePushStatus> { return this.request('PUT', '/api/push/credentials', input); }
+  clearPushCredentials(): Promise<NativePushStatus> { return this.request('DELETE', '/api/push/credentials'); }
+  startPushPairing(): Promise<NativePushStatus> { return this.request('POST', '/api/push/pair', {}); }
+  unpairPush(): Promise<NativePushStatus> { return this.request('DELETE', '/api/push/owner'); }
   feishuSettings(): Promise<FeishuSettings> { return this.request('GET', '/api/feishu/settings'); }
   saveFeishuSettings(value: FeishuSettings): Promise<FeishuSettings> { return this.request('PUT', '/api/feishu/settings', value); }
   feishuStatus(full = false): Promise<FeishuStatus> { return this.request('GET', `/api/feishu/status${full ? '' : '?summary=true'}`); }
@@ -2013,6 +2065,9 @@ export class Api {
       continueFromSource?: boolean;
       forkKind?: 'fork' | 'handoff' | 'ask' | null;
       forkTag?: string | null;
+      supervised?: boolean;
+      branchName?: string;
+      title?: string;
       firstMessage?: string;
       images?: OutgoingImage[];
       references?: string[];
@@ -2030,6 +2085,9 @@ export class Api {
       ...(opts.continueFromSource ? { continueFromSource: true } : {}),
       ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
       ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
+      ...(opts.supervised ? { supervised: true } : {}),
+      ...(typeof opts.branchName === 'string' && opts.branchName.trim() ? { branchName: opts.branchName.trim() } : {}),
+      ...(typeof opts.title === 'string' && opts.title.trim() ? { title: opts.title.trim() } : {}),
       ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
       ...(opts.images?.length ? { images: opts.images } : {}),
       ...(opts.references?.length ? { references: opts.references } : {}),

@@ -570,6 +570,7 @@ function snippetAround(text: string, terms: string[]): string {
 }
 
 export class Store {
+  readonly dataDir: string;
   /** Shared with the services the store hosts (telemetry) and the machine's own metering. */
   readonly db: DatabaseSync;
   readonly telemetry: Telemetry;
@@ -581,6 +582,7 @@ export class Store {
   readonly messageEdits: MessageEdits;
 
   constructor(dataDir: string) {
+    this.dataDir = dataDir;
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, 'hub.db'));
     this.db.exec('PRAGMA journal_mode = WAL;');
@@ -1223,6 +1225,8 @@ export class Store {
         | 'forkGroup'
         | 'forkKind'
         | 'forkTag'
+        | 'supervised'
+        | 'worktree'
       >
     >,
     /**
@@ -1259,6 +1263,8 @@ export class Store {
         next.forkGroup ?? null,
         next.forkKind ?? null,
         next.forkTag ?? null,
+        next.supervised ? 1 : 0,
+        next.worktree ? JSON.stringify(next.worktree) : null,
         id,
       );
   }
