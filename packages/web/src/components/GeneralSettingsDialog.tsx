@@ -30,7 +30,7 @@ export function GeneralSettingsDialog({ api, onSave, onClose }: {
     if (!value || saving) return;
     const before = value;
     const next = { ...value, ...patch };
-    if (next.startupPage === value.startupPage && next.autoArchiveDays === value.autoArchiveDays) return;
+    if (next.startupPage === value.startupPage && next.autoArchiveDays === value.autoArchiveDays && next.autoDoneDays === value.autoDoneDays) return;
     // One write at a time keeps the shown choice aligned with the daemon's saved value.
     setValue(next); setSaving(true); setError('');
     void api.saveGeneralSettings(next).then(saved => { setValue(saved); onSave(saved); })
@@ -38,6 +38,8 @@ export function GeneralSettingsDialog({ api, onSave, onClose }: {
   };
   const archiveOptions: GeneralSettings['autoArchiveDays'][] = [null, 1, 3, 7, 15, 30];
   const archiveLabel = (days: GeneralSettings['autoArchiveDays']) => days === null ? t('general.autoArchiveNever') : t('general.autoArchiveDays', days);
+  const doneOptions: GeneralSettings['autoDoneDays'][] = [null, 1, 3, 5, 7, 14, 30];
+  const doneLabel = (days: GeneralSettings['autoDoneDays']) => days === null ? t('general.autoDoneNever') : t('general.autoDoneDays', days);
 
   return <SettingsSection title={t('general.title')} className="general-settings">
         {!value && !error && <p role="status">{t('common.loading')}</p>}
@@ -67,6 +69,19 @@ export function GeneralSettingsDialog({ api, onSave, onClose }: {
               </button>)}
             </Popover>
           </div>
+          <div className="personal-setting-line general-setting-line">
+            <span>{t('general.autoDone')}</span>
+            <Popover label={t('general.autoDone')} triggerLabel={t('general.autoDone')} placement="below" align="end"
+              triggerClassName="context-btn general-select" panelClassName="general-startup-menu" disabled={saving}
+              trigger={<>{doneLabel(value.autoDoneDays)}<IconChevron size={12} open /></>}>
+              {close => doneOptions.map(autoDoneDays => <button key={autoDoneDays ?? 'never'} type="button" className="pop-item compact"
+                role="menuitemradio" aria-checked={value.autoDoneDays === autoDoneDays} onClick={() => { close(); save({ autoDoneDays }); }}>
+                <span className="pop-item-label">{doneLabel(autoDoneDays)}</span>
+                <span className="pop-item-check">{value.autoDoneDays === autoDoneDays && <IconCheck size={14} />}</span>
+              </button>)}
+            </Popover>
+          </div>
+          <p className="panel-hint general-hint">{t('general.autoDoneHint')}</p>
           <div className="personal-setting-line general-setting-line">
             <span>{t('quickSwitch.handle')}</span>
             <Popover label={t('quickSwitch.handle')} triggerLabel={t('quickSwitch.handle')} placement="below" align="end"

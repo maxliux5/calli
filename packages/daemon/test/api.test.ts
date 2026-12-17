@@ -153,18 +153,19 @@ test('general settings default to a new thread and persist across clients and st
   const path = '/api/general-settings';
   assert.equal((await api(path, {}, false)).status, 401);
   assert.equal((await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'recent-thread' }) }, false)).status, 401);
-  assert.deepEqual(await (await api(path)).json(), { startupPage: 'new-thread', autoArchiveDays: null });
-  for (const value of [null, {}, { startupPage: 'unknown', autoArchiveDays: null }, { startupPage: true, autoArchiveDays: null }, { startupPage: 'new-thread', autoArchiveDays: 2 }, { startupPage: 'new-thread', autoArchiveDays: '7' }]) {
+  assert.deepEqual(await (await api(path)).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoDoneDays: 5 });
+  for (const value of [null, {}, { startupPage: 'unknown', autoArchiveDays: null }, { startupPage: true, autoArchiveDays: null }, { startupPage: 'new-thread', autoArchiveDays: 2 }, { startupPage: 'new-thread', autoArchiveDays: '7' }, { startupPage: 'new-thread', autoDoneDays: 2 }, { startupPage: 'new-thread', autoDoneDays: '5' }]) {
     assert.equal((await api(path, { method: 'PUT', body: JSON.stringify(value) })).status, 400);
   }
   const saved = await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'recent-thread', autoArchiveDays: 7 }) });
   assert.equal(saved.status, 200);
-  assert.deepEqual(await saved.json(), { startupPage: 'recent-thread', autoArchiveDays: 7 });
-  assert.deepEqual(await (await api(path)).json(), { startupPage: 'recent-thread', autoArchiveDays: 7 });
+  assert.deepEqual(await saved.json(), { startupPage: 'recent-thread', autoArchiveDays: 7, autoDoneDays: 5 });
+  assert.deepEqual(await (await api(path)).json(), { startupPage: 'recent-thread', autoArchiveDays: 7, autoDoneDays: 5 });
   const reopened = new Store(dataDir);
-  try { assert.deepEqual(reopened.hubSetting('general.settings', null), { startupPage: 'recent-thread', autoArchiveDays: 7 }); }
+  try { assert.deepEqual(reopened.hubSetting('general.settings', null), { startupPage: 'recent-thread', autoArchiveDays: 7, autoDoneDays: 5 }); }
   finally { reopened.close(); }
-  assert.deepEqual(await (await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoArchiveDays: null }) })).json(), { startupPage: 'new-thread', autoArchiveDays: null });
+  assert.deepEqual(await (await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoArchiveDays: null, autoDoneDays: null }) })).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoDoneDays: null });
+  assert.deepEqual(await (await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoArchiveDays: null, autoDoneDays: 5 }) })).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoDoneDays: 5 });
 });
 
 test('model preferences persist by instance and model; reads never discard unavailable choices', async () => {

@@ -9,11 +9,14 @@ export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile,
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
+export type AutoDoneDays = 1 | 3 | 5 | 7 | 14 | 30 | null;
 export interface GeneralSettings {
   /** Shared startup preference stored by the daemon. */
   startupPage: 'new-thread' | 'recent-thread';
   /** Shared automatic archive window. Null means conversations stay in the sidebar. */
   autoArchiveDays: AutoArchiveDays;
+  /** Shared automatic done window. Null means idle conversations stay open. */
+  autoDoneDays: AutoDoneDays;
 }
 import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/src/model-preferences';
 import type { NorthStarDays, NorthStarReport, NorthStarSummary, NorthStarAvailability, NorthStarCoverage } from '../../daemon/src/north-star';

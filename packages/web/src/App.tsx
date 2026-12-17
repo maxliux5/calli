@@ -617,7 +617,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (api.demo || !startupPending.current) return;
     let live = true;
     void api.generalSettings().then(value => { if (live) setStartupSettings(value); })
-      .catch(() => { if (live) setStartupSettings({ startupPage: 'new-thread', autoArchiveDays: null }); });
+      .catch(() => { if (live) setStartupSettings({ startupPage: 'new-thread', autoArchiveDays: null, autoDoneDays: 5 }); });
     return () => { live = false; };
   }, [api]);
   const [coordination, setCoordination] = useState<Coordination | null>(null);

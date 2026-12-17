@@ -56,7 +56,7 @@ test('general startup preference is shared, respects recent activity and explici
       await page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true }).click();
       if (await page.locator('.settings-page').count()) await page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true }).click();
       await dialog.waitFor({ state: 'detached' });
-      assert.deepEqual(await (await api(daemon, '/api/general-settings')).json(), { startupPage: 'recent-thread', autoArchiveDays: 7 });
+      assert.deepEqual(await (await api(daemon, '/api/general-settings')).json(), { startupPage: 'recent-thread', autoArchiveDays: 7, autoDoneDays: 5 });
       await page.reload();
       await page.locator('.topbar-title', { hasText: 'Latest conversation' }).waitFor();
       // An explicit new-thread action is not undone by subsequent list updates.
@@ -84,7 +84,7 @@ test('general startup preference is shared, respects recent activity and explici
     await page.getByRole('menuitemradio', { name: '新会话页面', exact: true }).click();
     await dialog.getByRole('alert').waitFor();
     assert.match(await dialog.getByRole('button', { name: '默认打开页面', exact: true }).innerText(), /最近会话/);
-    assert.deepEqual(await (await api(daemon, '/api/general-settings')).json(), { startupPage: 'recent-thread', autoArchiveDays: 7 });
+    assert.deepEqual(await (await api(daemon, '/api/general-settings')).json(), { startupPage: 'recent-thread', autoArchiveDays: 7, autoDoneDays: 5 });
     await page.unroute('**/api/general-settings');
     await page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true }).click();
       if (await page.locator('.settings-page').count()) await page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true }).click();

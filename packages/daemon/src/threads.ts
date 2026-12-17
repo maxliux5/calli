@@ -137,8 +137,11 @@ const PERMISSION_DEFAULT_KEY = 'permission.default';
 
 /** General preferences are shared by every browser connected to this daemon. */
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
+export type AutoDoneDays = 1 | 3 | 5 | 7 | 14 | 30 | null;
 
 const AUTO_ARCHIVE_DAY_OPTIONS = [1, 3, 7, 15, 30] as const;
+const AUTO_DONE_DAY_OPTIONS = [1, 3, 5, 7, 14, 30] as const;
+const DEFAULT_AUTO_DONE_DAYS: AutoDoneDays = 5;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface GeneralSettings {
@@ -146,16 +149,30 @@ export interface GeneralSettings {
   startupPage: 'new-thread' | 'recent-thread';
   /** Conversations older than this many days are hidden from the sidebar. Null leaves them alone. */
   autoArchiveDays: AutoArchiveDays;
+  /** Idle conversations older than this many days are marked done. Null leaves them open. */
+  autoDoneDays: AutoDoneDays;
 }
 
 function storedAutoArchiveDays(value: unknown): AutoArchiveDays {
   return AUTO_ARCHIVE_DAY_OPTIONS.includes(value as never) ? value as AutoArchiveDays : null;
 }
 
+function storedAutoDoneDays(value: unknown): AutoDoneDays {
+  // Settings written before auto-done existed get the default; an explicit null stays off.
+  if (value === undefined) return DEFAULT_AUTO_DONE_DAYS;
+  return value === null || AUTO_DONE_DAY_OPTIONS.includes(value as never) ? value as AutoDoneDays : null;
+}
+
 function parseAutoArchiveDays(value: unknown): AutoArchiveDays {
   if (value === null) return null;
   if (AUTO_ARCHIVE_DAY_OPTIONS.includes(value as never)) return value as AutoArchiveDays;
   throw new HttpError(400, 'invalid auto archive period');
+}
+
+function parseAutoDoneDays(value: unknown): AutoDoneDays {
+  if (value === null) return null;
+  if (AUTO_DONE_DAY_OPTIONS.includes(value as never)) return value as AutoDoneDays;
+  throw new HttpError(400, 'invalid auto done period');
 }
 
 const DRAFT_MODEL_PREFERENCES_KEY = 'draft.model.preferences';
@@ -1913,6 +1930,7 @@ export class ThreadManager {
     return {
       startupPage: value?.startupPage === 'recent-thread' ? 'recent-thread' : 'new-thread',
       autoArchiveDays: storedAutoArchiveDays(value?.autoArchiveDays),
+      autoDoneDays: storedAutoDoneDays(value?.autoDoneDays),
     };
   }
 
@@ -1931,7 +1949,8 @@ export class ThreadManager {
     const startupPage = raw.startupPage;
     if (startupPage !== 'new-thread' && startupPage !== 'recent-thread') throw new HttpError(400, 'invalid startup page');
     const autoArchiveDays = Object.hasOwn(raw, 'autoArchiveDays') ? parseAutoArchiveDays(raw.autoArchiveDays) : current.autoArchiveDays;
-    const value: GeneralSettings = { startupPage, autoArchiveDays };
+    const autoDoneDays = Object.hasOwn(raw, 'autoDoneDays') ? parseAutoDoneDays(raw.autoDoneDays) : current.autoDoneDays;
+    const value: GeneralSettings = { startupPage, autoArchiveDays, autoDoneDays };
     this.store.saveHubSetting('general.settings', value);
     return value;
   }
@@ -2021,6 +2040,61 @@ export class ThreadManager {
       }
     }
     return archived;
+  }
+
+  /**
+   * Marks stale conversations done without archiving them. Pinned, busy, snoozed, assistant and
+   * supervising threads stay open, as do roots whose children or collaborators are still unfinished.
+   */
+  async autoDoneOldThreads(now = new Date()): Promise<number> {
+    const days = this.generalSettings().autoDoneDays;
+    if (days === null) return 0;
+    const cutoff = now.getTime() - days * DAY_MS;
+    const threads = this.store.listThreads();
+    const routerThreadId = this.personal.router.status().threadId;
+    let marked = 0;
+    for (const thread of threads) {
+      if (thread.doneAt || thread.pinned) continue;
+      const updatedAt = Date.parse(thread.updatedAt);
+      if (!Number.isFinite(updatedAt) || updatedAt >= cutoff) continue;
+      if (thread.status === 'running' || this.running.has(thread.id) || this.startingTurns.has(thread.id)) continue;
+      if ((this.queues.get(thread.id)?.length ?? 0) > 0) continue;
+      if (this.view(thread).waiting) continue;
+      const snoozedUntil = thread.snoozedUntil ? Date.parse(thread.snoozedUntil) : NaN;
+      if (Number.isFinite(snoozedUntil) && snoozedUntil > now.getTime()) continue;
+      if (routerThreadId === thread.id) continue;
+      if (this.topicSupervision.view(thread.id)?.active) continue;
+      if (this.hasUnfinishedDependents(thread, threads)) continue;
+      try {
+        this.store.transaction(() => {
+          // Finishing is not conversation activity: keep updatedAt so archive age still follows it.
+          this.store.setThreadProgress(thread.id, { doneAt: now.toISOString(), report: null });
+          this.store.updateThread(thread.id, { unread: false });
+        });
+        this.emitThreadEvent(thread.id, null, 'thread.updated', {});
+        marked++;
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 409) continue;
+        throw error;
+      }
+    }
+    return marked;
+  }
+
+  /** Whether a topic root still has an open branch, direct fork or collaboration member. */
+  private hasUnfinishedDependents(thread: ThreadRecord, active: ThreadRecord[]): boolean {
+    for (const child of active) {
+      if (child.id === thread.id || child.doneAt) continue;
+      if (child.forkGroup === thread.id || child.forkedFrom === thread.id || child.handover?.sourceId === thread.id) return true;
+    }
+    const team = this.coordination?.familyMembers(thread.id);
+    if (team?.rootId !== thread.id) return false;
+    for (const member of team.members) {
+      if (member.id === thread.id || member.retired) continue;
+      const record = this.store.getThread(member.id);
+      if (!record || (!record.archivedAt && !record.doneAt)) return true;
+    }
+    return false;
   }
 
   /**
