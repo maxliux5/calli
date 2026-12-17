@@ -357,6 +357,13 @@ test('supervision.action, silent supervision channel, and answeredBy stay isomor
         at: '2026-12-04T14:00:04.000Z',
       }),
       add('t1', 'supervision.action', {
+        action: 'accept',
+        targetId: 'child-1',
+        targetTitle: '分支 A',
+        note: '单测全绿',
+        at: '2026-12-04T14:00:04.500Z',
+      }),
+      add('t1', 'supervision.action', {
         action: 'finish',
         visibility: 'silent',
         summary: '已代答分支 A 的缓存选型',

@@ -73,6 +73,8 @@ export interface ThreadRecord {
   forkKind?: ForkKind | null;
   /** Short purpose label for a forked sub-conversation (e.g. "analyze one-pager", "write code"). */
   forkTag?: string | null;
+  /** True when this child branch is actively supervised by its topic root (dispatched or explicitly adopted). */
+  supervised?: boolean;
   /** Read-only legacy handover metadata kept for older DB rows before migration. */
   handover?: { sourceId: string; title?: string; agent?: string; detached?: boolean } | null;
   /** Set when the thread runs in a git worktree the hub made for it, or shares one with the thread it was forked from. */
@@ -473,6 +475,7 @@ interface ThreadRow {
   fork_group: string | null;
   fork_kind: string | null;
   fork_tag: string | null;
+  supervised: number;
   handover: string | null;
   handback: string | null;
   worktree: string | null;
@@ -517,6 +520,7 @@ const toThread = (r: ThreadRow): ThreadRecord => ({
   forkGroup: r.fork_group ?? null,
   forkKind: (r.fork_kind === 'fork' || r.fork_kind === 'handoff' || r.fork_kind === 'ask') ? r.fork_kind : null,
   forkTag: r.fork_tag ?? null,
+  supervised: r.supervised === 1,
   handover: r.handover ? JSON.parse(r.handover) : null,
   worktree: r.worktree ? (JSON.parse(r.worktree) as ThreadWorktree) : null,
   unread: r.unread === 1,
@@ -660,6 +664,7 @@ export class Store {
     if (!cols.some((c) => c.name === 'fork_group')) this.db.exec('ALTER TABLE threads ADD COLUMN fork_group TEXT');
     if (!cols.some((c) => c.name === 'fork_kind')) this.db.exec('ALTER TABLE threads ADD COLUMN fork_kind TEXT');
     if (!cols.some((c) => c.name === 'fork_tag')) this.db.exec('ALTER TABLE threads ADD COLUMN fork_tag TEXT');
+    if (!cols.some((c) => c.name === 'supervised')) this.db.exec('ALTER TABLE threads ADD COLUMN supervised INTEGER NOT NULL DEFAULT 0');
     // Migration: the git worktree a forked thread stands in, as JSON.
     if (!cols.some((c) => c.name === 'worktree')) this.db.exec('ALTER TABLE threads ADD COLUMN worktree TEXT');
     // Migration: unread marker.
@@ -1084,6 +1089,7 @@ export class Store {
       forkGroup?: string | null;
       forkKind?: ForkKind | null;
       forkTag?: string | null;
+      supervised?: boolean;
       worktree?: ThreadWorktree | null;
       sectionId?: string | null;
       schedule?: { id: string; name: string } | null;
@@ -1092,7 +1098,7 @@ export class Store {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        'INSERT INTO threads (id, agent, cwd, title, status, pinned, permission_mode, model, effort, forked_from, fork_group, fork_kind, fork_tag, worktree, section_id, created_at, updated_at, handover, schedule, work_mode, speed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO threads (id, agent, cwd, title, status, pinned, permission_mode, model, effort, forked_from, fork_group, fork_kind, fork_tag, supervised, worktree, section_id, created_at, updated_at, handover, schedule, work_mode, speed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
         t.id,
@@ -1108,6 +1114,7 @@ export class Store {
         t.forkGroup ?? null,
         t.forkKind ?? null,
         t.forkTag ?? null,
+        t.supervised ? 1 : 0,
         t.worktree ? JSON.stringify(t.worktree) : null,
         t.sectionId ?? null,
         now,
@@ -1216,6 +1223,7 @@ export class Store {
         | 'forkGroup'
         | 'forkKind'
         | 'forkTag'
+        | 'supervised'
       >
     >,
     /**
@@ -1229,7 +1237,7 @@ export class Store {
     const next = { ...current, ...patch, updatedAt: opts.touch ? new Date().toISOString() : current.updatedAt };
     this.db
       .prepare(
-        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ? WHERE id = ?',
+        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ?, supervised = ? WHERE id = ?',
       )
       .run(
         next.title,
@@ -1252,6 +1260,7 @@ export class Store {
         next.forkGroup ?? null,
         next.forkKind ?? null,
         next.forkTag ?? null,
+        next.supervised ? 1 : 0,
         id,
       );
   }

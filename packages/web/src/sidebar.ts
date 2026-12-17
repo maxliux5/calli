@@ -298,10 +298,20 @@ export function teamMembersByRoot(threads: Thread[]): Map<string, Thread[]> {
   return byLead;
 }
 
+/** True when a child branch is supervised by an active topic root and muted in favor of root summaries. */
+export function isMutedSupervisedChild(
+  t: Pick<Thread, 'id' | 'forkGroup' | 'supervised'>,
+  rootIds?: ReadonlySet<string>,
+): boolean {
+  if (!t.supervised || !t.forkGroup || t.forkGroup === t.id) return false;
+  return rootIds ? rootIds.has(t.forkGroup) : true;
+}
+
 /** Whether a fork branch should auto-open and peek in activity/merged views. */
 export function isHotFork(thread: Thread, selectedId: string | null): boolean {
   if (thread.id === selectedId) return true;
   if (thread.doneAt) return false;
+  if (thread.supervised) return thread.status === 'running' || isWait(threadAttention(thread, selectedId));
   return threadUrgency(thread, selectedId) !== null;
 }
 
@@ -374,15 +384,18 @@ export function sidebarAttentionCount(
 
 /**
  * Non-done children that count toward a parent topic's priority and activity timestamp:
- * every undone fork/handoff/side-chat branch, plus collaboration members that are waiting on the user.
+ * every undone manual fork/handoff/side-chat branch, running supervised child branches (muted for
+ * attention badges), plus collaboration members that are waiting on the user.
  */
-function bubblingChildren(rootId: string, selectedId: string | null, children?: ActivityChildren): { forks: Thread[]; waitingMembers: Thread[] } {
-  const forks = (children?.forks?.get(rootId) ?? [])
+function bubblingChildren(rootId: string, selectedId: string | null, children?: ActivityChildren): { forks: Thread[]; supervisedForks: Thread[]; waitingMembers: Thread[] } {
+  const allForks = (children?.forks?.get(rootId) ?? [])
     .map((item) => item.thread)
     .filter((t) => !t.doneAt);
+  const forks = allForks.filter((t) => !t.supervised);
+  const supervisedForks = allForks.filter((t) => t.supervised === true);
   const waitingMembers = (children?.members?.get(rootId) ?? [])
     .filter((m) => !m.doneAt && isWait(threadAttention(m, selectedId)));
-  return { forks, waitingMembers };
+  return { forks, supervisedForks, waitingMembers };
 }
 
 function matchesWithChildren(thread: Thread, query: string, children?: ActivityChildren): boolean {
@@ -413,7 +426,7 @@ export function buildActivity(
 
   const meta = new Map<string, { urgent: number | null; activityAt: string }>();
   for (const t of visible) {
-    const { forks, waitingMembers } = bubblingChildren(t.id, selectedId, children);
+    const { forks, supervisedForks, waitingMembers } = bubblingChildren(t.id, selectedId, children);
     const urgents: number[] = [];
     if (!t.doneAt) {
       const own = threadUrgency(t, selectedId);
@@ -424,6 +437,13 @@ export function buildActivity(
       const u = threadUrgency(f, selectedId);
       if (u !== null) urgents.push(u);
       if (f.updatedAt > activityAt) activityAt = f.updatedAt;
+    }
+    // Supervised child branches stay muted for attention badges; only active execution keeps the topic live at top.
+    for (const f of supervisedForks) {
+      if (f.status === 'running') {
+        urgents.push(2);
+        if (f.updatedAt > activityAt) activityAt = f.updatedAt;
+      }
     }
     for (const m of waitingMembers) {
       urgents.push(0);

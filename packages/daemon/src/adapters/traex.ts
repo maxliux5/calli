@@ -37,10 +37,19 @@ const TRAEX_MODE_IDS: Record<PermissionMode, readonly string[]> = {
 
 /** Effort levels TRAE CLI accepts through the `reasoning_effort` config option. */
 const TRAEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
+const MAX_VARIANT_PREFIX = 'trae:max:';
+const windowSize = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 2 });
+
+function traexModel(id: string) {
+  return id.startsWith(MAX_VARIANT_PREFIX)
+    ? { model: id.slice(MAX_VARIANT_PREFIX.length), modelBackendVariant: 'max' }
+    : { model: id };
+}
 
 interface TraexModelStatus {
   name: string;
   configName?: string;
+  maxWindow?: number;
   loadPercent?: number;
   quota?: QuotaWindow;
 }
@@ -53,6 +62,8 @@ export function parseTraexModelStatus(stdout: string): TraexModelStatus[] {
   return input.flatMap((row) => {
     if (!row || typeof row.name !== 'string' || !row.name) return [];
     const meta = row._meta?.trae;
+    const maxWindow = meta?.supportsMaxMode === true && finite(meta.contextWindow) && meta.contextWindow > 0
+      && finite(meta.maxContextWindow) && meta.maxContextWindow > meta.contextWindow ? meta.maxContextWindow : undefined;
     const load = meta?.load?.percent;
     const weekly = meta?.weeklyQuota;
     let quota: QuotaWindow | undefined;
@@ -67,6 +78,7 @@ export function parseTraexModelStatus(stdout: string): TraexModelStatus[] {
       }
     }
     return [{ name: row.name, ...(typeof row.config_name === 'string' ? { configName: row.config_name } : {}),
+      ...(maxWindow !== undefined ? { maxWindow } : {}),
       ...(finite(load) && load >= 0 ? { loadPercent: load } : {}), ...(quota ? { quota } : {}) }];
   });
 }
@@ -152,7 +164,7 @@ export class TraexAcpAdapter extends AcpAdapter {
     // Inline image bytes remain readable and do not leave an invalid CDN reference in history.
     // The copy-in staging folder of importSession follows CODEX_HOME; point it at TRAE's own home.
     this.execution = new CodexAppServerAdapter([...this.cli, 'app-server'],
-      env.CALLI_TRAEX_HOME ? { ...env, CODEX_HOME: env.CALLI_TRAEX_HOME } : env, 'TRAE CLI', true);
+      env.CALLI_TRAEX_HOME ? { ...env, CODEX_HOME: env.CALLI_TRAEX_HOME } : env, 'TRAE CLI', true, traexModel);
   }
 
   override diagnose() { return cliDiagnostic(this.cli, this.env, 'app-server / ACP 1'); }
@@ -185,7 +197,7 @@ export class TraexAcpAdapter extends AcpAdapter {
 
   override async models(refresh = false): Promise<ModelOption[]> {
     const [models, status, executionModels] = await Promise.all([super.models(refresh), this.readModelStatus().catch(() => []), this.execution.models(refresh).catch(() => [])]);
-    return models.map((model) => {
+    return models.flatMap((model) => {
       const execution = model.id === 'default' ? executionModels.find(m => m.isDefault) : executionModels.find(m => m.id === model.id);
       if (execution?.speeds?.length) model = { ...model, speeds: execution.speeds };
       // The ACP default is an alias. Match its concrete app-server model or descriptive target,
@@ -198,7 +210,10 @@ export class TraexAcpAdapter extends AcpAdapter {
       const hints: string[] = [];
       if (live.loadPercent !== undefined) hints.push(`模型负载 ${live.loadPercent}%`);
       if (live.quota) hints.push(`每周额度剩余 ${100 - live.quota.usedPercent}%`);
-      return { ...model, ...load, description: [...hints, model.description].filter(Boolean).join(' · ') || undefined };
+      const standard = { ...model, ...load, description: [...hints, model.description].filter(Boolean).join(' · ') || undefined };
+      if (!live.maxWindow) return standard;
+      return [standard, { ...model, id: MAX_VARIANT_PREFIX + model.id, isDefault: false,
+        label: `${model.label} Max · ${windowSize.format(live.maxWindow)}` }];
     });
   }
 

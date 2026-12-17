@@ -280,6 +280,7 @@ export class ContextReferences {
     if (input.op === 'related') return this.manager.topicSupervision.enrichRelated(owner, this.related(owner, chain));
     if (input.op === 'related.answer') return this.manager.topicSupervision.answer(owner, input);
     if (input.op === 'related.say') return this.manager.topicSupervision.say(owner, input);
+    if (input.op === 'related.accept') return this.manager.topicSupervision.accept(owner, input);
     if (input.op === 'related.spawn') return this.manager.topicSupervision.spawn(owner, input, signal);
     if (input.op === 'related.takeover') return this.manager.topicSupervision.takeover(owner, input);
     if (input.op === 'related.stop') return this.manager.topicSupervision.stop(owner, input);

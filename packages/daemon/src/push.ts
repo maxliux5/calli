@@ -36,6 +36,7 @@ export class PushService {
   private readonly off: () => void;
   private readonly waits = new Map<string, Set<string>>();
   private readonly notices = new Map<string, number>();
+  private readonly sentKeys = new Set<string>();
   private hourly: number[] = [];
   private readonly records: PushRecord[] = [];
   private readonly queue: Item[] = [];
@@ -46,6 +47,7 @@ export class PushService {
   constructor(private readonly store: Store, private readonly manager: ThreadManager,
     private readonly options: { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; now?: () => number } = {}) {
     this.off = manager.subscribe(e => this.onEvent(e));
+    manager.topicSupervision.attachPush(this);
   }
   private now() { return this.options.now?.() ?? Date.now(); }
   private settings(): PushSettings { return this.store.hubSetting('push', defaults); }
@@ -167,14 +169,73 @@ export class PushService {
     return record;
   }
 
+  /** Sends ONE consolidated push from a topic root after supervising/summarizing its muted child branches. */
+  sendTopicSupervision(input: {
+    key: string;
+    threadId: string;
+    kind: 'summary' | 'needs_user' | 'fallback';
+    summary: string;
+  }): PushRecord | null {
+    if (this.stopped) return null;
+    const settings = this.settings();
+    if (!settings.enabled) return null;
+    if (input.kind === 'fallback' && !settings.waiting) return null;
+    if (input.kind === 'needs_user' && !settings.waiting && !settings.notice) return null;
+    if (input.kind === 'summary' && !settings.notice) return null;
+    const now = this.now();
+    const thread = this.store.getThread(input.threadId);
+    if (thread?.snoozedUntil && Date.parse(thread.snoozedUntil) > now) return null;
+    if (this.sentKeys.has(input.key)) return null;
+    this.sentKeys.add(input.key);
+    if (this.sentKeys.size > 500) {
+      const oldest = this.sentKeys.values().next().value;
+      if (oldest !== undefined) this.sentKeys.delete(oldest);
+    }
+    const recordKind: PushKind = input.kind === 'summary' ? 'notice' : 'confirmation';
+    const record: PushRecord = {
+      key: input.key,
+      at: new Date(now).toISOString(),
+      kind: recordKind,
+      threadId: input.threadId,
+      title: thread?.title ?? 'Calli',
+      result: 'queued',
+      reason: null,
+    };
+    this.records.unshift(record);
+    this.records.splice(20);
+    this.hourly = this.hourly.filter(t => now - t < 3600000);
+    if (this.hourly.length >= 30) {
+      record.result = 'dropped';
+      record.reason = 'hourly_rate_limit';
+      this.dropped++;
+      console.warn('[push] hourly_rate_limit');
+      return record;
+    }
+    this.hourly.push(now);
+    const time = new Date(now).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    const label = input.kind === 'summary' ? '督办完成' : '督办待你处理';
+    const clipped = [...input.summary.trim()].slice(0, 500).join('');
+    const body = [
+      `[Calli] ${label} · ${record.title}`,
+      `${thread?.agent ?? 'Calli'} · ${time}`,
+      ...(clipped ? [clipped] : []),
+      ...(settings.baseUrl ? [`打开：${settings.baseUrl}/#/thread/${encodeURIComponent(input.threadId)}`] : []),
+    ].join('\n');
+    this.queue.push({ record, body, settings });
+    void this.drain();
+    return record;
+  }
+
   private onEvent(ev: StoredEvent) {
     if (!ev.threadId || this.stopped) return;
     const end = turnOutcome(ev);
     if (end || ev.type === 'turn.started') this.waits.delete(ev.threadId);
+    if (end) this.manager.topicSupervision.clearThreadFallbackTimers(ev.threadId);
     if (ev.type === 'approval.resolved' || ev.type === 'input.resolved') {
       const resolvedId = String(ev.data.approvalId ?? ev.data.inputId);
       this.waits.get(ev.threadId)?.delete(resolvedId);
       this.manager.personal.supervision.clearFallbackTimer(resolvedId);
+      this.manager.topicSupervision.clearFallbackTimer(resolvedId);
       return;
     }
     if (!end && !['approval.request', 'input.request', 'agent.notice'].includes(ev.type)) return;
@@ -195,10 +256,13 @@ export class PushService {
       const already = pending.size > 0;
       pending.add(String(ev.data.approvalId ?? ev.data.inputId));
       this.waits.set(ev.threadId, pending);
-      if (already || !settings.waiting) return;
+      if (!settings.waiting) return;
       // Approval requests are broadcast before the manager installs its pending approval.
       const attention = attentionOf({ waiting: true, waitingReason: ev.type === 'approval.request' ? 'approval' : ev.data.kind === 'plan' ? 'plan' : 'question', unread: false, status: 'running' });
       kind = attention!.kind as 'approval' | 'question' | 'plan';
+      // Check supervised child muting before per-thread dedupe so every pending child request arms its own fallback.
+      if (this.manager.topicSupervision.shouldMuteRawPush(ev.threadId, kind, ev)) return;
+      if (already) return;
     } else if (end?.outcome === 'error' && settings.failure && origin.initiator !== 'coordination') kind = 'failure';
     else if (!proactive && end?.outcome === 'ok' && started?.data.review !== true && ev.data.quiet !== true && settings.scheduled && origin.initiator === 'schedule') kind = 'scheduled';
     else if (ev.type === 'agent.notice' && settings.notice && !proactive) kind = ev.data.confirmation ? 'confirmation' : 'notice';
@@ -207,8 +271,12 @@ export class PushService {
       const snoozed = this.store.getThread(ev.threadId)?.snoozedUntil;
       if (snoozed && Date.parse(snoozed) > this.now()) return;
     }
+    if (kind && this.manager.topicSupervision.shouldMuteRawPush(ev.threadId, kind, ev)) return;
     if (kind && this.manager.personal.supervision.shouldDeferRawPush(ev.threadId, kind, ev)) return;
-    if (kind) this.enqueue(kind, ev.threadId, `${ev.threadId}:${ev.seq}`, (kind === 'notice' || kind === 'confirmation') ? String(ev.data.text ?? '') : undefined);
+    if (kind) {
+      if (ev.type === 'agent.notice') this.manager.topicSupervision.noteSupervisorPushed(ev.threadId, ev.turnId);
+      this.enqueue(kind, ev.threadId, `${ev.threadId}:${ev.seq}`, (kind === 'notice' || kind === 'confirmation') ? String(ev.data.text ?? '') : undefined);
+    }
   }
   private enqueue(kind: PushKind, threadId: string | null, key: string, notice?: string, brief?: PersonalBrief): PushRecord {
     const settings = this.settings(), now = this.now();
@@ -264,5 +332,5 @@ export class PushService {
       }
     } finally { this.working = false; }
   }
-  dispose() { this.stopped = true; this.off(); this.queue.length = 0; this.abort.abort(); }
+  dispose() { this.stopped = true; this.off(); this.manager.topicSupervision.detachPush(this); this.queue.length = 0; this.abort.abort(); }
 }

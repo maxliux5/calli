@@ -9,7 +9,7 @@ import { FeishuSettingsDialog } from './components/FeishuSettingsDialog';
 import { GeneralSettingsDialog } from './components/GeneralSettingsDialog';
 import { AutoHandoverNotice, HandoverSettingsDialog } from './components/AutoHandover';
 import { DispatchSettingsSection } from './components/DispatchSettingsSection';
-import { TopicSupervisionDock, topicFamilyBuckets } from './components/SupervisionFeed';
+import { isPureWorkerBranch, TopicSupervisionDock, topicFamilyBuckets } from './components/SupervisionFeed';
 import { PendingDecisionBar } from './components/PendingDecisionBar';
 import { useWorkSources, WorkSummary } from './extensions/work';
 import { HostIcon } from './extensions/ui';
@@ -3539,7 +3539,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           commands={commandsByKey[commandsKey] ?? []}
           goal={activeCaps?.goal}
           goalState={goalView}
-          supervise={selected && !selected.archivedAt && !draftTeam ? { hasBranches: topicFamilyBuckets(selected, threads).total > 0 } : undefined}
+          supervise={selected && !selected.archivedAt && !draftTeam && !isPureWorkerBranch(selected) && !selected.coordination ? { hasBranches: topicFamilyBuckets(selected, threads).total > 0 } : undefined}
           actions={hubActions}
           hiddenCommands={hiddenCommands}
           onAction={runHubAction}

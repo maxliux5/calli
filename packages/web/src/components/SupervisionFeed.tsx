@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import { folderName } from '../paths';
 import {
   BRANCH_COLLAPSE_MIN,
+  isPureWorkerBranch,
   markDoneSeen,
   readSeenDoneMap,
   topicFamilyBuckets,
@@ -12,7 +13,7 @@ import {
   type SupervisionAnswerEntry,
   type SupervisionBranchEntry,
 } from '../supervision';
-export { topicFamilyBuckets };
+export { isPureWorkerBranch, topicFamilyBuckets };
 import { clockLabel, type SupervisionAction } from '../timeline';
 import { Popover } from './Popover';
 import {
@@ -454,6 +455,29 @@ export function SupervisionStopLine({
       <div className="tsup-watch-line">
         <IconStop size={12} />
         <span>{t('supervise.stoppedBranch', data.targetTitle)}</span>
+        {onOpenThread && (
+          <button type="button" className="tsup-target-link" onClick={() => onOpenThread(data.targetId)}>
+            {t('supervise.openBranch')}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Quiet single-line mark when the main chat verifies and accepts a supervised branch. */
+export function SupervisionAcceptLine({
+  data,
+  onOpenThread,
+}: {
+  data: Extract<SupervisionAction, { action: 'accept' }>;
+  onOpenThread?: (threadId: string) => void;
+}) {
+  return (
+    <div className="row tsup-row">
+      <div className="tsup-watch-line">
+        <IconCheckCircle size={12} />
+        <span>{t('supervise.acceptedBranch', data.targetTitle, data.note ?? '')}</span>
         {onOpenThread && (
           <button type="button" className="tsup-target-link" onClick={() => onOpenThread(data.targetId)}>
             {t('supervise.openBranch')}
@@ -954,9 +978,10 @@ export function TopicSupervisionDock({
   const buckets = useMemo(() => topicFamilyBuckets(thread, threads), [thread, threads]);
   const agentsById = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a])), [agents]);
   const unseenDone = useMemo(() => unseenDoneThreads(buckets.done, seenDone), [buckets.done, seenDone]);
-  const watch = thread.supervision?.active ? thread.supervision : null;
+  const isPureWorker = isPureWorkerBranch(thread);
+  const watch = !isPureWorker && thread.supervision?.active ? thread.supervision : null;
 
-  if (buckets.total === 0 && !watch) return null;
+  if (isPureWorker || (buckets.total === 0 && !watch)) return null;
   if (suppressNeeds && !watch && buckets.working.length === 0 && buckets.done.length === 0) return null;
 
   const stopWatch = async (close: () => void) => {

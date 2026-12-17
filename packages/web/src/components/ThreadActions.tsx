@@ -7,7 +7,7 @@ import { Dialog, DialogSurface } from './Dialog';
 import { HandoffComposer, type HandoffChoice, type HandoffTarget } from './HandoffComposer';
 import { Menu, type MenuEntry } from './Menu';
 import { ChatQuotaMenu } from './ChatQuotaMenu';
-import { IconDesktop, IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
+import { IconDesktop, IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconRefresh, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
 import { formatList, t } from '../i18n';
 import { boardStage, snoozed, threadAttention, type BoardStage } from '../sidebar';
 
@@ -356,6 +356,7 @@ export function useThreadActions(deps: Deps) {
       ...followUpItem(thread),
       { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
       ...(thread.forkGroup ? [
+        { id: 'fork-supervise', label: thread.supervised ? t('actions.forkUnsupervise') : t('actions.forkSupervise'), icon: IconRefresh, onSelect: () => void patch(thread, { supervised: !thread.supervised }) },
         { id: 'fork-tag', label: t('actions.editForkTag'), icon: IconFork, onSelect: () => run('fork-tag', thread) },
         { id: 'fork-promote', label: t('actions.forkPromote'), icon: IconExternal, onSelect: () => void patch(thread, { forkGroup: null }) },
       ] : []),
@@ -437,6 +438,9 @@ export function useThreadActions(deps: Deps) {
     snoozeMenu(thread),
     ...followUpItem(thread),
     { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
+    ...(thread.forkGroup ? [
+      { id: 'fork-supervise', label: thread.supervised ? t('actions.forkUnsupervise') : t('actions.forkSupervise'), icon: IconRefresh, onSelect: () => void patch(thread, { supervised: !thread.supervised }) },
+    ] : []),
     ...(autotitle ? [{ id: 'autotitle', label: t('actions.autotitle'), icon: IconSparkle, onSelect: () => void autoName(thread) }] : []),
     {
       id: 'copy',
