@@ -24,6 +24,8 @@ calli related say THREAD_ID --text-file FILE|- [--interrupt]
 calli related spawn [--tag TAG] [--branch SLUG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--choose] [--worktree] [--done CRITERION ...] (--text TEXT | --text-file FILE|-)
 calli related takeover THREAD_ID [--tag TAG] [--branch SLUG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--worktree] [--interrupt] [--done CRITERION ...] [--text TEXT | --text-file FILE|-]
 calli related accept THREAD_ID [--note TEXT]
+calli lessons list [--cwd PATH] [--project KEY]
+calli lessons delete LESSON_ID [--cwd PATH] [--project KEY]
 calli related stop THREAD_ID
 calli related watch on|off|status [--interval MINUTES] [--goal TEXT | --goal-file FILE|-] [--max N]
 calli related finish --visibility silent|user --summary TEXT
@@ -190,7 +192,44 @@ try {
     req.end(payload);
   };
 
-  if (args[0] === 'related') {
+  if (args[0] === 'lessons') {
+    const [, sub, ...rest] = args;
+    if (!['list', 'delete'].includes(sub)) throw new Error('Use calli lessons list|delete.');
+    const input = { op: sub === 'list' ? 'lessons.list' : 'lessons.delete' };
+    if (sub === 'delete') {
+      const id = rest.shift();
+      if (!id || id.startsWith('--')) throw new Error('Give a lesson id from calli lessons list.');
+      input.id = id;
+    }
+    while (rest.length) {
+      const flag = rest.shift();
+      const value = rest.shift();
+      if (value === undefined) throw new Error(`Missing value: ${flag}`);
+      if (flag === '--cwd') input.cwd = value;
+      else if (flag === '--project') input.project = value;
+      else throw new Error(`Invalid argument: ${flag}`);
+    }
+    if (process.env.CALLI_TOOLS_SOCKET || process.env.CALLI_HANDOVER_SOCKET) {
+      send(input, true);
+    } else {
+      const host = !process.env.CALLI_HOST || ['0.0.0.0', '::'].includes(process.env.CALLI_HOST) ? '127.0.0.1' : process.env.CALLI_HOST;
+      const base = process.env.CALLI_URL || `http://${host.includes(':') ? `[${host}]` : host}:${process.env.CALLI_PORT || 8787}`;
+      const token = process.env.CALLI_TOKEN;
+      if (!token) throw new Error('Set CALLI_TOKEN or run this command inside a Calli thread.');
+      const query = new URLSearchParams();
+      if (input.cwd) query.set('cwd', input.cwd);
+      if (input.project) query.set('project', input.project);
+      const path = sub === 'list' ? '/api/project-lessons' : `/api/project-lessons/${encodeURIComponent(input.id)}`;
+      const response = await fetch(`${base}${path}${query.size ? `?${query}` : ''}`, {
+        method: sub === 'list' ? 'GET' : 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(30000),
+      });
+      const value = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+      console.log(JSON.stringify(value));
+    }
+  } else if (args[0] === 'related') {
     const [, sub, ...rest] = args;
     if (!sub) {
       send({ op: 'related' }, true);

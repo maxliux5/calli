@@ -56,6 +56,7 @@ import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
 import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type SupervisorAttribution, type TurnChannel } from './events.js';
 import { TopicSupervision, type TopicWatchView } from './topic-supervision.js';
+import { ProjectLessons } from './project-lessons.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
 import { urgencyOf } from './store.js';
@@ -558,6 +559,7 @@ export class ThreadManager {
     this.quotaResume = new QuotaResume(store, this, this.autoHandover);
     this.autoRetry = new AutoRetry(store, this);
     this.autoAdvance = new AutoAdvance(store, this);
+    this.projectLessons = new ProjectLessons(store, this);
     this.topicSupervision = new TopicSupervision(store, this);
     this.autoHandover.onSaved = settings => this.quotaResume.onSettings(settings.resume);
     for (const [id, adapter] of adapters) adapter.onQuotaObserved = quota => this.observeQuota(id, quota);
@@ -589,6 +591,9 @@ export class ThreadManager {
 
   /** Idle/soft-limit compaction policy, per-thread human clock and loop circuit breaker. */
   readonly autoCompact: AutoCompactGovernor;
+
+  /** Background lessons from accepted rework, stored outside every business repository. */
+  readonly projectLessons: ProjectLessons;
 
   /** Records a structured supervision action in the supervising thread's timeline. */
   recordSupervisionAction(threadId: string, turnId: string | null, data: Record<string, unknown>): void {
@@ -1157,11 +1162,20 @@ export class ThreadManager {
       const carriedPrompt = hidden
         ? String(failedStart!.data.text ?? firstMessage)
         : (claimCollaboration && failedStart?.data.coordination ? askedText(String(failedStart.data.text ?? firstMessage)).trim() || firstMessage : firstMessage);
+      // Every supervised branch's first turn gets the same hidden project context, including
+      // entries other than `calli related spawn`. It never replaces the person's displayed ask.
+      const lessonContext = supervised && firstMessage
+        ? await this.projectLessons.dispatchBlock(cwd, worktree?.of ?? null).catch(() => '')
+        : '';
+      const promptWithContext = lessonContext && !carriedPrompt.includes('<calli-project-lessons>')
+        ? `${carriedPrompt}\n\n${lessonContext}`
+        : carriedPrompt;
+      const showOriginalAsk = hidden || promptWithContext !== carriedPrompt;
       const started = this.startTurn(
         copyId,
         {
-          text: carriedPrompt,
-          ...(hidden ? { displayText: firstMessage } : {}),
+          text: promptWithContext,
+          ...(showOriginalAsk ? { displayText: firstMessage || carriedPrompt } : {}),
           ...(failedStart?.data.channel ? { channel: failedStart.data.channel as TurnChannel } : {}),
           ...(carriedImages.length ? { images: carriedImages } : {}),
           ...(carriedVideos.length ? { videos: carriedVideos } : {}),
@@ -4202,6 +4216,8 @@ export class ThreadManager {
     this.autoRetry.dispose();
     this.autoAdvance.dispose();
     this.topicSupervision.dispose();
+    this.projectLessons.dispose();
+    await this.projectLessons.flushPending().catch(() => undefined);
     this.personal.ledger.stop();
     this.personal.supervision.dispose();
     this.coordination?.suspendAll();

@@ -1,0 +1,93 @@
+.project-lessons {
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.project-lessons-disclosure {
+  padding: 0 0 10px;
+}
+
+.project-lessons-disclosure .text-btn {
+  padding: 4px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.project-lessons-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 2px 0 16px;
+}
+
+.project-lessons-muted {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.project-lessons-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.project-lessons-project {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  overflow-wrap: anywhere;
+}
+
+.project-lessons-items {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.project-lessons-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+}
+
+.project-lessons-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.project-lessons-text {
+  display: block;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.project-lessons-copy small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.project-lessons-delete {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  color: var(--muted);
+}
+
+.project-lessons-delete:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-bg);
+}

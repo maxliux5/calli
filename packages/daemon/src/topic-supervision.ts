@@ -1149,6 +1149,9 @@ export class TopicSupervision {
       ...(note ? { note } : {}),
       at: now,
     });
+    // Background only: acceptance never waits for the lightweight model. Smooth first-pass
+    // branches return before any project resolution or model call inside the learner.
+    void this.manager.projectLessons.learnFromAcceptance(owner, target, note).catch(() => undefined);
     return {
       action: 'accept',
       targetId,

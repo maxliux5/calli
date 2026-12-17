@@ -1086,6 +1086,14 @@ export const en: Messages = {
   'compaction.idleTokens': 'Idle threshold · tokens',
   'compaction.advancedHint': 'Use 0 for the soft cap to disable it; allowed range 100000–10000000. Idle minutes 1–1440; idle threshold 50000–10000000. After two consecutive compactions that leave at least 90% occupied, automatic compaction pauses for that conversation.',
   'compaction.invalid': 'Enter a whole number within the allowed range.',
+  'projectLessons.title': 'Lessons from rework',
+  'projectLessons.hint': 'After a branch is accepted following rework, errors or takeover, the background extracts 1–3 lessons and adds them to the next dispatch for the same project. Off stops extraction and injection; existing lessons remain available to view and delete.',
+  'projectLessons.show': 'Show saved lessons',
+  'projectLessons.showCount': (n: number) => `Show saved lessons (${n})`,
+  'projectLessons.hide': 'Hide lessons',
+  'projectLessons.empty': 'No lessons have been saved yet.',
+  'projectLessons.seen': (n: number) => n === 1 ? 'Matched once' : `Matched ${n} times`,
+  'projectLessons.deleteLesson': 'Delete this lesson',
 
   // Appearance
   'appearance.title': 'Appearance',

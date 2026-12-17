@@ -19,6 +19,8 @@ import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/sr
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
 import type { DispatchDefault, DispatchDefaultsPatch, DispatchDefaultsSettings, DispatchPermissionMode } from '../../daemon/src/dispatch-defaults';
 export type { DispatchDefault, DispatchDefaultsPatch, DispatchDefaultsSettings, DispatchPermissionMode } from '../../daemon/src/dispatch-defaults';
+import type { ProjectLessonView, ProjectLessonsSettings, ProjectLessonsView } from '../../daemon/src/project-lessons';
+export type { ProjectLesson, ProjectLessonView, ProjectLessonsSettings, ProjectLessonsView } from '../../daemon/src/project-lessons';
 import type { DispatchPromptData } from '../../daemon/src/adapters/types';
 export type { DispatchPromptData } from '../../daemon/src/adapters/types';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; required?: boolean; note?: { id: string } }
@@ -1500,6 +1502,19 @@ export class Api {
   saveGeneralSettings(value: GeneralSettings): Promise<GeneralSettings> { return this.request('PUT', '/api/general-settings', value); }
   compactionSettings(): Promise<CompactionSettings> { return this.request('GET', '/api/compaction-settings'); }
   saveCompactionSettings(value: Partial<CompactionSettings>): Promise<CompactionSettings> { return this.request('PATCH', '/api/compaction-settings', value); }
+  projectLessons(cwd?: string): Promise<ProjectLessonsView> {
+    const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+    return this.request('GET', `/api/project-lessons${query}`);
+  }
+  saveProjectLessonsSettings(enabled: boolean): Promise<ProjectLessonsSettings> {
+    return this.request('PUT', '/api/project-lessons/settings', { enabled });
+  }
+  projectLessonsSettings(): Promise<ProjectLessonsSettings> {
+    return this.request('GET', '/api/project-lessons/settings');
+  }
+  deleteProjectLesson(id: string, projectKey: string): Promise<{ deleted: true; id: string; projectKey: string }> {
+    return this.request('DELETE', `/api/project-lessons/${encodeURIComponent(id)}?project=${encodeURIComponent(projectKey)}`);
+  }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }
   exploreStatus(): Promise<ExploreStatus | null> { return this.request('GET', '/api/personal/explore'); }

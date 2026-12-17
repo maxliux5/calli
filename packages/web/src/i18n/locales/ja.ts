@@ -1084,6 +1084,14 @@ export const ja: Messages = {
   'compaction.idleTokens': '無操作時の圧縮しきい値 · tokens',
   'compaction.advancedHint': 'ソフト上限は 0 で無効、範囲は 100000–10000000。無操作分数は 1–1440、無操作しきい値は 50000–10000000。圧縮後も 90% 以上占有したままの状態が 2 回続くと、その会話の自動圧縮を停止します。',
   'compaction.invalid': '許可された範囲の整数を入力してください。',
+  'projectLessons.title': '手戻りからの教訓',
+  'projectLessons.hint': '子分岐が差し戻し、エラーまたは引き継ぎを経て承認されたとき、背景で1〜3件を抽出し、同じプロジェクトへの次の派遣に自動で含めます。オフにすると抽出も注入も行わず、既存の教訓は確認・削除できます。',
+  'projectLessons.show': '保存済みの教訓を見る',
+  'projectLessons.showCount': (n: number) => `保存済みの教訓を見る（${n}）`,
+  'projectLessons.hide': '教訓を閉じる',
+  'projectLessons.empty': '保存された教訓はまだありません。',
+  'projectLessons.seen': (n: number) => `${n} 回一致`,
+  'projectLessons.deleteLesson': 'この教訓を削除',
 
   // Appearance
   'appearance.title': '外観',

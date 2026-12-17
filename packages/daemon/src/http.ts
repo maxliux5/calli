@@ -339,6 +339,23 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, manager.compactionSettings());
       if (method === 'PUT' || method === 'PATCH') return sendJson(res, 200, manager.saveCompactionSettings(await readJson(req)));
     }
+    // Project lessons: list across all projects or one cwd, and tombstone a lesson by id.
+    if (path === '/api/project-lessons' || path === '/api/project-lessons/settings') {
+      if (method === 'GET') {
+        if (path.endsWith('/settings')) return sendJson(res, 200, manager.projectLessons.settings());
+        const cwd = url.searchParams.get('cwd');
+        const project = url.searchParams.get('project');
+        return sendJson(res, 200, await manager.projectLessons.list({ cwd, project }));
+      }
+      if (method === 'PUT' || method === 'PATCH') {
+        return sendJson(res, 200, manager.projectLessons.saveSettings(await readJson(req)));
+      }
+    }
+    if (method === 'DELETE' && parts[0] === 'api' && parts[1] === 'project-lessons' && parts[2] && !parts[3]) {
+      const cwd = url.searchParams.get('cwd');
+      const project = url.searchParams.get('project');
+      return sendJson(res, 200, await manager.projectLessons.deleteLesson(decodeURIComponent(parts[2]), { cwd, project }));
+    }
     if (path === '/api/draft-model-preferences') {
       if (method === 'GET') return sendJson(res, 200, await manager.draftModelPreferences());
       if (method === 'PUT') return sendJson(res, 200, await manager.saveDraftModelPreferences(await readJson(req)));

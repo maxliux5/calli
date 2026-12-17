@@ -147,6 +147,19 @@ export class BorrowingService {
       case 'related.stop':
       case 'related.watch':
       case 'related.finish': return this.manager.references.command(owner, input, signal);
+      case 'lessons.list':
+        return this.manager.projectLessons.list({
+          cwd: typeof input.cwd === 'string' ? input.cwd : null,
+          project: typeof input.project === 'string' ? input.project : null,
+        });
+      case 'lessons.delete':
+        return this.manager.projectLessons.deleteLesson(String(input.id ?? input.target ?? ''), {
+          cwd: typeof input.cwd === 'string' ? input.cwd : null,
+          project: typeof input.project === 'string' ? input.project : null,
+        });
+      case 'lessons.settings':
+        if (input.enabled === undefined) return this.manager.projectLessons.settings();
+        return this.manager.projectLessons.saveSettings(input);
       case 'signals.show': {
         if (owner === 'operator') throw new HttpError(403, 'signals require thread-scoped credentials');
         return this.scopedSignal(owner, signalArchiveKey(input.key));

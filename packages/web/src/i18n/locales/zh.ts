@@ -1087,6 +1087,14 @@ export const zh = {
   'compaction.idleTokens': '空闲压缩阈值 · tokens',
   'compaction.advancedHint': '软上限填 0 可关闭，范围 100000–10000000；空闲分钟 1–1440；空闲阈值 50000–10000000。连续两次压缩后仍占用至少 90% 时，本会话暂停自动压缩。',
   'compaction.invalid': '请输入允许范围内的整数。',
+  'projectLessons.title': '返工教训沉淀',
+  'projectLessons.hint': '子分支打回、报错或接手后验收通过时，后台提炼 1–3 条；下次向同一项目派发时自动带入。关闭后不再提炼或注入，已有教训仍可查看和删除。',
+  'projectLessons.show': '查看已沉淀教训',
+  'projectLessons.showCount': (n: number) => `查看已沉淀教训（${n}）`,
+  'projectLessons.hide': '收起教训',
+  'projectLessons.empty': '还没有沉淀的教训。',
+  'projectLessons.seen': (n: number) => `重复命中 ${n} 次`,
+  'projectLessons.deleteLesson': '删除这条教训',
 
   // Appearance
   'appearance.title': '外观',

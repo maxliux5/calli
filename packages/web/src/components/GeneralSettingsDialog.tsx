@@ -7,6 +7,7 @@ import { useStoredFlag } from '../hooks';
 import { QUICK_SWITCH_HIDDEN_KEY } from '../quick-switch';
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { AutoCompactSettings } from './AutoCompactSettings';
+import { ProjectLessonsSection } from './ProjectLessonsSection';
 
 export function GeneralSettingsDialog({ api, onSave, onClose }: {
   api: Api; onSave: (value: GeneralSettings) => void; onClose: () => void;
@@ -80,6 +81,7 @@ export function GeneralSettingsDialog({ api, onSave, onClose }: {
           </div>
           <p className="panel-hint general-hint">{t('quickSwitch.handleHint')}</p>
           <AutoCompactSettings api={api} />
+          <ProjectLessonsSection api={api} />
           {saving && <p className="sr-only" role="status">{t('general.saving')}</p>}
         </>}
         {error && <p className="panel-error" role="alert">{error} {!value && <button className="ghost" onClick={() => setRetry(n => n + 1)}>{t('common.retry')}</button>}</p>}

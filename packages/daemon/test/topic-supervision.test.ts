@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,7 @@ import {
   TopicSupervision,
 } from '../src/topic-supervision.js';
 import { askedText } from '../src/util.js';
+import { PROJECT_LESSONS_SETTINGS_KEY } from '../src/project-lessons.js';
 
 const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1418,6 +1419,120 @@ test('queued turns preserve the delegate flag through HTTP enqueue and queue rep
     assert.equal(started.data.displayText, 'QUEUED_DELEGATE');
   } finally {
     releaseFirst?.();
+    await h.close();
+  }
+});
+
+test('accepted branches learn only after friction and inject lessons without changing displayText', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks) {
+      if (input.text.includes('ERROR_TASK')) return { stopReason: 'error', error: 'simulated failure' };
+      hooks.emit({ type: 'message.delta', data: { text: '已完成\n[进度] 待验收：测试通过' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  h.store.saveHubSetting(PROJECT_LESSONS_SETTINGS_KEY, { enabled: true });
+  let extractionCalls = 0;
+  const extractionPrompts: string[] = [];
+  let releaseFirstExtraction: (() => void) | null = null;
+  let firstExtractionGate: Promise<void> | null = new Promise<void>((resolve) => { releaseFirstExtraction = resolve; });
+  h.manager.askOnce = async (_agent: string, prompt: string) => {
+    extractionCalls += 1;
+    extractionPrompts.push(prompt);
+    if (extractionCalls === 1 && firstExtractionGate) {
+      const gate = firstExtractionGate;
+      firstExtractionGate = null;
+      await gate;
+    }
+    return JSON.stringify([{ kind: 'improvement', text: '下次先补失败用例并跑回归测试。' }]);
+  };
+  const turnEnds = (id: string) => h.store.listEventsOfType(id, 'turn.done').length
+    + h.store.listEventsOfType(id, 'turn.error').length;
+  const waitTurns = (id: string, count: number) => waitFor(() => turnEnds(id) >= count);
+  const firstStart = (id: string) => waitFor(() => h.store.listEventsOfType(id, 'turn.started').at(-1) ?? null);
+
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '教训验收主对话' });
+    const env = h.borrowing.environment(main.id)!;
+    const spawn = (text: string) => h.runCli(['related', 'spawn', '--text', text], env);
+    const accept = (id: string, note?: string) => h.runCli(
+      ['related', 'accept', id, ...(note ? ['--note', note] : [])], env,
+    );
+
+    // 1. One clean turn accepted immediately: zero model call and zero lesson files.
+    const smooth = await spawn('SMOOTH_TASK');
+    await waitTurns(smooth.id, 1);
+    await accept(smooth.id, '一次通过');
+    await h.manager.projectLessons.flushPending();
+    assert.equal(extractionCalls, 0);
+    assert.equal(existsSync(join(h.dir, 'data', 'project-lessons')), false);
+
+    // 2. A kicked-back branch has friction: acceptance extracts in the background and persists JSONL.
+    const rework = await spawn('REWORK_TASK');
+    await waitTurns(rework.id, 1);
+    await h.runCli(['related', 'say', rework.id, '--text-file', '-'], env, '补上失败用例');
+    await waitTurns(rework.id, 2);
+    // The extraction model is blocked on purpose: accept must still return within two seconds.
+    let acceptTimer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        accept(rework.id, '已修复回归'),
+        new Promise<never>((_resolve, reject) => {
+          acceptTimer = setTimeout(() => reject(new Error('accept waited for lesson extraction')), 2000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(acceptTimer);
+      releaseFirstExtraction?.();
+    }
+    await h.manager.projectLessons.flushPending();
+    assert.equal(extractionCalls, 1);
+    assert.match(extractionPrompts[0]!, /补上失败用例/);
+    const learned = await h.manager.projectLessons.list({ cwd: h.dir });
+    assert.equal(learned.lessons.length, 1);
+    assert.equal(learned.lessons[0]!.sources[0], rework.id);
+
+    // Accepting the same branch again is idempotent.
+    await accept(rework.id);
+    await h.manager.projectLessons.flushPending();
+    assert.equal(extractionCalls, 1);
+
+    // 3. A turn.error also counts as friction.
+    const errored = await spawn('ERROR_TASK');
+    await waitTurns(errored.id, 1);
+    await accept(errored.id);
+    await h.manager.projectLessons.flushPending();
+    assert.equal(extractionCalls, 2);
+    assert.match(extractionPrompts[1]!, /simulated failure|发生过运行错误/);
+
+    // 4. The next spawn carries the hidden block in agent input, not in the user-visible message.
+    const next = await spawn('NEXT_TASK');
+    const nextStart = await firstStart(next.id);
+    assert.match(String(nextStart.data.text), /<calli-project-lessons>[\s\S]*先补失败用例[\s\S]*<\/calli-project-lessons>/);
+    assert.doesNotMatch(String(nextStart.data.displayText ?? ''), /<calli-project-lessons>/);
+    assert.equal(String(nextStart.data.displayText), 'NEXT_TASK');
+    await waitTurns(next.id, 1);
+
+    // 5. Off means no extraction and no injection, while existing lessons stay listable.
+    h.manager.projectLessons.saveSettings({ enabled: false });
+    const off = await spawn('OFF_TASK');
+    const offStart = await firstStart(off.id);
+    assert.doesNotMatch(String(offStart.data.text), /<calli-project-lessons>/);
+    await waitTurns(off.id, 1);
+    await h.runCli(['related', 'say', off.id, '--text-file', '-'], env, '关闭后也不学习');
+    await waitTurns(off.id, 2);
+    await accept(off.id);
+    await h.manager.projectLessons.flushPending();
+    assert.equal(extractionCalls, 2);
+    assert.equal((await h.manager.projectLessons.list({ cwd: h.dir })).lessons.length, 1);
+
+    // The same CLI works with the thread-scoped tools socket used by `calli related`.
+    const cliView = await h.runCli(['lessons', 'list', '--cwd', h.dir], env);
+    assert.equal(cliView.lessons.length, 1);
+    const removed = await h.runCli(['lessons', 'delete', cliView.lessons[0].id, '--cwd', h.dir], env);
+    assert.equal(removed.deleted, true);
+    assert.equal((await h.runCli(['lessons', 'list', '--cwd', h.dir], env)).lessons.length, 0);
+  } finally {
     await h.close();
   }
 });
