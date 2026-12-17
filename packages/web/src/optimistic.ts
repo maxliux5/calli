@@ -391,7 +391,9 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
         warmupId: consumeDraftWarmup(), agent: draftAgent, cwd: draftCwd, permissionMode: draftPermission,
         workMode: draftWorkMode, model: draftModel, effort: draftEffort, speed: draftSpeed,
         ...(draftSectionId && isNewThread ? { sectionId: draftSectionId } : {}),
-        ...(draftScratch ? { scratch: true } : besideThreadId ? { besideThread: besideThreadId } : draftWorktree && hasWorktreeOffer ? { worktree: true } : {}),
+        ...(draftScratch ? { scratch: true } : besideThreadId ? { besideThread: besideThreadId } : draftWorktree && hasWorktreeOffer
+          ? { worktree: true, title: optimisticTitle(text, images, videos), firstMessage: text }
+          : {}),
       });
       id = created.id;
       setThreads(prev => [created, ...prev.filter(v => v.id !== created.id)]);
@@ -482,7 +484,9 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
         effort: draftEffort,
         speed: draftSpeed,
         ...(draftSectionId && isNewThread ? { sectionId: draftSectionId } : {}),
-        ...(draftScratch ? { scratch: true } : besideThreadId ? { besideThread: besideThreadId } : draftWorktree && hasWorktreeOffer ? { worktree: true } : {}),
+        ...(draftScratch ? { scratch: true } : besideThreadId ? { besideThread: besideThreadId } : draftWorktree && hasWorktreeOffer
+          ? { worktree: true, title, firstMessage: text }
+          : {}),
       });
       if (entry.cancelled) {
         const cancelErr = new OptimisticSendCancelledError();

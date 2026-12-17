@@ -102,9 +102,13 @@ test('runOptimisticMainSend transitions a new thread at 0ms and migrates seamles
 
   let resolveCreate!: (t: Thread) => void;
   let resolveTurn!: (r: { turnId: string }) => void;
+  let createInput: { worktree?: boolean; title?: string; firstMessage?: string } | undefined;
   const api = {
     demo: false,
-    createThread: () => new Promise<Thread>(r => { resolveCreate = r; }),
+    createThread: (input: { worktree?: boolean; title?: string; firstMessage?: string }) => {
+      createInput = input;
+      return new Promise<Thread>(r => { resolveCreate = r; });
+    },
     setWriting: async () => { throw new Error('unused'); },
     dispatchTeam: async () => { throw new Error('unused'); },
     startTurn: () => new Promise<{ turnId: string }>(r => { resolveTurn = r; }),
@@ -128,9 +132,9 @@ test('runOptimisticMainSend transitions a new thread at 0ms and migrates seamles
     draftEffort: null,
     draftSpeed: null,
     draftSectionId: null,
-    draftWorktree: false,
+    draftWorktree: true,
     draftWriting: null,
-    hasWorktreeOffer: false,
+    hasWorktreeOffer: true,
     draftCollaboration: false,
     collaborationDirectories: [],
     startingDefaults: {},
@@ -158,6 +162,9 @@ test('runOptimisticMainSend transitions a new thread at 0ms and migrates seamles
   });
 
   // Immediately after invocation (before createThread resolves), UI is already on the optimistic thread.
+  assert.equal(createInput?.worktree, true);
+  assert.equal(createInput?.title, 'Fix the composer lag');
+  assert.equal(createInput?.firstMessage, 'Fix the composer lag');
   assert.ok(isOptimisticThreadId(selectedId));
   assert.equal(threads.length, 1);
   assert.equal(threads[0].title, 'Fix the composer lag');

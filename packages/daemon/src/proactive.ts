@@ -804,7 +804,7 @@ export class ProactiveService {
       const adapter = settings.agent ? this.adapters.get(settings.agent) : undefined;
       if (!adapter) throw new HttpError(409, '没有可用的私人 agent，请先在私人设置选择');
       const artifacts = kind === 'prepare' ? await this.personal.artifacts(todo.id) : undefined;
-      const sandbox = repo ? await this.sandbox.prepare(repo, todo.id) : undefined;
+      const sandbox = repo ? await this.sandbox.prepare(repo, todo.id, { title: todo.text }) : undefined;
       if (sandbox) this.update(run.id, { branch: sandbox.branch });
       // Settings and threads may change while preparing git or discovering the agent.
       if (this.settings().mode !== 'auto' || repo && !this.settings().repos.includes(repo)) throw new HttpError(409, '主动行动已关闭或该仓库已移出允许列表');
@@ -914,7 +914,7 @@ export class ProactiveService {
     if (run.kind === 'prepare' && this.store.getThread(run.threadId)?.cwd !== this.personal.directory()) {
       throw new HttpError(409, '私人目录已改变，材料仍在原工作线程目录中，尚未自动提交');
     }
-    const files = run.kind === 'prepare' ? await this.personal.commitArtifacts(run.matterId) : (await this.sandbox.changes(run.repo!, run.matterId)).files;
+    const files = run.kind === 'prepare' ? await this.personal.commitArtifacts(run.matterId) : (await this.sandbox.changes(run.repo!, run.matterId, run.branch)).files;
     const testReport = run.kind === 'sandbox' ? answer.match(/(?:^|\n)## 测试结果\s*\n([\s\S]*?)(?=\n## |$)/)?.[1]?.trim() || '工作线程未报告测试结果' : undefined;
     const summary = answer.replace(/(?:^|\n)## 测试结果[\s\S]*$/, '').replace(/^## 改动摘要\s*/, '').trim().slice(0, 4000);
     const extras = testReport ? { testReport: testReport.slice(0, 4000) } : {};
@@ -938,7 +938,7 @@ export class ProactiveService {
     const run = this.get(id);
     if (run.kind !== 'sandbox' || !run.repo) throw new HttpError(400, '这次行动是准备材料，没有代码沙盒');
     if (run.status === 'discarded') throw new HttpError(409, '沙盒已丢弃，无法再读取改动');
-    try { return await this.sandbox.changes(run.repo, run.matterId); }
+    try { return await this.sandbox.changes(run.repo, run.matterId, run.branch); }
     catch (error) { throw new HttpError(409, message(error)); }
   }
 
@@ -952,7 +952,8 @@ export class ProactiveService {
     if (!isWithinWorkdirs(run.repo, this.manager.allowedWorkdirs)) throw new HttpError(403, '仓库已不在允许的工作目录内');
     this.acting.add(run.repo);
     try {
-      await this.sandbox[action](run.repo, run.matterId);
+      if (action === 'revert') await this.sandbox.revert(run.repo, run.matterId);
+      else await this.sandbox[action](run.repo, run.matterId, run.branch);
       return this.update(run.id, { status: action === 'merge' ? 'merged' : action === 'discard' ? 'discarded' : 'reverted' });
     } catch (error) { throw new HttpError(409, message(error)); }
     finally { this.acting.delete(run.repo); }

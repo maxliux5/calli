@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addWorktree, countChanges, findCheckout, removeWorktree, worktreeLeftovers, WORKTREES_DIR } from '../src/worktrees.js';
+import { addWorktree, countChanges, findCheckout, pickAvailableBranch, removeWorktree, renameWorktreeBranch, slugifyBranchName, worktreeLeftovers, WORKTREES_DIR } from '../src/worktrees.js';
 
 // A machine with no git identity and no settings of its own: the hub must not lean on either.
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'calli-test-git-')));
@@ -158,4 +158,62 @@ test('a rename is one change', async () => {
   const dir = repo();
   git(dir, 'mv', 'README.md', 'READ.md');
   assert.equal(await countChanges(dir), 1);
+});
+
+test('slugifyBranchName strips decoration and keeps a bounded legal ASCII slug', () => {
+  assert.equal(slugifyBranchName('# 任务卡 1：修复 Echo Bridge'), 'echo-bridge');
+  assert.equal(slugifyBranchName('[调研] Fix: the echo bridge!'), 'fix-the-echo-bridge');
+  assert.equal(slugifyBranchName('🚀 fixEchoBridge'), 'fix-echo-bridge');
+  assert.equal(slugifyBranchName('纯中文标题'), '');
+  assert.equal(slugifyBranchName('   ...   '), '');
+  const long = slugifyBranchName(`${'word-'.repeat(20)}end`);
+  assert.ok(long.length <= 40);
+  assert.match(long, /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+  assert.doesNotMatch(long, /\.\.|@\{|\.lock/);
+});
+
+test('pickAvailableBranch avoids local and remote branches and falls back to the short id', async () => {
+  const dir = repo();
+  assert.equal(await pickAvailableBranch(dir, 'fix echo', 'abcd1234'), 'calli/fix-echo');
+  git(dir, 'branch', 'calli/fix-echo');
+  assert.equal(await pickAvailableBranch(dir, 'fix echo', 'abcd1234'), 'calli/fix-echo-2');
+  git(dir, 'branch', 'calli/fix-echo-2');
+  assert.equal(await pickAvailableBranch(dir, 'fix echo', 'abcd1234'), 'calli/fix-echo-3');
+
+  git(dir, 'update-ref', 'refs/remotes/origin/calli/remote-only', 'HEAD');
+  assert.equal(await pickAvailableBranch(dir, 'remote only', 'abcd1234'), 'calli/remote-only-2');
+  assert.equal(await pickAvailableBranch(dir, '纯中文', 'abcd1234'), 'calli/abcd1234');
+});
+
+test('addWorktree keeps the short-id directory while checking out a semantic branch', async () => {
+  const dir = repo();
+  const tree = await addWorktree((await findCheckout(dir))!, '1234abcd', { branch: 'calli/meaningful-name' });
+  assert.equal(tree.root, join(dir, WORKTREES_DIR, '1234abcd'));
+  assert.equal(tree.branch, 'calli/meaningful-name');
+  assert.equal(git(tree.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/meaningful-name');
+});
+
+test('renameWorktreeBranch moves only an untouched, unpublished placeholder and never the directory', async () => {
+  const dir = repo();
+  const checkout = (await findCheckout(dir))!;
+  const moved = await addWorktree(checkout, 'abcd1234');
+  assert.equal(await renameWorktreeBranch(dir, moved.root, 'calli/abcd1234', 'fix echo bridge'), 'calli/fix-echo-bridge');
+  assert.equal(existsSync(moved.root), true);
+  assert.equal(git(moved.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/fix-echo-bridge');
+  assert.equal(git(dir, 'branch', '--list', 'calli/abcd1234'), '');
+
+  const switched = await addWorktree(checkout, 'bbbb2222');
+  git(switched.root, 'checkout', '--quiet', '-b', 'human-work');
+  assert.equal(await renameWorktreeBranch(dir, switched.root, 'calli/bbbb2222', 'other task'), null);
+  assert.equal(git(switched.root, 'symbolic-ref', '--short', 'HEAD'), 'human-work');
+
+  const upstream = await addWorktree(checkout, 'cccc3333');
+  git(upstream.root, 'branch', '--set-upstream-to=main', 'calli/cccc3333');
+  assert.equal(await renameWorktreeBranch(dir, upstream.root, 'calli/cccc3333', 'published task'), null);
+  assert.equal(git(upstream.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/cccc3333');
+
+  const pushed = await addWorktree(checkout, 'dddd4444');
+  git(dir, 'update-ref', 'refs/remotes/origin/calli/dddd4444', 'HEAD');
+  assert.equal(await renameWorktreeBranch(dir, pushed.root, 'calli/dddd4444', 'pushed task'), null);
+  assert.equal(git(pushed.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/dddd4444');
 });

@@ -10,7 +10,7 @@ const ownArgs = dash === -1 ? args : args.slice(0, dash);
 if (!args.length || (args[0] !== 'browser' && ownArgs.includes('--help'))) {
   console.log(`calli agents | status | result ID | stop NAME
 calli spawn --agent ID --name NAME [--cwd DIR] [--model ID] [--effort LEVEL] --message-file FILE [--handoff-file FILE] --request-id KEY
-calli spawn --fork --name NAME [--worktree] --message-file FILE --request-id KEY
+calli spawn --fork --name NAME [--worktree] [--branch SLUG] --message-file FILE --request-id KEY
 calli send NAME --message-file FILE [--handoff-file FILE] --request-id KEY
 calli dirs MACHINE [PATH]
 calli remote hosts
@@ -21,8 +21,8 @@ calli remote write MEMBER PATH --file FILE|- [--expect-hash HASH]
 calli related
 calli related answer THREAD_ID --request-id ID (--recommended | --option-id OPT | --answers-file FILE|-) [--reason TEXT]
 calli related say THREAD_ID --text-file FILE|- [--interrupt]
-calli related spawn [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--choose] [--worktree] [--done CRITERION ...] (--text TEXT | --text-file FILE|-)
-calli related takeover THREAD_ID [--tag TAG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--worktree] [--interrupt] [--done CRITERION ...] [--text TEXT | --text-file FILE|-]
+calli related spawn [--tag TAG] [--branch SLUG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--choose] [--worktree] [--done CRITERION ...] (--text TEXT | --text-file FILE|-)
+calli related takeover THREAD_ID [--tag TAG] [--branch SLUG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--worktree] [--interrupt] [--done CRITERION ...] [--text TEXT | --text-file FILE|-]
 calli related accept THREAD_ID [--note TEXT]
 calli related stop THREAD_ID
 calli related watch on|off|status [--interval MINUTES] [--goal TEXT | --goal-file FILE|-] [--max N]
@@ -245,6 +245,7 @@ try {
         const value = rest.shift();
         if (value === undefined) throw new Error(`Missing value: ${flag}`);
         if (flag === '--tag') input.tag = value;
+        else if (flag === '--branch') input.branchName = value;
         else if (flag === '--agent') input.agent = value;
         else if (flag === '--model') input.model = value;
         else if (flag === '--effort') input.effort = value;
@@ -273,6 +274,7 @@ try {
         const value = rest.shift();
         if (value === undefined) throw new Error(`Missing value: ${flag}`);
         if (flag === '--tag') input.tag = value;
+        else if (flag === '--branch') input.branchName = value;
         else if (flag === '--agent') input.agent = value;
         else if (flag === '--model') input.model = value;
         else if (flag === '--effort') input.effort = value;
@@ -359,7 +361,7 @@ try {
     if (rest[0] && !rest[0].startsWith('--')) input.target = rest.shift();
     const readonly = op === 'handover' || op === 'history' || op === 'related';
     if (op === 'dirs' && rest[0] && !rest[0].startsWith('--')) input.path = rest.shift();
-    const names = readonly ? { '--before': 'before', '--turns': 'turns', '--turn': 'turn', '--offset': 'offset', '--snapshot': 'snapshot', '--tool': 'tool', '--tools': 'tools', '--input': 'input', '--answer': 'answer', '--cursor': 'cursor', '--segment': 'segment' } : { '--agent': 'agent', '--name': 'name', '--cwd': 'cwd', '--model': 'model', '--effort': 'effort', '--request-id': 'requestId', '--message-file': 'file', '--handoff-file': 'handoffFile' };
+    const names = readonly ? { '--before': 'before', '--turns': 'turns', '--turn': 'turn', '--offset': 'offset', '--snapshot': 'snapshot', '--tool': 'tool', '--tools': 'tools', '--input': 'input', '--answer': 'answer', '--cursor': 'cursor', '--segment': 'segment' } : { '--agent': 'agent', '--name': 'name', '--cwd': 'cwd', '--model': 'model', '--effort': 'effort', '--branch': 'branchName', '--request-id': 'requestId', '--message-file': 'file', '--handoff-file': 'handoffFile' };
     while (rest.length) {
       const flag = rest.shift();
       if (op === 'spawn' && (flag === '--fork' || flag === '--worktree')) {

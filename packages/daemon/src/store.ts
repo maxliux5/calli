@@ -1223,7 +1223,6 @@ export class Store {
         | 'forkGroup'
         | 'forkKind'
         | 'forkTag'
-        | 'supervised'
       >
     >,
     /**
@@ -1237,7 +1236,7 @@ export class Store {
     const next = { ...current, ...patch, updatedAt: opts.touch ? new Date().toISOString() : current.updatedAt };
     this.db
       .prepare(
-        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ?, supervised = ? WHERE id = ?',
+        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ?, supervised = ?, worktree = ? WHERE id = ?',
       )
       .run(
         next.title,
@@ -1260,7 +1259,6 @@ export class Store {
         next.forkGroup ?? null,
         next.forkKind ?? null,
         next.forkTag ?? null,
-        next.supervised ? 1 : 0,
         id,
       );
   }

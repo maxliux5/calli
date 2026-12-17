@@ -1649,6 +1649,10 @@ export class Api {
     sectionId?: string | null;
     /** Start in a new git worktree under the repository's `.worktrees/`. */
     worktree?: boolean;
+    /** Preferred branch name or task text; the daemon sanitizes it into `calli/<slug>`. */
+    branchName?: string;
+    /** First user text, used for the branch name when no title is supplied. */
+    firstMessage?: string;
     /** In no project: the hub gives the thread a scratch folder of its own; `cwd` is ignored. */
     scratch?: boolean;
     /** A fresh conversation where this thread works: its directory, sharing its worktree. */
@@ -2009,7 +2013,6 @@ export class Api {
       continueFromSource?: boolean;
       forkKind?: 'fork' | 'handoff' | 'ask' | null;
       forkTag?: string | null;
-      supervised?: boolean;
       firstMessage?: string;
       images?: OutgoingImage[];
       references?: string[];
@@ -2027,7 +2030,6 @@ export class Api {
       ...(opts.continueFromSource ? { continueFromSource: true } : {}),
       ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
       ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
-      ...(opts.supervised ? { supervised: true } : {}),
       ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
       ...(opts.images?.length ? { images: opts.images } : {}),
       ...(opts.references?.length ? { references: opts.references } : {}),

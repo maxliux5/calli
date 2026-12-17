@@ -5,6 +5,7 @@ import type { ExtensionHost } from './extension-host.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 import { askedText } from './util.js';
+import { firstBranchSlug, slugifyBranchName } from './worktrees.js';
 
 /**
  * The daemon side of the built-in 自动取名 extension: once a new thread's first turn ends, the agent
@@ -71,6 +72,19 @@ export function cleanTitle(answer: string): string {
     ? [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(stripped)].map(s => s.segment)
     : [...stripped];
   return graphemes.slice(0, MAX_TITLE).join('').trim();
+}
+
+/** Asks for an English branch slug only when the localized title produced none. */
+export function branchNamingPrompt(title: string, question: string): string {
+  const excerpt = question.length > 800 ? `${[...question].slice(0, 800).join('')}…` : question;
+  return [
+    'Generate a short English git branch slug for this coding task.',
+    'Use 2 to 5 lowercase English words in kebab-case, for example fix-echo-bridge.',
+    'Output only the slug, one line, with no explanation and no tools.',
+    '',
+    `Thread title: ${title}`,
+    `First message: ${excerpt}`,
+  ].join('\n');
 }
 
 /** What the naming agent is asked. The person's rules go in as written; the last line is the hub's own. */
@@ -260,6 +274,7 @@ export class AutoTitle implements DaemonExtension {
         if (automatic && !this.renamable(threadId, true)) return { title };
         if (!automatic && before && this.manager.titleBy(threadId) === 'user' && this.manager.threadView(threadId).title !== before.title) return { title };
         this.manager.autoRename(threadId, title);
+        await this.nameWorktreeBranch(threadId, title, first.text, settings);
         this.store.saveHubSetting('autotitle.status', { ...this.status(), last: { threadId, title, at: new Date().toISOString() } });
       }
       return { title };
@@ -267,6 +282,33 @@ export class AutoTitle implements DaemonExtension {
       const message = err instanceof Error ? err.message : String(err);
       this.store.saveHubSetting('autotitle.status', { ...this.status(), error: { threadId, message, at: new Date().toISOString() } });
       throw err;
+    }
+  }
+
+  /**
+   * Names a placeholder worktree branch after the thread title. A title that already contains
+   * English needs no second model call; otherwise the naming agent supplies a slug. Every failure
+   * here is ignored: branch cosmetics must never fail title naming or disturb the conversation.
+   */
+  private async nameWorktreeBranch(
+    threadId: string,
+    title: string,
+    question: string,
+    settings: AutoTitleSettings,
+  ): Promise<void> {
+    try {
+      if (!this.manager.worktreeBranchNeedsName(threadId)) return;
+      if (firstBranchSlug(title)) {
+        await this.manager.renameWorktreeBranchFromText(threadId, title);
+        return;
+      }
+      const reply = await this.manager.askOnce(settings.agent!, branchNamingPrompt(title, question), {
+        model: settings.model, title: `${this.manifest.name.zh} · branch · ${threadId.slice(0, 8)}`, timeoutMs: 60_000,
+      });
+      const slug = slugifyBranchName(reply.split('\n').map(line => line.trim()).find(Boolean) ?? '');
+      if (slug) await this.manager.renameWorktreeBranchFromText(threadId, slug);
+    } catch {
+      // Keep the short-id branch; a later manual rename can retry.
     }
   }
 

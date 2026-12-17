@@ -1174,6 +1174,7 @@ export class TopicSupervision {
       ? `${text}\n\n验收要点：\n${doneWhen}\n完成后请逐条给出可核验的证据，并以 \`[进度] 待验收：...\` 结尾。`
       : text;
     const tag = typeof input.tag === 'string' && input.tag.trim() ? clip(input.tag.trim(), 40) : '接力';
+    const branchName = typeof input.branchName === 'string' && input.branchName.trim() ? input.branchName.trim() : undefined;
     const forceChoose = input.choose === true;
     const requestedAgent = typeof input.agent === 'string' && input.agent.trim() ? input.agent.trim() : null;
     const requestedModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
@@ -1292,7 +1293,6 @@ export class TopicSupervision {
         lightweight: true,
         forkKind: 'fork',
         forkTag: tag,
-        supervised: true,
         agent: agent!,
         ...(forkModel !== undefined ? { model: forkModel } : {}),
         ...(forkEffort !== undefined ? { effort: forkEffort } : {}),
@@ -1521,6 +1521,7 @@ export class TopicSupervision {
       throw new HttpError(400, `--permission must be one of ask, auto_edit, full_access`);
     }
     const worktree = input.worktree === true;
+    const branchName = typeof input.branchName === 'string' && input.branchName.trim() ? input.branchName.trim() : undefined;
     let model = requestedModel;
     let effort = requestedEffort;
     let leaned = false;
@@ -1540,7 +1541,6 @@ export class TopicSupervision {
         continueFromSource: true,
         forkKind: 'handoff',
         forkTag: tag,
-        supervised: true,
         ...(agent ? { agent } : {}),
         ...(forkModel !== undefined ? { model: forkModel } : {}),
         ...(forkEffort !== undefined ? { effort: forkEffort } : {}),

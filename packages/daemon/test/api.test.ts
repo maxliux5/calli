@@ -1558,12 +1558,35 @@ test('new thread in a worktree: offered for a git directory, made under .worktre
   assert.equal(beside.agentSessionId ?? null, null, 'a new conversation, not a copy');
   assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: repo, besideThread: thread.id, worktree: true }) })).status, 400);
   assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: repo, besideThread: 'missing' }) })).status, 404);
+  // An English manual title upgrades the placeholder in place without moving the directory.
+  const renamedRes = await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ title: 'Fix Echo Bridge' }) });
+  assert.equal(renamedRes.status, 200);
+  const renamed = (await renamedRes.json()) as Record<string, any>;
+  assert.equal(renamed.worktree.branch, 'calli/fix-echo-bridge');
+  assert.equal(renamed.worktree.root, root);
+  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), 'calli/fix-echo-bridge');
+  const sharedView = (await (await api(`/api/threads/${beside.id}`)).json()) as Record<string, any>;
+  assert.equal(sharedView.worktree.branch, 'calli/fix-echo-bridge', 'a thread sharing the checkout follows the renamed branch');
   assert.equal((await api(`/api/threads/${beside.id}`, { method: 'DELETE' })).status, 204);
-
   // Deleted with its worktree, like a fork's: the carried-over file exists nowhere else, so it takes force.
   assert.equal((await api(`/api/threads/${thread.id}?worktree=1`, { method: 'DELETE' })).status, 409);
   assert.equal((await api(`/api/threads/${thread.id}?worktree=1&force=1`, { method: 'DELETE' })).status, 204);
   assert.equal(existsSync(root), false);
+
+  // A title supplied at creation names the branch immediately; a collision gets a numeric suffix.
+  const makeTitled = async () => {
+    const response = await api('/api/threads', {
+      method: 'POST',
+      body: JSON.stringify({ agent: 'pi', cwd: repo, worktree: true, title: '[调研] Meaningful branch names' }),
+    });
+    assert.equal(response.status, 201);
+    return (await response.json()) as Record<string, any>;
+  };
+  const named = await makeTitled();
+  const namedAgain = await makeTitled();
+  assert.equal(named.worktree.branch, 'calli/meaningful-branch-names');
+  assert.equal(namedAgain.worktree.branch, 'calli/meaningful-branch-names-2');
+  assert.equal(named.worktree.root, join(repo, '.worktrees', named.id.slice(0, 8)));
 });
 
 test('fork into a worktree: a checkout and a branch of its own, the uncommitted work brought along', async () => {
@@ -1604,8 +1627,10 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   const copy = (await res.json()) as Record<string, any>;
   const name = copy.id.slice(0, 8);
   const root = join(repo, '.worktrees', name);
+  const branch = copy.worktree.branch as string;
   assert.equal(copy.cwd, root);
-  assert.deepEqual(copy.worktree, { root, branch: `calli/${name}`, of: repo, ofReal: realpathSync(repo) });
+  assert.equal(branch, 'calli/hi', 'the source title names the fork branch');
+  assert.deepEqual(copy.worktree, { root, branch, of: repo, ofReal: realpathSync(repo) });
   assert.equal(copy.forkedFrom, thread.id);
   // The agent made the copy for that directory.
   assert.equal(copy.agentSessionId, `${source.agentSessionId}-fork-in-${name}`);
@@ -1613,10 +1638,10 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.equal(readFileSync(join(root, 'README.md'), 'utf8'), 'edited by the agent\n');
   assert.equal(readFileSync(join(root, 'notes.md'), 'utf8'), 'new\n');
   assert.equal(existsSync(join(root, 'node_modules')), false);
-  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), `calli/${name}`);
+  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), branch);
   assert.equal(git(repo, 'status', '--porcelain'), 'M README.md\n?? notes.md');
   // The log ends with the note the page draws its line from, and it names the branch.
-  assert.deepEqual((await events(copy.id)).at(-1)!.data, { forkedFrom: thread.id, worktree: { branch: `calli/${name}` } });
+  assert.deepEqual((await events(copy.id)).at(-1)!.data, { forkedFrom: thread.id, worktree: { branch } });
 
   // The copy runs there.
   await api(`/api/threads/${copy.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'in the worktree' }) });
@@ -1650,7 +1675,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.equal((await api(`/api/threads/${copy.id}`)).status, 200, 'nothing was deleted');
   assert.equal((await remove(copy.id, '?worktree=1&force=1')).status, 204);
   assert.equal(existsSync(root), false);
-  assert.equal(git(repo, 'branch', '--list', `calli/${name}`), '');
+  assert.equal(git(repo, 'branch', '--list', branch), '');
 
   // A clean worktree needs no second confirmation; commits only its branch has count as work.
   git(third.cwd, 'add', '.');
@@ -1658,7 +1683,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   const unmerged = await remove(third.id, '?worktree=1');
   assert.deepEqual([unmerged.status, ((await unmerged.json()) as any).commits], [409, 1]);
   git(repo, 'stash', '--include-untracked', '--quiet');
-  git(repo, 'merge', '--quiet', `calli/${third.id.slice(0, 8)}`);
+  git(repo, 'merge', '--quiet', third.worktree.branch);
   assert.equal((await remove(third.id, '?worktree=1')).status, 204);
   assert.equal(existsSync(third.cwd), false);
 

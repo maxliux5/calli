@@ -65,7 +65,7 @@ import { buildTrace, type TurnTrace } from './trace.js';
 import { aggregateThreadStats, statsOfTrace, type ThreadStats, type TurnStatsRow } from './turn-stats.js';
 import { askedText } from './util.js';
 import { MessageEdits } from './message-edits.js';
-import { addWorktree, countChanges, findCheckout, initRepository, removeWorktree, samePath, worktreeLeftovers, type Checkout, type Worktree } from './worktrees.js';
+import { addWorktree, firstBranchSlug, isPlaceholderBranch, pickAvailableBranch, removeWorktree, renameWorktreeBranch as renameGitWorktreeBranch, countChanges, findCheckout, initRepository, samePath, worktreeLeftovers, type Checkout, type Worktree } from './worktrees.js';
 import { isProbeSession } from './local-sessions.js';
 
 type SessionContext = Pick<ThreadRecord, 'id' | 'agent' | 'cwd' | 'permissionMode' | 'workMode' | 'model' | 'effort' | 'speed'> & { agentSessionId?: string | null; title?: string };
@@ -86,6 +86,13 @@ const WORKTREE_REFUSALS = {
   not_git: 'the directory is not in a git repository with a commit to start a worktree from',
   outside_workdirs: 'the repository is outside the allowed workdirs, so a worktree in it would be too',
 } as const;
+
+/** The placeholder title carries no task meaning and must not become a branch name. */
+function meaningfulTitle(title: unknown): string | undefined {
+  if (typeof title !== 'string') return undefined;
+  const trimmed = title.trim();
+  return trimmed && !/^New thread$/i.test(trimmed) ? trimmed : undefined;
+}
 
 /** One daemon-side preference shared by every agent that supports the chosen permission level. */
 const PERMISSION_DEFAULT_KEY = 'permission.default';
@@ -847,8 +854,6 @@ export class ThreadManager {
       continueFromSource?: boolean;
       forkKind?: ForkKind | null;
       forkTag?: string | null;
-      /** Mark the forked child as actively supervised by the topic root (dispatched sub-task). */
-      supervised?: boolean;
       firstMessage?: string;
       images?: unknown[];
       references?: string[];
@@ -949,7 +954,16 @@ export class ThreadManager {
         if (!lightweight && across && !targetAdapter.capabilities.forkInto) throw new HttpError(400, WORKTREE_REFUSALS.agent);
         const plan = await this.worktreePlan(thread, lightweight);
         if (!plan.checkout) throw new HttpError(400, WORKTREE_REFUSALS[plan.reason]);
-        const tree = await addWorktree(plan.checkout, copyId.slice(0, 8)).catch((err) => {
+        const shortId = copyId.slice(0, 8);
+        const preferred = firstBranchSlug(
+          opts.branchName,
+          rawTag,
+          meaningfulTitle(opts.title),
+          opts.firstMessage,
+          meaningfulTitle(thread.title),
+        );
+        const branch = await pickAvailableBranch(plan.checkout.main, preferred, shortId);
+        const tree = await addWorktree(plan.checkout, shortId, { branch }).catch((err) => {
           throw new HttpError(500, `could not add a git worktree: ${err instanceof Error ? err.message : err}`);
         });
         added = { main: plan.checkout.main, tree };
@@ -1774,6 +1788,33 @@ export class ThreadManager {
   /** Who set the thread's title; see Store.titleBy. */
   titleBy(id: string) { return this.store.titleBy(id); }
 
+  /** True while this thread's worktree still carries the automatic short-id branch. */
+  worktreeBranchNeedsName(id: string): boolean {
+    const branch = this.store.getThread(id)?.worktree?.branch;
+    return Boolean(branch && isPlaceholderBranch(branch));
+  }
+
+  /**
+   * Replaces a placeholder branch with one derived from a title or task text. The checkout stays
+   * where it is. Every thread sharing the worktree has its stored branch updated and notified.
+   * Returns null when there is no ASCII slug or any safety rule in renameWorktreeBranch refuses.
+   */
+  async renameWorktreeBranchFromText(id: string, text: string): Promise<string | null> {
+    const thread = this.store.getThread(id);
+    const tree = thread?.worktree;
+    if (!tree || !isPlaceholderBranch(tree.branch) || !firstBranchSlug(text)) return null;
+    const main = dirname(dirname(tree.root));
+    const next = await renameGitWorktreeBranch(main, tree.root, tree.branch, text);
+    if (!next || next === tree.branch) return next;
+    const records = [...this.store.listThreads(), ...this.store.listThreads({ archived: true })];
+    for (const current of records) {
+      if (!current.worktree || current.worktree.branch !== tree.branch || !samePath(current.worktree.root, tree.root)) continue;
+      this.store.updateThread(current.id, { worktree: { ...current.worktree, branch: next } });
+      this.emitThreadEvent(current.id, null, 'thread.updated', {});
+    }
+    return next;
+  }
+
   listThreads(opts: { archived?: boolean } = {}): ThreadView[] {
     return this.store.listThreads(opts).map((t) => this.view(t));
   }
@@ -2549,6 +2590,7 @@ export class ThreadManager {
     if (typeof patch.title === 'string' && patch.title !== thread.title) {
       this.store.setTitleBy(id, 'user');
       this.syncNativeTitle(id, patch.title);
+      await this.renameWorktreeBranchFromText(id, patch.title).catch(() => null);
     }
     this.emitThreadEvent(id, null, 'thread.updated', {});
     return this.threadView(id);
@@ -3028,6 +3070,10 @@ export class ThreadManager {
     sectionId?: string | null;
     /** Start in a new git worktree of the directory's repository, under `.worktrees/`. */
     worktree?: boolean;
+    /** Preferred branch name or task text; sanitized into `calli/<slug>`. */
+    branchName?: string;
+    /** First user text, used as a branch-name hint when no title was supplied. */
+    firstMessage?: string;
     /** In no project: the thread gets a fresh folder of its own in the hub's scratch area; `cwd` is ignored. */
     scratch?: boolean;
     /** The scheduled task that starts this thread, if any: shown as its badge. */
@@ -3069,7 +3115,10 @@ export class ThreadManager {
     if (input.worktree === true) {
       const plan = await this.checkoutFor(cwd);
       if (!plan.checkout) throw new HttpError(400, WORKTREE_REFUSALS[plan.reason]);
-      const tree = await addWorktree(plan.checkout, id.slice(0, 8)).catch((err) => {
+      const shortId = id.slice(0, 8);
+      const preferred = firstBranchSlug(input.branchName, input.forkTag, meaningfulTitle(title), input.firstMessage);
+      const branch = await pickAvailableBranch(plan.checkout.main, preferred, shortId);
+      const tree = await addWorktree(plan.checkout, shortId, { branch }).catch((err) => {
         throw new HttpError(500, `could not add a git worktree: ${err instanceof Error ? err.message : err}`);
       });
       added = { main: plan.checkout.main, tree, cwd: plan.checkout.prefix ? join(tree.root, plan.checkout.prefix) : tree.root };
@@ -3109,6 +3158,11 @@ export class ThreadManager {
         ...(input.sectionId ? { sectionId: input.sectionId } : {}),
         ...(added ? { worktree: { root: added.tree.root, branch: added.tree.branch, of: cwd } } : inheritedWorktree ? { worktree: inheritedWorktree } : {}),
       });
+      // The browser sends the first message's preview as the title. Mark it automatic so the
+      // naming extension may replace it, just like the title startTurn derives for other clients.
+      if (input.firstMessage?.trim() && input.title?.trim() && title !== 'New thread') {
+        this.store.setTitleBy(id, 'default');
+      }
     } catch (err) {
       if (warm) { await warm.dispose(); if (input.scratch) rmSync(cwd, { recursive: true, force: true }); }
       if (added) await removeWorktree(added.main, added.tree).catch(() => undefined);
@@ -3557,6 +3611,14 @@ export class ThreadManager {
     const turnId = delivery?.turnId ?? reservedTurnId ?? randomUUID();
     if (askProgress) this.reportTurns.add(turnId);
     const restoreSeat = input.handoverFrom ? this.coordination?.handoverCheckpoint(input.handoverFrom) : undefined;
+    // A task message can name a placeholder branch, including the first new message in a full
+    // fork whose log was copied. Once renamed the check is a cheap branch-name comparison; pure
+    // Chinese text returns before any git command. Never delays the turn.
+    const spokenText = askedText(displayText);
+    const upgradeFromMessage = thread.worktree && isPlaceholderBranch(thread.worktree.branch) && firstBranchSlug(spokenText)
+      ? spokenText
+      : null;
+    let firstMessageText: string | null = upgradeFromMessage;
     try {
       this.store.transaction(() => {
         delivery?.claim();
@@ -3577,6 +3639,7 @@ export class ThreadManager {
           const title = askedText(displayText).split('\n')[0].slice(0, 60) || (storedVideos.length ? storedVideos.every(v => isVideoType(v.mimeType)) ? '视频' : storedVideos[0].name : '图片');
           this.store.updateThread(threadId, { title });
           this.store.setTitleBy(threadId, 'default');
+          firstMessageText = askedText(displayText);
         }
         this.emitThreadEvent(threadId, turnId, 'turn.started', {
           text: promptText,
@@ -3608,6 +3671,8 @@ export class ThreadManager {
         });
       });
     } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
+    // A local, zero-cost upgrade when the first ask already contains English. Never delays the turn.
+    if (firstMessageText) void this.renameWorktreeBranchFromText(threadId, firstMessageText).catch(() => null);
     void this.runTurn(thread, turnId, { text: promptText, images: modelImages });
     return { turnId };
   }
@@ -4139,6 +4204,7 @@ export class ThreadManager {
         if (thread.title === 'New thread' && message.role === 'user' && message.final && message.text.trim()) {
           this.store.updateThread(threadId, { title: message.text.trim().split('\n')[0].slice(0, 60) });
           this.emitThreadEvent(threadId, null, 'thread.updated', {});
+          void this.renameWorktreeBranchFromText(threadId, message.text).catch(() => null);
         }
         this.emitThreadEvent(threadId, null, 'voice.message', { ...message, sessionId: conversation.id });
       },

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -115,6 +116,34 @@ test('after the first turn the chosen agent names the thread by the rules; the q
     await new Promise(r => setTimeout(r, 200));
     assert.equal(h.manager.listThreads({ archived: true }).length, 1);
   } finally { await h.close(); }
+});
+
+test('a Chinese title asks for an English slug and renames the placeholder worktree branch in place', async (t) => {
+  const h = await setup();
+  t.after(() => h.close());
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Tester', '-c', 'user.email=tester@example.com', ...args], { cwd: h.cwd, encoding: 'utf8' });
+  git('init', '--quiet', '--initial-branch=main');
+  git('commit', '--quiet', '--allow-empty', '-m', 'first');
+  await h.api('/api/extensions/autotitle/settings', 'PUT', { agent: 'claude' });
+
+  const askOnce = h.manager.askOnce.bind(h.manager);
+  let branchAsks = 0;
+  h.manager.askOnce = async (agent, text, opts) => {
+    if (text.includes('English git branch slug')) {
+      branchAsks += 1;
+      return 'fix-echo-bridge';
+    }
+    return askOnce(agent, text, opts);
+  };
+
+  const thread = await h.manager.createThread({ agent: 'claude', cwd: h.cwd, worktree: true, title: '登录接口总是超时', firstMessage: '登录接口总是超时，帮我查一下' });
+  const shortId = thread.id.slice(0, 8);
+  assert.equal(thread.worktree?.branch, `calli/${shortId}`);
+  const root = thread.worktree!.root;
+  await h.send(thread.id, '登录接口总是超时，帮我查一下');
+  await wait(() => h.manager.threadView(thread.id).worktree?.branch === 'calli/fix-echo-bridge');
+  assert.equal(branchAsks, 1);
+  assert.equal(h.manager.threadView(thread.id).worktree?.root, root);
 });
 
 test('a title the person set is never renamed, and the second pass only revises automatic titles', async () => {

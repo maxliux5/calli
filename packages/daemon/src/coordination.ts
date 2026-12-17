@@ -688,10 +688,10 @@ export class CoordinationManager {
       const key = typeof input.requestId === 'string' ? input.requestId : '';
       if ((!text && !handoff) || text.length > 32000 || handoff.length > 64000 || !key || key.length > 200) throw new HttpError(400, '需要任务文本或交接文件，文本最多 32000 字符、交接文件最多 64000 字符，并要 request-id');
       const flag = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : null;
-      const asked = { model: flag(input.model), effort: flag(input.effort) };
+      const asked = { model: flag(input.model), effort: flag(input.effort), branchName: flag(input.branchName) };
       // Kept as it was for requests that name neither, so a retry of an older request still matches.
       const handoffKey = handoff ? createHash('sha256').update(handoff).digest('hex') : '';
-      const fingerprint = JSON.stringify([op, input.agent, input.cwd, input.name, input.target, text, handoffKey, ...(asked.model || asked.effort ? [asked.model, asked.effort] : []), ...(input.fork === true ? ['fork', input.worktree === true] : [])]);
+      const fingerprint = JSON.stringify([op, input.agent, input.cwd, input.name, input.target, text, handoffKey, ...(asked.model || asked.effort ? [asked.model, asked.effort] : []), ...(input.fork === true ? ['fork', input.worktree === true] : []), ...(asked.branchName ? [asked.branchName] : [])]);
       const previous = t.deliveries.find(d => d.from === caller && d.key === key);
       if (previous) {
         if (previous.fingerprint !== fingerprint) throw new HttpError(409, 'request-id 已用于另一条消息');
@@ -708,7 +708,7 @@ export class CoordinationManager {
           if (input.cwd) throw new HttpError(400, '分叉成员沿用主线程的目录，不能用 --cwd；要隔离请加 --worktree');
           const lead = this.manager.threadView(t.rootId);
           if (input.agent && input.agent !== lead.agent) throw new HttpError(400, '分叉成员和主线程是同一个实例，不能用 --agent 指定别的');
-          target = await this.forkMember(t, name, input.worktree === true);
+          target = await this.forkMember(t, name, input.worktree === true, asked.branchName, text);
           const d = this.enqueue(t, caller, target, `（你是从主线程分叉出来的子任务「${name}」。上面的对话是主线程的上下文，你只负责下面这件事${lead.status === 'running' ? '；主线程最新一轮的内容不在你的上下文里，以下面的任务为准' : ''}。完成后在最终回复里写清结果，它会自动交回。）\n\n${text}`, 'message', key, fingerprint, handoff);
           this.changed(t);
           this.schedule();
@@ -753,7 +753,7 @@ export class CoordinationManager {
       return d;
     });
   }
-  private async forkMember(t: Team, name: string, worktree: boolean): Promise<string> {
+  private async forkMember(t: Team, name: string, worktree: boolean, branchName?: string | null, taskText = ''): Promise<string> {
     const lead = this.manager.threadView(t.rootId);
     if (!t.agents.includes(lead.agent)) throw new HttpError(403, '实例不在本次协作范围内');
     let turnId: string | undefined;
@@ -761,7 +761,7 @@ export class CoordinationManager {
       turnId = this.store.listEventsOfType(t.rootId, 'turn.done').filter(ev => ev.data.stopReason !== 'cancelled').at(-1)?.turnId ?? undefined;
       if (!turnId) throw new HttpError(409, '主线程还没有完成的轮次可以分叉，请先聊一轮，或改用不带 --fork 的 spawn');
     }
-    const copy = await this.manager.forkThread(t.rootId, { turnId, worktree, grouped: true, forkTag: name });
+    const copy = await this.manager.forkThread(t.rootId, { turnId, worktree, grouped: true, forkTag: name, ...(branchName ? { branchName } : {}), ...(taskText ? { title: taskText } : {}) });
     const permissionMode = await this.permissionFor(t, lead.agent);
     await this.manager.updateThread(copy.id, { title: name, ...(permissionMode ? { permissionMode } : {}) });
     t.members.push({ id: copy.id, name });
@@ -972,7 +972,7 @@ export class CoordinationManager {
     }));
     return lists.flat();
   }
-  private async spawnRemote(t: Team, ref: string, name: string, cwdInput: unknown, asked: { model: string | null; effort: string | null }): Promise<string> {
+  private async spawnRemote(t: Team, ref: string, name: string, cwdInput: unknown, asked: { model: string | null; effort: string | null; branchName?: string | null }): Promise<string> {
     const { agent, host } = remoteRef(ref)!;
     const hosts = this.remoteHosts();
     const cwd = typeof cwdInput === 'string' ? cwdInput.trim() : '';
@@ -989,7 +989,7 @@ export class CoordinationManager {
     const usual = t.defaults?.[ref];
     // In a git repository the member works in a worktree of its own, on a new branch, so what is checked out over there stays as it is. A machine on an older version does not know the question: it gets the folder itself.
     const tree = await hosts.call<{ available?: boolean }>(host, 'GET', `/api/worktree-options?cwd=${encodeURIComponent(cwd)}`).catch((): { available?: boolean } => ({}));
-    const make = (model: string | null, effort: string | null) => hosts.call<Record<string, any>>(host, 'POST', '/api/threads', { agent, cwd, title: name, model, effort, permissionMode, ...(tree.available ? { worktree: true } : {}) });
+    const make = (model: string | null, effort: string | null) => hosts.call<Record<string, any>>(host, 'POST', '/api/threads', { agent, cwd, title: name, model, effort, permissionMode, ...(asked.branchName ? { branchName: asked.branchName } : {}), ...(tree.available ? { worktree: true } : {}) });
     const leaned = Boolean(usual && ((!asked.model && usual.model) || (!asked.effort && usual.effort)));
     const child = await make(asked.model ?? usual?.model ?? null, asked.effort ?? usual?.effort ?? null).catch((err) => {
       if (leaned && err instanceof HttpError && err.status === 400) return make(asked.model, asked.effort);

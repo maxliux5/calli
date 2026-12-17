@@ -16,6 +16,135 @@ export const WORKTREES_DIR = '.worktrees';
 const MAX_UNTRACKED_FILES = 5000;
 const MAX_UNTRACKED_BYTES = 500 * 1024 * 1024;
 
+/** Longest semantic part of an automatically named branch. */
+export const MAX_BRANCH_SLUG = 40;
+
+/**
+ * Turns a title, tag or task text into the ASCII kebab-case part of a branch name. Text with no
+ * ASCII letters or digits (for example a Chinese title) yields an empty string so the caller can
+ * keep the short-id placeholder until an English name is available.
+ */
+export function slugifyBranchName(text: string): string {
+  let value = String(text ?? '').normalize('NFKD');
+  // Decorative labels carry no meaning for the branch: "# 任务卡 1:", "[调研]", "Re:".
+  for (let i = 0; i < 3; i++) {
+    const next = value
+      .replace(/^\s*calli\//i, '')
+      .replace(/^\s*#\s*(?:任务卡|task(?:\s+card)?)\s*\d+\s*[:：\-–—]?\s*/i, '')
+      .replace(/^\s*\[[^\]]{1,30}\]\s*/, '')
+      .replace(/^\s*(?:re|fw|fwd)\s*:\s*/i, '');
+    if (next === value) break;
+    value = next;
+  }
+  value = value
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/&/g, ' and ')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase();
+  let slug = value.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (slug.length > MAX_BRANCH_SLUG) {
+    slug = slug.slice(0, MAX_BRANCH_SLUG);
+    const lastWord = slug.lastIndexOf('-');
+    if (lastWord >= 32) slug = slug.slice(0, lastWord);
+    slug = slug.replace(/-+$/g, '');
+  }
+  // The character whitelist already excludes these; keep the ref-format rules explicit.
+  if (!slug || slug === '.' || slug === '..' || slug.includes('..') || slug.includes('@{') || slug.endsWith('.lock')) return '';
+  return slug;
+}
+
+/** The first candidate that contains an ASCII slug, so a Chinese tag does not hide an English task. */
+export function firstBranchSlug(...candidates: unknown[]): string {
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const slug = slugifyBranchName(candidate);
+    if (slug) return slug;
+  }
+  return '';
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Whether a branch is still the automatically generated short-id placeholder. */
+export function isPlaceholderBranch(branch: string, prefix = 'calli'): boolean {
+  return new RegExp(`^${escapeRegExp(prefix)}/[0-9a-f]{8}(?:-\\d+)?$`).test(branch);
+}
+
+async function localBranchExists(main: string, branch: string): Promise<boolean> {
+  return git(main, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
+}
+
+/** True when any remote-tracking ref has the same name, so a new local branch would collide on push. */
+async function remoteBranchExists(main: string, branch: string): Promise<boolean> {
+  const out = await git(main, ['for-each-ref', '--format=%(refname)', 'refs/remotes']).catch(() => '');
+  const suffix = `/${branch}`;
+  return out.split('\n').some((line) => {
+    const ref = line.trim();
+    if (!ref.startsWith('refs/remotes/') || !ref.endsWith(suffix)) return false;
+    const rest = ref.slice('refs/remotes/'.length);
+    const slash = rest.indexOf('/');
+    // Skip the remote name itself; the rest is the branch.
+    return slash >= 0 && rest.slice(slash + 1) === branch;
+  });
+}
+
+/**
+ * Picks a branch that exists neither locally nor on a known remote. `preferred` is raw title/tag
+ * text; when it has no ASCII slug the short-id fallback is used.
+ */
+export async function pickAvailableBranch(main: string, preferred: string, fallbackShortId: string, prefix = 'calli'): Promise<string> {
+  const slug = slugifyBranchName(preferred);
+  const shortId = slugifyBranchName(fallbackShortId).slice(0, 40) || 'thread';
+  const base = `${prefix}/${slug || shortId}`;
+  const available = async (branch: string) =>
+    !(await localBranchExists(main, branch)) && !(await remoteBranchExists(main, branch));
+  if (await available(base)) return base;
+  for (let n = 2; n <= 99; n++) {
+    const candidate = `${base}-${n}`;
+    if (await available(candidate)) return candidate;
+  }
+  // A busy name should still converge; the id disambiguates, a counter handles repeats.
+  for (let n = 2; ; n++) {
+    const candidate = `${base}-${shortId.slice(0, 4)}-${n}`;
+    if (await available(candidate)) return candidate;
+  }
+}
+
+/**
+ * Renames an untouched placeholder branch in place. The directory never moves. Returns the new
+ * branch, or null when the branch is not an automatic placeholder, HEAD has moved, or it already
+ * has an upstream/remote copy.
+ */
+export async function renameWorktreeBranch(
+  main: string,
+  root: string,
+  oldBranch: string,
+  desiredSlug: string,
+  prefix = 'calli',
+): Promise<string | null> {
+  if (!existsSync(root) || !lstatSync(root).isDirectory()) return null;
+  if (!isPlaceholderBranch(oldBranch, prefix)) return null;
+  const head = await git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD']).then((s) => s.trim(), () => '');
+  if (head !== oldBranch) return null;
+  const hasUpstream = await git(root, ['rev-parse', '--abbrev-ref', `${oldBranch}@{u}`]).then(() => true, () => false);
+  if (hasUpstream) return null;
+  if (await remoteBranchExists(main, oldBranch)) return null;
+  const slug = slugifyBranchName(desiredSlug);
+  if (!slug) return null;
+  const base = `${prefix}/${slug}`;
+  if (base === oldBranch) return oldBranch;
+  const next = await pickAvailableBranch(main, slug, oldBranch.slice(prefix.length + 1), prefix);
+  try {
+    await git(root, ['branch', '-m', oldBranch, next]);
+    return next;
+  } catch {
+    return null;
+  }
+}
+
 /** Where a directory stands in a git repository. */
 export interface Checkout {
   /** The root of the checkout the directory is in: the repository itself or one of its worktrees. */
@@ -127,11 +256,20 @@ async function carryChanges(from: string, to: string): Promise<void> {
 }
 
 /**
- * Adds a worktree named `name` on a new branch, at the commit `from` is on, with whatever is not
- * committed there brought along. On any failure nothing is left behind.
+ * Adds a worktree at `.worktrees/<dirName>` on a new branch, at the commit `from` is on, with
+ * whatever is not committed there brought along. The directory name and branch name are
+ * independent: callers pick a semantic branch while the directory stays the stable short id.
+ * On any failure nothing is left behind.
  */
-export async function addWorktree(from: Checkout, name: string): Promise<Worktree> {
-  const tree: Worktree = { root: join(from.main, WORKTREES_DIR, name), branch: `calli/${name}` };
+export async function addWorktree(
+  from: Checkout,
+  dirName: string,
+  opts: { branch?: string; prefix?: string } = {},
+): Promise<Worktree> {
+  const prefix = opts.prefix ?? 'calli';
+  const branch = opts.branch ?? `${prefix}/${dirName}`;
+  if (branch.startsWith('-')) throw new Error(`invalid branch name: ${branch}`);
+  const tree: Worktree = { root: join(from.main, WORKTREES_DIR, dirName), branch };
   if (existsSync(tree.root)) throw new Error(`${tree.root} already exists`);
   await ignoreWorktreesDir(from.main);
   await git(from.top, ['worktree', 'add', '--quiet', '-b', tree.branch, tree.root, 'HEAD']);

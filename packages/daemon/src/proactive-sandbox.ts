@@ -3,14 +3,16 @@
  * module knows nothing about the store, threads or HTTP — the proactive service wires it.
  *
  * Every matter's sandbox is a worktree of the target repository under `<repo>/.worktrees/`
- * on a branch of its own, `calli/proactive/<matterId>`, created from the repository's default
- * branch. Merges are `--no-ff` and carry the trailer `Calli-Proactive: <matterId>`; reverting
- * walks HEAD for commits carrying that trailer, newest first.
+ * on a branch of its own, named `calli/proactive/<slug>-<matter>` when its title has an ASCII
+ * slug and otherwise keeping the historical `calli/proactive/<matterId>`. It starts from the
+ * repository's default branch. Merges are `--no-ff` and carry the trailer
+ * `Calli-Proactive: <matterId>`; reverting walks HEAD for commits carrying that trailer, newest first.
  */
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { HttpError } from './errors.js';
+import { MAX_BRANCH_SLUG, pickAvailableBranch, slugifyBranchName } from './worktrees.js';
 
 /** Where every sandbox worktree of a repository lives. */
 const WORKTREES_DIR = '.worktrees';
@@ -137,9 +139,49 @@ async function defaultBranch(cwd: string): Promise<string> {
 }
 
 export class ProactiveSandbox {
-  /** The branch a matter's sandbox lives on: `calli/proactive/<matterId>`. */
+  /** The historical branch a matter's sandbox lives on, kept for existing sandboxes. */
   static branchFor(matterId: string): string {
     return `calli/proactive/${matterId}`;
+  }
+
+  /** Short stable suffix that ties a semantic branch back to its matter. */
+  private static shortMatterId(matterId: string): string {
+    return slugifyBranchName(matterId).slice(0, 8) || 'matter';
+  }
+
+  /** The semantic branch preferred for a new run, or null when the title has no ASCII slug. */
+  static semanticBranchFor(matterId: string, title?: string): string | null {
+    const shortId = ProactiveSandbox.shortMatterId(matterId);
+    // Reserve the separator and matter suffix inside the same 40-character slug budget. Without
+    // this, pickAvailableBranch's own 40-character cut can remove the suffix used to find the
+    // branch on later changes/merge/discard calls.
+    const slugBudget = MAX_BRANCH_SLUG - 1 - shortId.length;
+    const slug = slugifyBranchName(title ?? '').slice(0, slugBudget).replace(/-+$/g, '');
+    return slug ? `calli/proactive/${slug}-${shortId}` : null;
+  }
+
+  /** Every local proactive branch, newest commit first. */
+  private static async branches(repo: string): Promise<string[]> {
+    const out = await git(repo, [
+      'for-each-ref', '--sort=-committerdate', '--format=%(refname)', 'refs/heads/calli/proactive',
+    ]).catch(() => '');
+    return out.split('\n').map(line => line.trim())
+      .filter(ref => ref.startsWith('refs/heads/'))
+      .map(ref => ref.slice('refs/heads/'.length));
+  }
+
+  /**
+   * Finds the branch a matter used before semantic names existed. An explicit run branch wins;
+   * otherwise the exact historical name wins, then a semantic branch ending in the matter suffix.
+   */
+  private static async resolveBranch(repo: string, matterId: string, explicit?: string | null): Promise<string> {
+    const legacy = ProactiveSandbox.branchFor(matterId);
+    if (explicit && await branchExists(repo, explicit)) return explicit;
+    if (await branchExists(repo, legacy)) return legacy;
+    const short = ProactiveSandbox.shortMatterId(matterId);
+    const suffix = new RegExp(`-${short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:-\\d+)?$`);
+    const matches = (await ProactiveSandbox.branches(repo)).filter(branch => suffix.test(branch.slice(branch.lastIndexOf('/') + 1)));
+    return matches[0] ?? legacy;
   }
 
   /** Where a matter's sandbox worktree lives: `<repo>/.worktrees/calli-proactive-<matterId>`. */
@@ -148,38 +190,48 @@ export class ProactiveSandbox {
   }
 
   /**
-   * Creates the worktree `<repo>/.worktrees/calli-proactive-<matterId>` on
-   * `calli/proactive/<matterId>`, branching from the default branch. When both already exist
-   * they are reused as-is (a discarded run starts over; a live one continues). Rejects a
-   * repository with no commits, a bare repo, or a branch name already checked out elsewhere.
+   * Creates the worktree `<repo>/.worktrees/calli-proactive-<matterId>` on a new branch from the
+   * default branch. A readable title produces `calli/proactive/<slug>-<shortMatterId>`; without
+   * one the historical `calli/proactive/<matterId>` name is used. Existing worktrees and both
+   * branch naming schemes are reused as-is. Rejects a repository with no commits, a bare repo, or
+   * a branch name already checked out elsewhere.
    */
-  async prepare(repoPath: string, matterId: string): Promise<{ root: string; branch: string }> {
+  async prepare(repoPath: string, matterId: string, opts: { title?: string } = {}): Promise<{ root: string; branch: string }> {
     assertMatterId(matterId);
     const repo = resolve(repoPath);
     await assertRepository(repo);
-    const branch = ProactiveSandbox.branchFor(matterId);
+    const legacy = ProactiveSandbox.branchFor(matterId);
     const root = ProactiveSandbox.worktreeFor(repoPath, matterId);
     await ignoreWorktreesDir(repo);
     await git(repo, ['worktree', 'prune']);
     const registered = await worktreeRoots(repo);
-    const hasBranch = await branchExists(repo, branch);
     if (registered.some(path => samePath(path, root))) {
-      if (!hasBranch) throw new HttpError(409, `沙盒 worktree ${root} 还在，但它的分支 ${branch} 已不存在；请手动删掉这个目录后重试`);
-      return { root, branch }; // a live run continues where it is
+      // The directory is the stable identity of the sandbox; keep whatever branch it has.
+      const current = await git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD']).then(s => s.trim(), () => '');
+      if (!current || !(await branchExists(repo, current))) {
+        throw new HttpError(409, `沙盒 worktree ${root} 还在，但它的分支 ${current || legacy} 已不存在；请手动删掉这个目录后重试`);
+      }
+      return { root, branch: current }; // a live run continues where it is
     }
-    if (hasBranch) {
+    const existing = await ProactiveSandbox.resolveBranch(repo, matterId);
+    if (await branchExists(repo, existing)) {
       // The worktree was lost but the branch lives: hang a fresh checkout of it back on.
       if (existsSync(root)) throw new HttpError(409, `${root} 已存在，但不是本仓库的 worktree；请手动移走或删除后再试`);
-      await git(repo, ['worktree', 'add', '--quiet', root, branch]).catch((err: GitError) => {
+      await git(repo, ['worktree', 'add', '--quiet', root, existing]).catch((err: GitError) => {
         const elsewhere = /already checked out at '(.+)'/.exec(err.stderr)?.[1];
         throw new HttpError(409, elsewhere
-          ? `分支 ${branch} 已在别处检出（${elsewhere}）；沙盒无法共用，请先处理那个 worktree`
-          : `无法把分支 ${branch} 挂回 ${root}：${err.message}`);
+          ? `分支 ${existing} 已在别处检出（${elsewhere}）；沙盒无法共用，请先处理那个 worktree`
+          : `无法把分支 ${existing} 挂回 ${root}：${err.message}`);
       });
-      return { root, branch };
+      return { root, branch: existing };
     }
+    if (existsSync(root)) throw new HttpError(409, `${root} 已存在，但不是本仓库的 worktree；请手动移走或删除后再试`);
     // A fresh run branches from the default branch; git itself refuses a branch checked out elsewhere.
     const base = await defaultBranch(repo);
+    const semantic = ProactiveSandbox.semanticBranchFor(matterId, opts.title);
+    const branch = semantic
+      ? await pickAvailableBranch(repo, semantic.slice('calli/proactive/'.length), matterId, 'calli/proactive')
+      : legacy;
     await git(repo, ['worktree', 'add', '--quiet', '-b', branch, root, base]).catch((err: GitError) => {
       if (/already exists/i.test(err.stderr)) throw new HttpError(409, `${root} 已存在，但不是本仓库的 worktree；请手动移走或删除后再试`);
       throw new HttpError(409, `无法从 ${base} 切出沙盒分支 ${branch}：${err.message}`);
@@ -191,11 +243,11 @@ export class ProactiveSandbox {
    * What the matter's branch changed: `git diff --numstat` from its merge-base with the
    * default branch to the branch tip. Binary files count as 0/0 and are listed.
    */
-  async changes(repoPath: string, matterId: string): Promise<SandboxChanges> {
+  async changes(repoPath: string, matterId: string, explicitBranch?: string | null): Promise<SandboxChanges> {
     assertMatterId(matterId);
     const repo = resolve(repoPath);
     await assertRepository(repo);
-    const branch = ProactiveSandbox.branchFor(matterId);
+    const branch = await ProactiveSandbox.resolveBranch(repo, matterId, explicitBranch);
     if (!(await branchExists(repo, branch))) throw new HttpError(404, `沙盒分支 ${branch} 不存在：该事项还没有准备过沙盒`);
     const base = await defaultBranch(repo);
     const mergeBase = (await git(repo, ['merge-base', base, branch])).trim();
@@ -223,11 +275,11 @@ export class ProactiveSandbox {
    * anything else is an error for the person to see, never a forced switch or stash. The merge
    * commit message ends with the trailer line `Calli-Proactive: <matterId>`. Returns its SHA.
    */
-  async merge(repoPath: string, matterId: string): Promise<{ commit: string }> {
+  async merge(repoPath: string, matterId: string, explicitBranch?: string | null): Promise<{ commit: string }> {
     assertMatterId(matterId);
     const repo = resolve(repoPath);
     await assertRepository(repo);
-    const branch = ProactiveSandbox.branchFor(matterId);
+    const branch = await ProactiveSandbox.resolveBranch(repo, matterId, explicitBranch);
     if (!(await branchExists(repo, branch))) throw new HttpError(404, `沙盒分支 ${branch} 不存在：该事项还没有准备过沙盒`);
     const base = await defaultBranch(repo);
     await assertReadyForHead(repo, base, '合入沙盒改动');
@@ -250,10 +302,9 @@ export class ProactiveSandbox {
   }
 
   /** Removes the worktree and deletes the branch. Gone means gone: no trace must remain. */
-  async discard(repoPath: string, matterId: string): Promise<void> {
+  async discard(repoPath: string, matterId: string, explicitBranch?: string | null): Promise<void> {
     assertMatterId(matterId);
     const repo = resolve(repoPath);
-    const branch = ProactiveSandbox.branchFor(matterId);
     const root = ProactiveSandbox.worktreeFor(repoPath, matterId);
     const inRepo = await git(repo, ['rev-parse', '--git-dir']).then(() => true, () => false);
     if (!inRepo) {
@@ -261,6 +312,7 @@ export class ProactiveSandbox {
       if (existsSync(root)) rmSync(root, { recursive: true, force: true });
       return;
     }
+    const branch = await ProactiveSandbox.resolveBranch(repo, matterId, explicitBranch);
     await git(repo, ['worktree', 'prune']);
     const registered = await worktreeRoots(repo);
     if (registered.some(path => samePath(path, root))) await git(repo, ['worktree', 'remove', '--force', root]);

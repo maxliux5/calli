@@ -77,6 +77,46 @@ test('prepare opens a worktree on its own branch from the default branch, and re
   assert.equal(git(fresh.root, 'rev-parse', 'HEAD'), git(dir, 'rev-parse', 'main'));
 });
 
+test('a titled run gets a semantic branch, while a historical branch is reused and remains operable', async () => {
+  const dir = repo();
+  const matterId = '12345678-1234-1234-1234-123456789abc';
+  const tree = await sandbox.prepare(dir, matterId, { title: '修复 Echo Bridge 超时' });
+  assert.equal(tree.branch, 'calli/proactive/echo-bridge-12345678');
+  assert.equal(tree.root, join(dir, '.worktrees', `calli-proactive-${matterId}`));
+  assert.equal((await sandbox.changes(dir, matterId)).files.length, 0);
+
+  commitIn(tree.root, 'semantic.md', 'work\n', matterId);
+  assert.equal((await sandbox.changes(dir, matterId)).files.length, 1, 'changes finds the semantic branch without an explicit name');
+  await sandbox.merge(dir, matterId);
+  await sandbox.discard(dir, matterId);
+  assert.equal(git(dir, 'branch', '--list', 'calli/proactive/echo-bridge-12345678'), '');
+
+  const legacyRepo = repo();
+  git(legacyRepo, 'branch', 'calli/proactive/m-old');
+  const reused = await sandbox.prepare(legacyRepo, 'm-old', { title: 'A Different Title' });
+  assert.equal(reused.branch, 'calli/proactive/m-old');
+  assert.equal(git(reused.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/proactive/m-old');
+});
+
+test('a long title keeps the matter suffix within the branch slug budget and remains resolvable', async () => {
+  const dir = repo();
+  const matterId = 'abcdef12-1234-1234-1234-123456789abc';
+  const shortId = 'abcdef12';
+  const title = 'Fix remote agent hub proactive sandbox branch naming bug';
+  const tree = await sandbox.prepare(dir, matterId, { title });
+  const leaf = tree.branch.slice('calli/proactive/'.length);
+  assert.ok(leaf.length <= 40, `${leaf} is ${leaf.length} characters`);
+  assert.ok(leaf.endsWith(`-${shortId}`), `${leaf} lost its matter suffix`);
+
+  // No explicit branch is passed here: later operations must find it by the matter suffix.
+  assert.deepEqual(await sandbox.changes(dir, matterId), { files: [] });
+  commitIn(tree.root, 'long-title.md', 'work\n', matterId);
+  assert.equal((await sandbox.changes(dir, matterId)).files.length, 1);
+  await sandbox.discard(dir, matterId);
+  assert.equal(existsSync(tree.root), false);
+  assert.equal(git(dir, 'branch', '--list', tree.branch), '');
+});
+
 test('prepare refuses an empty repository and a bare one', async () => {
   const empty = join(scratch, 'no-commits-yet');
   mkdirSync(empty);
