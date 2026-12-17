@@ -1,0 +1,68 @@
+.auto-compact-settings {
+  margin-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.auto-compact-advanced {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 0 8px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.auto-compact-advanced svg {
+  flex-shrink: 0;
+}
+
+.auto-compact-fields {
+  display: grid;
+  gap: 10px;
+  padding: 2px 0 12px;
+}
+
+.auto-compact-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  font-size: 13px;
+}
+
+.auto-compact-field > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.auto-compact-field input {
+  width: 132px;
+  min-width: 0;
+  padding: 7px 9px;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.auto-compact-fields .panel-hint {
+  margin: 2px 0 0;
+  line-height: 1.6;
+}
+
+@media (max-width: 560px) {
+  .auto-compact-field {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .auto-compact-field input {
+    width: 100%;
+  }
+}

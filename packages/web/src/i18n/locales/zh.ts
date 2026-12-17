@@ -1079,6 +1079,14 @@ export const zh = {
   'general.autoArchiveDays': (days: number) => `${days} 天前`,
   'general.startupHint': '此设置在连接这台机器的设备间共用。最近会话按活动时间选择，没有会话时打开新会话页面。',
   'general.saving': '正在保存…',
+  'compaction.title': '长对话自动压缩',
+  'compaction.hint': '主对话和带队督办会话超过软上限时先压缩；空闲会话收到定时或督办消息前先压缩。',
+  'compaction.advanced': '高级设置',
+  'compaction.softLimit': '主对话软上限 · tokens',
+  'compaction.idleMinutes': '空闲分钟',
+  'compaction.idleTokens': '空闲压缩阈值 · tokens',
+  'compaction.advancedHint': '软上限填 0 可关闭，范围 100000–10000000；空闲分钟 1–1440；空闲阈值 50000–10000000。连续两次压缩后仍占用至少 90% 时，本会话暂停自动压缩。',
+  'compaction.invalid': '请输入允许范围内的整数。',
 
   // Appearance
   'appearance.title': '外观',

@@ -67,6 +67,39 @@ import { askedText } from './util.js';
 import { MessageEdits } from './message-edits.js';
 import { addWorktree, classifyWorkCategory, inferWorkCategory, firstWorkSlug, isPlaceholderBranch, pickAvailableBranch, removeWorktree, renameWorktreeBranch as renameGitWorktreeBranch, countChanges, findCheckout, initRepository, samePath, worktreeDirectoryLeaf, worktreeLeftovers, worktreeRepoMain, WORK_CATEGORIES, type Checkout, type Worktree, type WorkCategory } from './worktrees.js';
 import { isProbeSession } from './local-sessions.js';
+import {
+  AutoCompactGovernor,
+  decideCompaction,
+  type CompactionDecision,
+  type CompactionSettings,
+  type CompactionRunResult,
+} from './auto-compact.js';
+
+/** The subset of turn-start metadata that says whether a person authored the message. */
+export interface TurnOriginInput {
+  fromUser?: boolean;
+  /** Authenticated human inbound from an external chat surface; unlike fromUser, it changes no prompt context. */
+  human?: boolean;
+  scheduled?: unknown;
+  review?: boolean;
+  proactive?: unknown;
+  autoContinuation?: boolean;
+  handoverFrom?: string;
+  handover?: unknown;
+  dispatchRunId?: string;
+}
+
+/** The existing `fromUser` origin rules, shared by event attribution and the idle clock. */
+export function isPersonTurnInput(input: TurnOriginInput, delivery?: unknown): boolean {
+  return input.fromUser === true && !delivery
+    && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation
+    && !input.handoverFrom && !input.handover && !input.dispatchRunId;
+}
+
+/** Unattended wakeups never count as human activity, even when they carry a channel summary. */
+export function isHumanTurnInput(input: TurnOriginInput, delivery?: unknown): boolean {
+  return input.human === true || isPersonTurnInput(input, delivery);
+}
 
 type SessionContext = Pick<ThreadRecord, 'id' | 'agent' | 'cwd' | 'permissionMode' | 'workMode' | 'model' | 'effort' | 'speed'> & { agentSessionId?: string | null; title?: string };
 export interface DraftSessionInput {
@@ -210,6 +243,8 @@ interface QueuedTurn {
   references?: string[];
   /** Typed by the person into this thread, rather than sent in by the hub. */
   fromUser?: boolean;
+  /** Authenticated human input from an external chat surface. */
+  human?: boolean;
   /** Optional key so newer pending system nudges/wakes replace an older queued copy in place. */
   replaceKey?: string;
   /** Lower-priority automated turn that yields ahead of human-authored queued messages. */
@@ -518,6 +553,7 @@ export class ThreadManager {
     this.references = new ContextReferences(store, this);
     this.previewNotes = new PreviewNotes(store, this);
     this.injections = new Injections(store);
+    this.autoCompact = new AutoCompactGovernor(store);
     this.autoHandover = new AutoHandover(store, this);
     this.quotaResume = new QuotaResume(store, this, this.autoHandover);
     this.autoRetry = new AutoRetry(store, this);
@@ -550,6 +586,9 @@ export class ThreadManager {
 
   /** Same-topic main-chat supervision: inspect, answer, nudge, and watch fork branches. */
   readonly topicSupervision: TopicSupervision;
+
+  /** Idle/soft-limit compaction policy, per-thread human clock and loop circuit breaker. */
+  readonly autoCompact: AutoCompactGovernor;
 
   /** Records a structured supervision action in the supervising thread's timeline. */
   recordSupervisionAction(threadId: string, turnId: string | null, data: Record<string, unknown>): void {
@@ -1861,6 +1900,14 @@ export class ThreadManager {
       startupPage: value?.startupPage === 'recent-thread' ? 'recent-thread' : 'new-thread',
       autoArchiveDays: storedAutoArchiveDays(value?.autoArchiveDays),
     };
+  }
+
+  compactionSettings(): CompactionSettings {
+    return this.autoCompact.settings();
+  }
+
+  saveCompactionSettings(input: unknown): CompactionSettings {
+    return this.autoCompact.saveSettings(input);
   }
 
   saveGeneralSettings(input: unknown): GeneralSettings {
@@ -3507,6 +3554,12 @@ export class ThreadManager {
     beforeStart?: (turnId: string) => void,
     personalControl?: { assistantSay: string; authorize?: () => void },
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
+    // Record receipt before the per-thread setup chain. A human message queued behind a running
+    // turn resets the idle clock now; the unattended turns it waits behind do not.
+    if (!fromQueue && isHumanTurnInput(input, delivery)) {
+      this.autoCompact.noteHuman(threadId);
+      if (/^\/compact(?:\s|$)/.test(typeof input.text === 'string' ? input.text.trim() : '')) this.autoCompact.resetManual(threadId);
+    }
     // Setup may await discovery or an idle runtime refresh. Keep competing sends in order.
     const previous = this.startingTurns.get(threadId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(() => this.startTurnReady(threadId, input, delivery, fromQueue, reservedTurnId, beforeStart, personalControl));
@@ -3521,17 +3574,19 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; dispatchRunId?: string; replaceKey?: string; lowPriority?: boolean; delegate?: boolean },
+    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; human?: boolean; dispatchRunId?: string; replaceKey?: string; lowPriority?: boolean; delegate?: boolean },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
     beforeStart?: (turnId: string) => void,
     personalControl?: { assistantSay: string; authorize?: () => void },
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
-    const thread = this.getThread(threadId);
+    let thread = this.getThread(threadId);
     if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
     const originalText = typeof input.text === 'string' ? input.text.trim() : '';
+    const personOrigin = isPersonTurnInput(input, delivery);
+    const humanOrigin = input.human === true || personOrigin;
     const queuedAttachments = this.queuedReferenceInputs.get(input);
     const humanAttachments = queuedAttachments !== undefined || input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.channel && !input.dispatchRunId;
     const reference = this.references.prepare(threadId, originalText, humanAttachments, input.handoverFrom, queuedAttachments ?? input.references);
@@ -3588,7 +3643,7 @@ export class ThreadManager {
         : -1;
       if (replaceIndex < 0 && queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
-      const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}), ...(input.delegate ? { delegate: true } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: replaceIndex >= 0 ? queue[replaceIndex]!.id : randomUUID(), text: reference.displayText, ...(input.displayText !== undefined ? { displayText: referenceDisplay(input.displayText, reference.references) } : {}), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.replaceKey ? { replaceKey: input.replaceKey } : {}), ...(input.lowPriority ? { lowPriority: true } : {}) };
+      const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}), ...(input.delegate ? { delegate: true } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: replaceIndex >= 0 ? queue[replaceIndex]!.id : randomUUID(), text: reference.displayText, ...(input.displayText !== undefined ? { displayText: referenceDisplay(input.displayText, reference.references) } : {}), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.human ? { human: true } : {}), ...(input.replaceKey ? { replaceKey: input.replaceKey } : {}), ...(input.lowPriority ? { lowPriority: true } : {}) };
       if (replaceIndex >= 0) {
         const nextQueue = [...queue];
         nextQueue[replaceIndex] = queued;
@@ -3604,6 +3659,22 @@ export class ThreadManager {
         this.setQueue(threadId, [...queue, queued]);
       }
       return { queued: true, id: queued.id };
+    }
+
+    // This turn now owns the idle thread. Only an actual compaction adds an await here; ordinary
+    // turns keep their original setup timing. Slash commands manage themselves.
+    if (!/^\/\S+/.test(originalText)) {
+      const compaction = this.autoCompactDecision(thread, humanOrigin);
+      if (compaction) {
+        try {
+          // A concurrent trigger shares the in-flight promise; it cannot issue a second `/compact`.
+          await this.autoCompact.runExclusive(thread.id, () => this.performAutoCompact(thread, compaction));
+        } catch {
+          // Compaction is an optimization. Never lose or delay the accepted message over it.
+        }
+        // A timeout may have dropped the session; resume from the freshly stored native session id.
+        thread = this.getThread(threadId);
+      }
     }
 
     if ((mentions || input.collaboration) && !this.coordination?.metadata(threadId)) {
@@ -3749,7 +3820,8 @@ export class ThreadManager {
           workMode: thread.workMode ?? 'execute',
           ...(delivery ? { coordination: delivery.source } : {}),
           ...(fromUser ? { fromUser: true } : {}),
-          userOrigin: input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.dispatchRunId ? 'person' : 'hub',
+          ...(humanOrigin ? { human: true } : {}),
+          userOrigin: personOrigin ? 'person' : 'hub',
           ...(personalHuman ? { personalOrigin: 'person' } : {}),
           ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}),
           ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}),
@@ -4030,7 +4102,7 @@ export class ThreadManager {
     this.dispatchingQueues.add(threadId);
     if (rest.length) this.queues.set(threadId, rest);
     else this.queues.delete(threadId);
-    const input = { workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.delegate ? { delegate: true } : {}), ...(next.dispatchRunId ? { dispatchRunId: next.dispatchRunId } : {}) };
+    const input = { workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, human: next.human, ...(next.delegate ? { delegate: true } : {}), ...(next.dispatchRunId ? { dispatchRunId: next.dispatchRunId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
     this.startTurn(threadId, input, undefined, true, undefined, undefined, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
@@ -4142,6 +4214,117 @@ export class ThreadManager {
     for (const id of [...this.sessions.keys()]) await this.dropSession(id, 'shutdown');
     this.sessions.clear();
     this.sessionAdapters.clear();
+  }
+
+  /**
+   * Synchronous so a turn that does not need compaction keeps the original setup timing. Expensive
+   * lineage/human lookups run only when the measured context can actually cross a threshold.
+   */
+  private autoCompactDecision(thread: ThreadRecord, human: boolean): CompactionDecision | null {
+    const settings = this.autoCompact.settings();
+    const adapter = this.adapters.get(thread.agent);
+    if (!settings.enabled || adapter?.capabilities.compact !== true || this.running.has(thread.id)
+      || this.autoCompact.status(thread.id).circuitOpen) return null;
+    const context = this.store.lastContextObservation(thread.id);
+    const tokens = context?.tokens ?? null;
+    const lastHumanAt = !human && tokens !== null && tokens >= settings.idleTokens
+      ? this.persistedHumanAt(thread.id)
+      : null;
+    const isMainOrLead = tokens !== null && settings.mainSoftWindowTokens > 0 && tokens >= settings.mainSoftWindowTokens
+      && this.isAutoCompactMainThread(thread);
+    return decideCompaction({
+      now: Date.now(),
+      settings,
+      supportsCompact: adapter?.capabilities.compact === true,
+      busy: this.running.has(thread.id),
+      slashCommand: false,
+      human,
+      isMainOrLead,
+      circuitOpen: this.autoCompact.status(thread.id).circuitOpen,
+      lastHumanAt,
+      context,
+    });
+  }
+
+  private persistedHumanAt(threadId: string): number | null {
+    const stored = Date.parse(this.store.lastHumanMessageAt(threadId) ?? '');
+    return this.autoCompact.lastHumanAt(threadId, Number.isFinite(stored) ? stored : null);
+  }
+
+  /** Main conversation, its Router predecessors, and parents with actively supervised branches. */
+  private isAutoCompactMainThread(thread: ThreadRecord): boolean {
+    if (this.personal.router.status().threadId === thread.id || this.store.isRouterThread(thread.id)) return true;
+    const supervised = this.store.listThreads().filter(candidate => candidate.id !== thread.id && candidate.supervised && !candidate.archivedAt);
+    return supervised.some(child => this.topicSupervision.supervisorOf(child.id)?.id === thread.id);
+  }
+
+  /** One silent `/compact` turn. Its lifecycle is marked background so push services ignore it. */
+  private async performAutoCompact(thread: ThreadRecord, decision: CompactionDecision): Promise<CompactionRunResult> {
+    const before = this.store.lastContextObservation(thread.id);
+    const beforeSeq = before?.seq ?? 0;
+    const beforeTokens = before?.tokens ?? null;
+    const turnId = randomUUID();
+    let outcome: CompactionRunResult['outcome'] = 'completed';
+    let reasonCode: string | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    this.emitThreadEvent(thread.id, turnId, 'turn.started', {
+      text: '', displayText: '', background: true, source: 'background',
+      autoCompact: true, compactionTrigger: decision.trigger,
+    });
+    try {
+      const session = await this.ensureSession(thread);
+      const prompt = session.prompt({ text: '/compact', images: [] }, this.hooksFor(thread.id, turnId))
+        .then(result => ({ result }))
+        .catch(error => ({ error }));
+      const timedOut = new Promise<'timeout'>(resolve => {
+        timer = setTimeout(() => resolve('timeout'), 30_000);
+        timer.unref?.();
+      });
+      const first = await Promise.race([prompt, timedOut]);
+      if (first === 'timeout') {
+        outcome = 'timeout';
+        reasonCode = 'compact_timeout';
+        await session.cancel().catch(() => undefined);
+        const settled = await Promise.race([
+          prompt.then(() => 'settled' as const),
+          new Promise<'pending'>(resolve => { const t = setTimeout(() => resolve('pending'), 2_000); t.unref?.(); }),
+        ]);
+        // A compaction still owns the agent process. Drop it rather than letting the original
+        // prompt collide with a turn that is still winding down; the next turn resumes by session id.
+        if (settled === 'pending') await this.dropSession(thread.id, 'auto_compact_timeout').catch(() => undefined);
+      } else if ('error' in first || first.result.stopReason !== 'end_turn') {
+        outcome = 'failed';
+        reasonCode = 'compact_failed';
+      }
+    } catch {
+      outcome = 'failed';
+      reasonCode = 'compact_failed';
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    let afterTokens: number | null = null;
+    let contextWindow = decision.contextWindow;
+    if (outcome === 'completed') {
+      const after = this.store.lastContextObservation(thread.id);
+      // Only a new live-context reading from this compaction counts. The old request total is not
+      // a post-compaction measurement, and unknown stays unknown instead of becoming a failure.
+      if (after && after.seq > beforeSeq && after.source === 'context') {
+        afterTokens = after.tokens;
+        contextWindow = after.window ?? contextWindow;
+      }
+    }
+    const result: CompactionRunResult = {
+      trigger: decision.trigger, outcome, beforeTokens, afterTokens,
+      contextWindow, targetTokens: decision.targetTokens, ...(reasonCode ? { reasonCode } : {}),
+    };
+    const state = this.autoCompact.recordResult(thread.id, result);
+    this.emitThreadEvent(thread.id, turnId, 'turn.done', {
+      stopReason: 'end_turn', quiet: true, background: true, autoCompact: true,
+      autoCompactOutcome: outcome, compactionTrigger: decision.trigger,
+      ...(state.reasonCode ? { reasonCode: state.reasonCode, ineffectiveStreak: state.ineffectiveStreak } : {}),
+    });
+    return result;
   }
 
   private async runTurn(thread: ThreadRecord, turnId: string, input: TurnInput): Promise<void> {

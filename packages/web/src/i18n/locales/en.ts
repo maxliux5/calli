@@ -1078,6 +1078,14 @@ export const en: Messages = {
   'general.autoArchiveDays': (days: number) => `${days} ${days === 1 ? 'day' : 'days'} ago`,
   'general.startupHint': 'Shared by devices connected to this machine. The most recent conversation is chosen by activity. Opens a new conversation when none are available.',
   'general.saving': 'Saving…',
+  'compaction.title': 'Automatic context compaction',
+  'compaction.hint': 'Compact the main conversation and supervision leads past their soft cap, and compact idle threads before scheduled or supervision messages.',
+  'compaction.advanced': 'Advanced',
+  'compaction.softLimit': 'Main conversation soft cap · tokens',
+  'compaction.idleMinutes': 'Idle minutes',
+  'compaction.idleTokens': 'Idle threshold · tokens',
+  'compaction.advancedHint': 'Use 0 for the soft cap to disable it; allowed range 100000–10000000. Idle minutes 1–1440; idle threshold 50000–10000000. After two consecutive compactions that leave at least 90% occupied, automatic compaction pauses for that conversation.',
+  'compaction.invalid': 'Enter a whole number within the allowed range.',
 
   // Appearance
   'appearance.title': 'Appearance',

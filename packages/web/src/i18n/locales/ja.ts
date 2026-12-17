@@ -1076,6 +1076,14 @@ export const ja: Messages = {
   'general.autoArchiveDays': (days: number) => `${days}日前`,
   'general.startupHint': 'このマシンに接続する端末間で共有されます。最近の会話は活動時刻で選び、会話がない場合は新しい会話ページを開きます。',
   'general.saving': '保存中…',
+  'compaction.title': '長い会話の自動圧縮',
+  'compaction.hint': 'メイン会話と監督リードがソフト上限を超えたとき、または無操作状態のスレッドに定時・監督メッセージが届く前に圧縮します。',
+  'compaction.advanced': '詳細設定',
+  'compaction.softLimit': 'メイン会話のソフト上限 · tokens',
+  'compaction.idleMinutes': '無操作とみなす分数',
+  'compaction.idleTokens': '無操作時の圧縮しきい値 · tokens',
+  'compaction.advancedHint': 'ソフト上限は 0 で無効、範囲は 100000–10000000。無操作分数は 1–1440、無操作しきい値は 50000–10000000。圧縮後も 90% 以上占有したままの状態が 2 回続くと、その会話の自動圧縮を停止します。',
+  'compaction.invalid': '許可された範囲の整数を入力してください。',
 
   // Appearance
   'appearance.title': '外観',

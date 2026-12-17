@@ -1,5 +1,7 @@
 import type { DraftSessionInput } from '../../daemon/src/threads';
 export type { DraftSessionInput } from '../../daemon/src/threads';
+import type { CompactionSettings } from '../../daemon/src/auto-compact';
+export type { CompactionSettings } from '../../daemon/src/auto-compact';
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
@@ -1496,6 +1498,8 @@ export class Api {
 
   generalSettings(): Promise<GeneralSettings> { return this.request('GET', '/api/general-settings'); }
   saveGeneralSettings(value: GeneralSettings): Promise<GeneralSettings> { return this.request('PUT', '/api/general-settings', value); }
+  compactionSettings(): Promise<CompactionSettings> { return this.request('GET', '/api/compaction-settings'); }
+  saveCompactionSettings(value: Partial<CompactionSettings>): Promise<CompactionSettings> { return this.request('PATCH', '/api/compaction-settings', value); }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }
   exploreStatus(): Promise<ExploreStatus | null> { return this.request('GET', '/api/personal/explore'); }

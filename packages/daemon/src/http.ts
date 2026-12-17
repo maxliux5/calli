@@ -335,6 +335,10 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, manager.generalSettings());
       if (method === 'PUT') return sendJson(res, 200, manager.saveGeneralSettings(await readJson(req)));
     }
+    if (path === '/api/compaction-settings') {
+      if (method === 'GET') return sendJson(res, 200, manager.compactionSettings());
+      if (method === 'PUT' || method === 'PATCH') return sendJson(res, 200, manager.saveCompactionSettings(await readJson(req)));
+    }
     if (path === '/api/draft-model-preferences') {
       if (method === 'GET') return sendJson(res, 200, await manager.draftModelPreferences());
       if (method === 'PUT') return sendJson(res, 200, await manager.saveDraftModelPreferences(await readJson(req)));

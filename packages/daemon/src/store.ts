@@ -1962,6 +1962,51 @@ export class Store {
   }
 
   /**
+   * The newest current-context measurement, with its event sequence so a post-compaction check
+   * cannot mistake the pre-compaction reading for the result. `usage.updated` is authoritative
+   * about the live session. When an adapter emits none, use only request-scoped usage samples:
+   * their `input` is Calli's normalized full request input (caches included), never a cumulative
+   * billing total. Codex `update` samples are deltas and are deliberately excluded.
+   */
+  lastContextObservation(threadId: string): {
+    seq: number; at: string; tokens: number | null; window: number | null; source: 'context' | 'request';
+  } | null {
+    const current = this.db.prepare(
+      "SELECT seq, ts, json_extract(data, '$.used') AS tokens, json_extract(data, '$.size') AS window FROM events WHERE thread_id = ? AND type = 'usage.updated' ORDER BY seq DESC LIMIT 1",
+    ).get(threadId) as { seq: number; ts: string; tokens: number | null; window: number | null } | undefined;
+    const request = this.db.prepare(
+      `SELECT seq, ts, json_extract(data, '$.input') AS tokens FROM events
+       WHERE thread_id = ? AND type = 'usage.sample' AND json_extract(data, '$.input') IS NOT NULL
+         AND (json_extract(data, '$.scope') = 'request' OR json_extract(data, '$.source') = 'acp.prompt.usage')
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(threadId) as { seq: number; ts: string; tokens: number } | undefined;
+    if (!current && !request) return null;
+    if (current && (!request || current.seq >= request.seq)) {
+      return {
+        seq: current.seq, at: current.ts,
+        tokens: typeof current.tokens === 'number' && Number.isFinite(current.tokens) && current.tokens >= 0 ? current.tokens : null,
+        window: typeof current.window === 'number' && Number.isFinite(current.window) && current.window > 0 ? current.window : null,
+        source: 'context',
+      };
+    }
+    return {
+      seq: request!.seq, at: request!.ts,
+      tokens: typeof request!.tokens === 'number' && Number.isFinite(request!.tokens) && request!.tokens >= 0 ? request!.tokens : null,
+      window: null, source: 'request',
+    };
+  }
+
+  /** Receipt time of the latest real person's message, read from the durable turn origin. */
+  lastHumanMessageAt(threadId: string): string | null {
+    const row = this.db.prepare(
+      `SELECT ts FROM events WHERE thread_id = ? AND type = 'turn.started'
+         AND (json_extract(data, '$.userOrigin') = 'person' OR json_extract(data, '$.human') = 1)
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(threadId) as { ts: string } | undefined;
+    return row?.ts ?? null;
+  }
+
+  /**
    * How the thread's latest turn failed, when it did: the newest lifecycle event, read through the
    * lifecycle index so a thread list can afford it. Null when the latest turn did not fail.
    */
