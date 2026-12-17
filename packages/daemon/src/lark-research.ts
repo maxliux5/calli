@@ -4,7 +4,13 @@ import type { PushService } from './push.js';
 import type { StoredEvent } from './events.js';
 import { turnAnswer } from './coordination.js';
 import { turnOutcome } from './lifecycle.js';
-import { buildResearchPrompt, type LarkResearchContext, type LarkResearchImage, type LarkResearchStart } from './channels/lark-self-trigger.js';
+import {
+  buildResearchPrompt,
+  formatResearchDisplayText,
+  type LarkResearchContext,
+  type LarkResearchImage,
+  type LarkResearchStart,
+} from './channels/lark-self-trigger.js';
 
 const MAX_CARD_ANSWER_CHARS = 1800;
 const clip = (text: string, max: number) => [...text.trim()].slice(0, max).join('');
@@ -19,7 +25,7 @@ export class LarkResearchCoordinator {
 
   constructor(
     private readonly store: Pick<Store, 'listTurnEvents'>,
-    private readonly manager: Pick<ThreadManager, 'personal' | 'listAgents' | 'createThread' | 'canSeeImages' | 'checkImages' | 'startTurn' | 'subscribe'>,
+    private readonly manager: Pick<ThreadManager, 'personal' | 'listAgents' | 'createThread' | 'canSeeImages' | 'checkImages' | 'startTurn' | 'subscribe'> & Partial<Pick<ThreadManager, 'lark' | 'workdirsConfig'>>,
     private readonly push: Pick<PushService, 'sendResearchBrief'>,
     private readonly onError?: (code: string) => void,
   ) {
@@ -41,14 +47,14 @@ export class LarkResearchCoordinator {
     const agents = await this.manager.listAgents();
     const agent = agents.find(item => item.id === settings.agent);
     if (!agent || agent.available === false) throw new Error('personal_agent_unavailable');
-    const modes = agent.capabilities.permissionModes;
-    const permissionMode = modes.includes('ask') ? 'ask' : modes.includes('auto_edit') ? 'auto_edit' : undefined;
+    const configuredCwd = this.manager.lark?.settings().selfTriggers.cwd ?? null;
+    const useScratch = !configuredCwd && Boolean(this.manager.workdirsConfig?.().scratch);
     const thread = await this.manager.createThread({
       agent: settings.agent,
-      cwd: settings.directory,
+      cwd: configuredCwd ?? (useScratch ? '' : settings.directory),
+      ...(useScratch ? { scratch: true } : {}),
       title: context.title,
       model: settings.model,
-      ...(permissionMode ? { permissionMode } : {}),
     });
     const job: Job = { context, threadId: thread.id, turnId: null, settled: false };
     this.jobs.set(thread.id, job);
@@ -70,9 +76,8 @@ export class LarkResearchCoordinator {
       const promptContext = { ...context, images };
       const result = await this.manager.startTurn(thread.id, {
         text: buildResearchPrompt(promptContext, modelSupportsImages),
-        displayText: '飞书回复触发的只读调研',
+        displayText: formatResearchDisplayText(promptContext),
         ...(images.length ? { images: images.map(image => ({ data: image.data })) } : {}),
-        channel: { kind: 'lark', count: 1 },
         proactive: true,
       }, undefined, false, undefined, turnId => { job.turnId = turnId; });
       if (!('turnId' in result)) throw new Error('research_start_failed');

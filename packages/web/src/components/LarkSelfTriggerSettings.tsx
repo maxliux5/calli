@@ -1,15 +1,17 @@
 import { useState } from 'react';
-import type { LarkChannelStatus } from '../api';
+import type { Api, LarkChannelStatus } from '../api';
 import { t } from '../i18n';
 import { addSelfTriggerPhrase, SELF_TRIGGER_INTERVALS, selfTriggersOf } from '../lark-self-trigger';
 import { timeAgo } from '../sessions';
-import { IconChevron, IconClose, IconPlus } from './icons';
+import { DirectoryPicker } from './DirectoryPicker';
+import { IconChevron, IconClose, IconFolder, IconPlus } from './icons';
 import { Popover } from './Popover';
 import './LarkSelfTriggerSettings.css';
 
 type TriggerDraft = ReturnType<typeof selfTriggersOf>;
 
-export function LarkSelfTriggerSettings({ channel, status, onChange }: {
+export function LarkSelfTriggerSettings({ api, channel, status, onChange }: {
+  api: Api;
   channel: { selfTriggers?: TriggerDraft };
   status: LarkChannelStatus | null;
   onChange: (next: TriggerDraft) => void;
@@ -17,7 +19,14 @@ export function LarkSelfTriggerSettings({ channel, status, onChange }: {
   const triggers = selfTriggersOf(channel);
   const [phrase, setPhrase] = useState('');
   const [error, setError] = useState('');
+  const [roots, setRoots] = useState<string[] | null>(null);
+  const [picking, setPicking] = useState(false);
   const update = (patch: Partial<TriggerDraft>) => onChange({ ...triggers, ...patch });
+  const pickDirectory = () => {
+    setError('');
+    if (roots) { setPicking(true); return; }
+    void api.workdirs().then(value => { setRoots(value.workdirs); setPicking(true); }).catch(() => setRoots([]));
+  };
   const add = () => {
     const result = addSelfTriggerPhrase(triggers.phrases, phrase);
     if (!result.ok) {
@@ -58,6 +67,16 @@ export function LarkSelfTriggerSettings({ channel, status, onChange }: {
       {error && <p className="lark-self-trigger-error" role="alert">{error}</p>}
       {triggers.phrases.length === 0 && <p className="lark-self-trigger-error" role="status">{t('lark.selfTriggers.empty')}</p>}
       <div className="lark-group">
+        <span>{t('lark.selfTriggers.directory')}</span>
+        <div className="lark-self-trigger-dir">
+          <button className="context-btn personal-directory" onClick={pickDirectory}>
+            <IconFolder size={15} />{triggers.cwd || t('lark.selfTriggers.scratchDefault')}
+          </button>
+          {triggers.cwd && <button className="lark-remove" aria-label={t('lark.selfTriggers.clearDirectory')}
+            onClick={() => update({ cwd: null })}><IconClose size={13} /></button>}
+        </div>
+      </div>
+      <div className="lark-group">
         <span>{t('lark.selfTriggers.interval')}</span>
         <Popover label={t('lark.selfTriggers.interval')} placement="below" panelClassName="personal-models" triggerClassName="context-btn"
           trigger={<>{t('lark.selfTriggers.everySeconds', triggers.pollIntervalSec)}<IconChevron size={13} open /></>}>
@@ -72,5 +91,7 @@ export function LarkSelfTriggerSettings({ channel, status, onChange }: {
             : t('lark.selfTriggers.notYet')}
       </p>
     </div>}
+    {picking && roots && <DirectoryPicker api={api} allowedOnly roots={roots} selected={triggers.cwd ?? ''} machine=""
+      onRootsChange={() => {}} onManageRoots={() => {}} onSelect={cwd => update({ cwd })} onClose={() => setPicking(false)} />}
   </section>;
 }

@@ -65,9 +65,9 @@ test('old settings gain defaults and save validates, trims and deduplicates phra
   try {
     h.store.saveHubSetting('personalLarkChannel', { enabled: true, people: [], chats: [], intervalMin: 120,
       workHours: baseSettings.workHours });
-    assert.deepEqual(h.channel.settings().selfTriggers, { enabled: false, phrases: ['我看看', '我试试'], pollIntervalSec: 15 });
+    assert.deepEqual(h.channel.settings().selfTriggers, { enabled: false, phrases: ['我看看', '我试试'], pollIntervalSec: 15, cwd: null });
     const saved = h.channel.save({ ...baseSettings, selfTriggers: { enabled: true, phrases: [' 我看看 ', '我看看', '我试试', '  '], pollIntervalSec: 30 } });
-    assert.deepEqual(saved.selfTriggers, { enabled: true, phrases: ['我看看', '我试试'], pollIntervalSec: 30 });
+    assert.deepEqual(saved.selfTriggers, { enabled: true, phrases: ['我看看', '我试试'], pollIntervalSec: 30, cwd: null });
     let materialClears = 0;
     h.store.clearSignalMaterials = () => { materialClears++; };
     h.channel.save({ ...baseSettings, selfTriggers: { enabled: true, phrases: ['我看看'], pollIntervalSec: 60 } });
@@ -263,7 +263,7 @@ function researchContext(overrides: Partial<LarkResearchContext> = {}): LarkRese
   };
 }
 
-function coordinatorSetup(options: { vision?: boolean; noAgent?: boolean; fastTerminal?: boolean; pushThrows?: boolean } = {}) {
+function coordinatorSetup(options: { vision?: boolean; noAgent?: boolean; fastTerminal?: boolean; pushThrows?: boolean; scratch?: boolean; configuredCwd?: string | null } = {}) {
   let listener: ((event: StoredEvent) => void) | null = null;
   const creates: any[] = [];
   const starts: any[] = [];
@@ -272,7 +272,9 @@ function coordinatorSetup(options: { vision?: boolean; noAgent?: boolean; fastTe
   const events: StoredEvent[] = [];
   const manager = {
     personal: { resolvedSettings: async () => ({ agent: options.noAgent ? null : 'fixture', model: 'model-a', directory: '/tmp/fake-personal' }) },
-    listAgents: async () => [{ id: 'fixture', available: true, capabilities: { permissionModes: ['ask', 'auto_edit'], defaultPermissionMode: 'auto_edit' } }],
+    ...(options.configuredCwd !== undefined ? { lark: { settings: () => ({ selfTriggers: { cwd: options.configuredCwd } }) } } : {}),
+    ...(options.scratch !== undefined ? { workdirsConfig: () => ({ scratch: options.scratch }) } : {}),
+    listAgents: async () => [{ id: 'fixture', available: true, capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'], defaultPermissionMode: 'auto_edit' } }],
     createThread: async (input: any) => { creates.push(input); return { id: 'research-1' }; },
     canSeeImages: async () => options.vision ?? false,
     checkImages: async () => undefined,
@@ -298,14 +300,19 @@ function coordinatorSetup(options: { vision?: boolean; noAgent?: boolean; fastTe
   };
 }
 
-test('research coordinator creates a visible restricted thread and omits images for text-only models', async () => {
-  const h = coordinatorSetup();
+test('research coordinator inherits global permission, shows source messages visibly, opens independent threads and omits images for text-only models', async () => {
+  const h = coordinatorSetup({ scratch: true, configuredCwd: null });
   const context = researchContext();
   const result = await h.coordinator.start(context);
   assert.deepEqual(result, { threadId: 'research-1', turnId: 'turn-1' });
   assert.equal(h.creates[0].title, context.title);
   assert.equal(h.creates[0].model, 'model-a');
-  assert.equal(h.creates[0].permissionMode, 'ask');
+  assert.equal(h.creates[0].permissionMode, undefined, 'inherits global permission instead of forcing ask');
+  assert.equal(h.creates[0].scratch, true, 'opens an independent scratch thread outside personal');
+  assert.equal(h.creates[0].cwd, '');
+  assert.equal(h.starts[0].channel, undefined, 'does not collapse into a lark signal pill');
+  assert.match(h.starts[0].displayText, /来自飞书「测试群」的调研/);
+  assert.match(h.starts[0].displayText, /查一下这个问题/);
   assert.equal(h.starts[0].proactive, true);
   assert.equal(h.starts[0].images, undefined);
   assert.match(h.starts[0].text, /read-only research/);
@@ -320,6 +327,12 @@ test('research coordinator creates a visible restricted thread and omits images 
   h.emit({ type: 'turn.done', data: {} });
   assert.equal(h.pushes.length, 1, 'duplicate terminal events do not send twice');
   h.coordinator.dispose();
+
+  const custom = coordinatorSetup({ scratch: true, configuredCwd: '/tmp/custom-workspace' });
+  await custom.coordinator.start(researchContext());
+  assert.equal(custom.creates[0].cwd, '/tmp/custom-workspace');
+  assert.equal(custom.creates[0].scratch, undefined);
+  custom.coordinator.dispose();
 });
 
 test('a terminal event before startTurn resolves still produces exactly one card', async () => {
@@ -355,4 +368,81 @@ test('research prompt notes partial image downloads and title stays bounded', ()
   const context = researchContext({ imageCount: 3, images: [] });
   assert.match(buildResearchPrompt(context, true), /Only 0 of 3 image\(s\)/);
   assert.ok([...researchThreadTitle({ ...context, parent: { ...context.parent!, text: '很'.repeat(100) } })].length <= 40);
+});
+
+test('topic triggers recover missing root_id via raw message API, drop post-trigger replies, and clean card tags from titles', async () => {
+  const h = setup();
+  try {
+    h.channel.save(baseSettings);
+    await h.channel.scanSelfTriggers();
+    h.config({
+      searchMessages: [
+        {
+          message_id: 'om_trigger_live',
+          thread_id: 'omt_live',
+          thread_message_position: '1',
+          chat_id: 'oc_live',
+          chat_name: '研发群',
+          create_time: '2026-12-17 11:21',
+          content: '我看看',
+        },
+      ],
+      rawMessagesById: {
+        om_trigger_live: {
+          message_id: 'om_trigger_live',
+          root_id: 'om_doc_root',
+          parent_id: 'om_doc_root',
+          thread_id: 'omt_live',
+          thread_message_position: '1',
+        },
+      },
+      messagesById: {
+        om_doc_root: {
+          message_id: 'om_doc_root',
+          sender: { name: '同事A' },
+          create_time: '1765929400000',
+          content: JSON.stringify({ zh_cn: { title: '评估标准 1.7', content: [[{ tag: 'text', text: '切换 workflow https://example.com/eval' }]] } }),
+        },
+      },
+      topics: {
+        omt_live: [
+          {
+            message_id: 'om_before_0',
+            thread_id: 'omt_live',
+            thread_message_position: '0',
+            sender: { name: '小助手' },
+            create_time: '1765929500000',
+            content: '<card> **已拉到 9 条 Trace** </card>',
+          },
+          {
+            message_id: 'om_trigger_live',
+            thread_id: 'omt_live',
+            thread_message_position: '1',
+            content: '我看看',
+          },
+          {
+            message_id: 'om_after_2',
+            thread_id: 'omt_live',
+            thread_message_position: '2',
+            sender: { name: '小助手' },
+            create_time: '1765929660000',
+            content: '<card> :OnIt: **处理中 · 0.7s** 正在处理你的请求 </card>',
+          },
+        ],
+      },
+    });
+    h.advance(20);
+    await h.channel.scanSelfTriggers();
+    assert.equal(h.research.length, 1);
+    const ctx = h.research[0];
+    assert.equal(ctx.parent?.id, 'om_doc_root');
+    assert.match(ctx.parent?.text ?? '', /评估标准 1\.7/);
+    assert.ok(ctx.before.some(m => m.id === 'om_before_0'));
+    assert.ok(!ctx.before.some(m => m.id === 'om_after_2'), 'post-trigger replies are excluded');
+    assert.match(ctx.links.join('\n'), /example\.com\/eval/);
+    assert.equal(ctx.title, '[调研] 评估标准 1.7 切换 workflow');
+    assert.ok(!ctx.title.includes('<card>'));
+    assert.ok(!ctx.title.includes(':OnIt:'));
+    assert.ok(h.calls().some(args => args[0] === 'api' && args[1] === 'GET' && args[2] === '/open-apis/im/v1/messages/om_trigger_live'));
+  } finally { await h.close(); }
 });

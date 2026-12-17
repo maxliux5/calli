@@ -138,7 +138,7 @@ export function LarkSettings({ api, draft, onDraft, onLoaded }: { api: Api; draf
           {close => LARK_INTERVALS.map(minutes => <button key={minutes} className="pop-item compact" role="menuitemradio" aria-checked={channel.intervalMin === minutes} onClick={() => { close(); save({ ...channel, intervalMin: minutes }); }}>{t('lark.everyMinutes', minutes)}</button>)}
         </Popover>
       </div>
-      <LarkSelfTriggerSettings channel={channel} status={status} onChange={selfTriggers => save({ ...channel, selfTriggers })} />
+      <LarkSelfTriggerSettings api={api} channel={channel} status={status} onChange={selfTriggers => save({ ...channel, selfTriggers })} />
       <small className="personal-talk-hint">{t('personal.talkHint')}</small>
     </div>}
   </>;

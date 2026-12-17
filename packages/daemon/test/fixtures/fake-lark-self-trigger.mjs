@@ -31,6 +31,12 @@ if (key === 'im +messages-search') {
     sender: { id: identity, ...(message.sender && typeof message.sender === 'object' ? message.sender : {}) },
   }));
   data = { messages, has_more: !args.includes('--page-token') && config.searchHasMore === true, page_token: config.searchPageToken };
+} else if (key === 'api GET') {
+  const path = args[2] ?? '';
+  const match = /^\/open-apis\/im\/v1\/messages\/([^/]+)$/.exec(path);
+  if (!match) fail(`unsupported api path: ${path}`);
+  const row = config.rawMessagesById?.[match[1]] ?? config.messagesById?.[match[1]];
+  data = { items: row ? [row] : [] };
 } else if (key === 'im +messages-mget') {
   const ids = (arg('--message-ids') ?? '').split(',').filter(Boolean);
   if (!ids.length) fail('missing message ids');

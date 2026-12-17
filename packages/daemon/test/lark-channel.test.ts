@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { LarkChannel, calendarSignals, nextLarkRun, type LarkChannelSettings } from '../src/channels/lark.js';
+import { localIso } from '../src/channels/lark-time.js';
 import { Store, type TodoThread } from '../src/store.js';
 import { DatabaseSync } from 'node:sqlite';
 import { HttpError } from '../src/errors.js';
@@ -134,7 +135,7 @@ test('read/send failures do not advance cursors or leak CLI stderr; retry recove
     h.config({}); h.fail(true); assert.equal((await h.channel.run()).lastError, 'lark_read_failed'); assert.throws(h.cursor, /ENOENT/);
     h.fail(false); await h.channel.run(); const previous = h.cursor(); h.time('2026-11-01T02:30:00Z'); await h.channel.run();
     const args = h.calls().filter(a => a[1] === '+messages-search').at(-1)!;
-    assert.equal(args[args.indexOf('--start') + 1], '2026-11-01T02:00:00.000Z'); assert.notDeepEqual(previous.streams, h.cursor().streams);
+    assert.equal(args[args.indexOf('--start') + 1], localIso(new Date('2026-11-01T02:00:00.000Z'))); assert.notDeepEqual(previous.streams, h.cursor().streams);
   } finally { await h.close(); }
 });
 

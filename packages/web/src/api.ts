@@ -637,6 +637,7 @@ export interface LarkSelfTriggerSettings {
   enabled: boolean;
   phrases: string[];
   pollIntervalSec: number;
+  cwd?: string | null;
 }
 export interface LarkSelfTriggerStatus {
   active: boolean;

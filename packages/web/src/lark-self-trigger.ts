@@ -6,11 +6,12 @@ export const MAX_SELF_TRIGGER_PHRASES = 20;
 export const MAX_SELF_TRIGGER_PHRASE_CHARS = 40;
 
 export function defaultSelfTriggers(): LarkSelfTriggerSettings {
-  return { enabled: false, phrases: [...DEFAULT_SELF_TRIGGER_PHRASES], pollIntervalSec: 15 };
+  return { enabled: false, phrases: [...DEFAULT_SELF_TRIGGER_PHRASES], pollIntervalSec: 15, cwd: null };
 }
 
 export function selfTriggersOf(settings: { selfTriggers?: LarkSelfTriggerSettings }): LarkSelfTriggerSettings {
-  return settings.selfTriggers ?? defaultSelfTriggers();
+  const value = settings.selfTriggers;
+  return value ? { ...defaultSelfTriggers(), ...value, cwd: value.cwd ?? null } : defaultSelfTriggers();
 }
 
 export type AddSelfTriggerResult =

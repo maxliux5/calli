@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { addSelfTriggerPhrase, defaultSelfTriggers, selfTriggersOf } from '../src/lark-self-trigger.js';
 
 test('self-trigger defaults remain opt-in with the two spoken phrases', () => {
-  assert.deepEqual(defaultSelfTriggers(), { enabled: false, phrases: ['我看看', '我试试'], pollIntervalSec: 15 });
+  assert.deepEqual(defaultSelfTriggers(), { enabled: false, phrases: ['我看看', '我试试'], pollIntervalSec: 15, cwd: null });
   assert.deepEqual(selfTriggersOf({}).phrases, ['我看看', '我试试']);
+  assert.equal(selfTriggersOf({ selfTriggers: { enabled: true, phrases: ['我看看'], pollIntervalSec: 30 } }).cwd, null);
 });
 
 test('phrase chips trim, deduplicate case-insensitively and enforce limits', () => {

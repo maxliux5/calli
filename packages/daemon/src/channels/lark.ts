@@ -1,13 +1,16 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { isValidTimezone, zonedParts } from '../cron.js';
 import { HttpError } from '../errors.js';
 import type { PersonalService } from '../personal.js';
 import type { Store, TodoThread, TodoRecord, SignalDisposition, SignalRecord } from '../store.js';
+import { isWithinWorkdirs } from '../workdirs.js';
 import { materialError, mergeMeetingReferences, readMeetingMaterial, resourceId, type MaterialCommandResult, type MeetingReference, type SignalMaterialRead } from './lark-material.js';
 import { LarkSelfTrigger, normalizeSelfTriggerSettings, type LarkResearchContext, type LarkResearchStart, type LarkSelfTriggerSettings, type LarkSelfTriggerStatus } from './lark-self-trigger.js';
+import { localIso } from './lark-time.js';
 
 export interface LarkChannelSettings {
   enabled: boolean;
@@ -343,6 +346,14 @@ export class LarkChannel {
       selfTriggers = normalizeSelfTriggerSettings(merged);
     }
     catch { throw new HttpError(400, 'invalid self trigger settings'); }
+    if (selfTriggers.cwd) {
+      if (!isAbsolute(selfTriggers.cwd)) throw new HttpError(400, 'invalid self trigger cwd');
+      const target = resolve(selfTriggers.cwd);
+      const allowed = this.personal.manager?.allowedWorkdirs;
+      if (allowed && !isWithinWorkdirs(target, allowed)) throw new HttpError(400, 'self trigger cwd is not in allowed workdirs');
+      if (allowed && (!existsSync(target) || !statSync(target).isDirectory())) throw new HttpError(400, 'self trigger cwd does not exist');
+      selfTriggers = { ...selfTriggers, cwd: target };
+    }
     const list = (v: unknown, people: boolean) => {
       if (!Array.isArray(v) || v.length > 50) throw new HttpError(400, 'watch list must have at most 50 entries');
       const entries = v.map(item => {
@@ -720,7 +731,15 @@ export class LarkChannel {
           const state = cursor.streams[key] ?? {};
           const end = state.end ?? at.toISOString();
           const start = state.since ?? new Date(at.getTime() - 86400000).toISOString();
-          const result = await this.json([...args, '--as', 'user', '--format', 'json', '--page-limit', '1', ...(state.page ? ['--page-token', state.page] : []), ...(since ? ['--start', start, '--end', end] : [])]);
+          const startDate = new Date(start);
+          const endDate = new Date(end);
+          const sinceArgs = since
+            ? [
+                '--start', Number.isFinite(startDate.getTime()) ? localIso(startDate) : start,
+                '--end', Number.isFinite(endDate.getTime()) ? localIso(endDate) : end,
+              ]
+            : [];
+          const result = await this.json([...args, '--as', 'user', '--format', 'json', '--page-limit', '1', ...(state.page ? ['--page-token', state.page] : []), ...sinceArgs]);
           const data = result.data;
           const pagination = object(result.meta?.pagination);
           const more = object(data).has_more === true || pagination.complete === false;

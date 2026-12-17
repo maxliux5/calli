@@ -64,7 +64,7 @@ if (key === 'task +get-my-tasks') {
   if (!args.includes('--sender') && !args.includes('--chat-id') && !args.includes('--is-at-me')) throw new Error('Unscoped message search');
   if (!args.includes('--start') || !args.includes('--end')) throw new Error('Missing message cursor');
   // The live CLI rejects a bare Z here: the bounds must name an explicit offset.
-  for (const flag of ['--start', '--end']) if (config.explore && !/[+-]\d{2}:\d{2}$/.test(arg(flag) ?? '')) throw new Error(`field validation failed: ${flag}`);
+  for (const flag of ['--start', '--end']) if (!/[+-]\d{2}:\d{2}$/.test(arg(flag) ?? '')) throw new Error(`field validation failed: ${flag}`);
   const messages = args.includes('--is-at-me') ? config.atMeMessages ?? [] : config.messages ?? (config.threaded ? [{ message_id: 'message_fixture', thread_id: 'omt_fixture', root_id: 'om_fixture_root', sender: { id: 'ou_watch' }, content: '请确认材料' }, { message_id: 'reply_fixture', root_id: 'om_fixture_root', sender: { id: 'ou_watch' }, content: '请看回复链' }] : []);
   data = { messages, has_more: false };
 } else if (key === 'im +threads-messages-list') {

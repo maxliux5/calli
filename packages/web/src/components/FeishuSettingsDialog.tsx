@@ -202,6 +202,10 @@ export function FeishuSettingsDialog({ api, agents, onClose }: { api: Api; agent
         <span>{t('feishu.echoWeb')}<small>{t('feishu.echoWebHint')}</small></span>
         <button className="personal-switch" role="switch" aria-label={t('feishu.echoWeb')} aria-checked={value.echoWeb} disabled={busy} onClick={() => setValue({ ...value, echoWeb: !value.echoWeb })}><span /></button>
       </div>
+      <div className="personal-setting-line">
+        <span>{t('lark.selfTriggers.title')}<small>{t('lark.selfTriggers.hint')}</small></span>
+        <button className="ghost" onClick={() => { window.location.hash = '#/settings/assistant/lark'; }}>{t('lark.selfTriggers.configure')}</button>
+      </div>
       <div className="push-bottom feishu-bottom">
         <button className="text-btn" aria-expanded={expanded} onClick={() => { if (!expanded) loadRecords(); setExpanded(!expanded); }}>
           {t('feishu.recent')} {last ? `${new Date(last.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ${recordSummary(last)}` : t('feishu.none')}

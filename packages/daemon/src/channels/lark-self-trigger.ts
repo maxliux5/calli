@@ -9,6 +9,8 @@ export interface LarkSelfTriggerSettings {
   enabled: boolean;
   phrases: string[];
   pollIntervalSec: number;
+  /** Optional project/workspace directory for new research threads; null opens an independent scratch thread. */
+  cwd?: string | null;
 }
 
 export interface LarkSelfTriggerStatus {
@@ -86,7 +88,7 @@ function senderOpenId(row: ObjectValue): string | null {
 }
 
 export function defaultSelfTriggerSettings(): LarkSelfTriggerSettings {
-  return { enabled: false, phrases: [...DEFAULT_PHRASES], pollIntervalSec: DEFAULT_INTERVAL_SEC };
+  return { enabled: false, phrases: [...DEFAULT_PHRASES], pollIntervalSec: DEFAULT_INTERVAL_SEC, cwd: null };
 }
 
 /** Validate and trim user-configured phrases. Missing fields retain backward-compatible defaults. */
@@ -110,7 +112,13 @@ export function normalizeSelfTriggerSettings(input: unknown): LarkSelfTriggerSet
     if (seen.has(fold)) continue;
     seen.add(fold); phrases.push(phrase);
   }
-  return { enabled, phrases, pollIntervalSec };
+  let cwd: string | null = null;
+  if (value.cwd !== undefined && value.cwd !== null && value.cwd !== '') {
+    if (typeof value.cwd !== 'string' || value.cwd.length > 500 || /[\u0000-\u001f\u007f]/.test(value.cwd)) throw new Error('invalid cwd');
+    const trimmed = value.cwd.trim();
+    if (trimmed) cwd = trimmed;
+  }
+  return { enabled, phrases, pollIntervalSec, cwd };
 }
 
 /** Remove mentions and terminal punctuation/particles, then require the whole sentence to match. */
@@ -233,14 +241,53 @@ function imageKeys(row: ObjectValue, messageId: string, output: Array<{ messageI
   }
 }
 
+function cleanDisplayText(text: string): string {
+  return String(text ?? '')
+    .replace(/[\u200b-\u200f\u2060-\u206f\ufeff]/g, '')
+    .replace(/<\/?card\b[^>]*>/gi, ' ')
+    .replace(/\[⏹[^\]]*\]/g, ' ')
+    .replace(/:[A-Za-z][A-Za-z0-9_+-]{1,24}:/g, ' ')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '[图片]')
+    .replace(/\[Image:\s*img_[^\]]+\]/gi, '[图片]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function subject(context: Pick<LarkResearchContext, 'trigger' | 'parent' | 'before'>): string {
-  const source = context.parent?.text || context.before.at(-1)?.text || context.trigger.text;
-  const clean = clip(source.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ').replace(/\[Image:\s*img_[^\]]+\]/gi, ' ').replace(/https:\/\/\S+/g, ' '), 35);
-  return clean || '飞书消息';
+  const candidates = [context.parent?.text, ...context.before.map(message => message.text), context.trigger.text];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const clean = clip(cleanDisplayText(raw).replace(/\[图片\]/g, ' ').replace(/https:\/\/\S+/g, ' '), 35);
+    if (clean) return clean;
+  }
+  return '飞书消息';
 }
 
 export function researchThreadTitle(context: Pick<LarkResearchContext, 'trigger' | 'parent' | 'before'>): string {
   return [...`[调研] ${subject(context)}`].slice(0, 40).join('');
+}
+
+/** Readable user-bubble view of the captured Lark context so the thread opens with the source messages visible. */
+export function formatResearchDisplayText(context: LarkResearchContext): string {
+  const chat = context.trigger.chatName ? `「${context.trigger.chatName}」` : '';
+  const triggerText = cleanDisplayText(context.trigger.text) || context.trigger.text;
+  const header = `来自飞书${chat}的调研（${triggerText}）${context.trigger.url ? ` · [查看原消息](${context.trigger.url})` : ''}`;
+  const ordered = [...(context.parent ? [context.parent] : []), ...context.before];
+  const unique = [...new Map(ordered.map(message => [message.id, message])).values()];
+  const quotes = unique.slice(-8).map(message => {
+    const label = context.parent && message.id === context.parent.id
+      ? `原消息${message.sender ? ` · ${message.sender}` : ''}`
+      : (message.sender || '消息');
+    const body = clip(cleanDisplayText(message.text), 500) || '[空消息]';
+    return `> **${label}**：${body}`;
+  });
+  const lines = [header, ...quotes];
+  if (context.links.length) lines.push(`相关链接：${context.links.slice(0, 5).join(' · ')}`);
+  if (context.imageCount > 0 && context.images.length < context.imageCount) {
+    lines.push(`附图：已附加 ${context.images.length}/${context.imageCount} 张`);
+  }
+  return lines.join('\n\n');
 }
 
 export function buildResearchPrompt(context: LarkResearchContext, visionSupported: boolean): string {
@@ -517,11 +564,47 @@ export class LarkSelfTrigger {
     return messageRows(result.data ?? result);
   }
 
+  private async fetchRawMessage(id: string): Promise<ObjectValue | null> {
+    if (!validId(id)) return null;
+    try {
+      const result = await this.options.json(['api', 'GET', `/open-apis/im/v1/messages/${id}`, '--as', 'user']);
+      return messageRows(result.data ?? result).find(item => (item.message_id ?? item.id) === id) ?? messageRows(result.data ?? result)[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private parsePosition(row: ObjectValue | null | undefined): number | null {
+    if (!row) return null;
+    const raw = row.thread_message_position;
+    if (raw === undefined || raw === null || raw === '') return null;
+    const num = Number(raw);
+    return Number.isInteger(num) ? num : null;
+  }
+
   private async buildContext(triggerRow: ObjectValue, trigger: LarkContextMessage): Promise<LarkResearchContext> {
     const related: LarkContextMessage[] = [];
+    const rawRows = new Map<string, ObjectValue>([[trigger.id, triggerRow]]);
     let parent: LarkContextMessage | null = null;
-    if (trigger.threadId) {
-      const args = () => ['im', '+threads-messages-list', '--as', 'user', this.threadFlag, trigger.threadId!,
+    let resolvedTrigger = trigger;
+    let triggerPos = this.parsePosition(triggerRow);
+
+    if (resolvedTrigger.threadId) {
+      // `+messages-search` omits `root_id`/`parent_id` for topic replies; read the single message to recover the topic root.
+      if (!resolvedTrigger.rootId && !resolvedTrigger.parentId) {
+        const raw = await this.fetchRawMessage(resolvedTrigger.id);
+        if (raw) {
+          const merged = { ...triggerRow, ...raw };
+          rawRows.set(resolvedTrigger.id, merged);
+          resolvedTrigger = {
+            ...resolvedTrigger,
+            rootId: validId(raw.root_id) ? raw.root_id : resolvedTrigger.rootId,
+            parentId: validId(raw.parent_id ?? raw.upper_message_id) ? (raw.parent_id ?? raw.upper_message_id) : resolvedTrigger.parentId,
+          };
+          if (triggerPos === null) triggerPos = this.parsePosition(raw);
+        }
+      }
+      const args = () => ['im', '+threads-messages-list', '--as', 'user', this.threadFlag, resolvedTrigger.threadId!,
         '--order', 'asc', '--page-limit', '1', '--no-reactions', '--format', 'json'];
       let result: ObjectValue;
       try { result = await this.options.json(args()); }
@@ -532,16 +615,31 @@ export class LarkSelfTrigger {
         result = await this.options.json(args());
       }
       const rows = messageRows(result.data ?? result);
+      if (triggerPos === null) {
+        const match = rows.find(row => (row.message_id ?? row.id) === resolvedTrigger.id);
+        triggerPos = this.parsePosition(match);
+      }
+      const triggerMs = resolvedTrigger.at ? Date.parse(resolvedTrigger.at) : NaN;
       for (const row of rows) {
         const message = contextMessage(row);
-        if (message && message.id !== trigger.id) related.push(message);
+        if (!message || message.id === resolvedTrigger.id) continue;
+        const rowPos = this.parsePosition(row);
+        if (triggerPos !== null && rowPos !== null && rowPos >= triggerPos) continue;
+        if (triggerPos === null && Number.isFinite(triggerMs) && message.at && Date.parse(message.at) > triggerMs) continue;
+        rawRows.set(message.id, row);
+        related.push(message);
       }
-      const rootIds = [trigger.rootId, trigger.parentId].filter((id): id is string => Boolean(id));
+      const rootIds = [resolvedTrigger.rootId, resolvedTrigger.parentId].filter((id): id is string => Boolean(id));
       if (rootIds.length) {
         try {
-          for (const row of await this.mget(rootIds)) {
+          const fetched = await this.mget(rootIds);
+          for (const row of fetched) {
             const message = contextMessage(row);
-            if (!message || message.id === trigger.id) continue;
+            if (!message || message.id === resolvedTrigger.id) continue;
+            rawRows.set(message.id, row);
+            if (!parent && (message.id === resolvedTrigger.rootId || message.id === resolvedTrigger.parentId)) {
+              parent = message;
+            }
             const index = related.findIndex(existing => existing.id === message.id);
             if (index >= 0) related[index] = message;
             else related.push(message);
@@ -549,24 +647,36 @@ export class LarkSelfTrigger {
         } catch { /* The thread list is still useful when root backfill is unavailable. */ }
       }
     } else {
-      const parentId = trigger.parentId ?? trigger.rootId;
+      const parentId = resolvedTrigger.parentId ?? resolvedTrigger.rootId;
       if (parentId) {
         const rows = await this.mget([parentId]);
         const row = rows.find(item => (item.message_id ?? item.id) === parentId) ?? rows[0];
-        parent = row ? contextMessage(row) : null;
+        if (row) {
+          parent = contextMessage(row);
+          if (parent) rawRows.set(parent.id, row);
+        }
       }
-      if (trigger.chatId) {
+      if (resolvedTrigger.chatId) {
         try {
-          const result = await this.options.json(['im', '+chat-messages-list', '--as', 'user', '--chat-id', trigger.chatId,
+          const result = await this.options.json(['im', '+chat-messages-list', '--as', 'user', '--chat-id', resolvedTrigger.chatId,
             '--page-size', '10', '--page-limit', '1', '--order', 'desc', '--no-reactions', '--format', 'json']);
-          const recent = messageRows(result.data ?? result).map(contextMessage).filter((message): message is LarkContextMessage => Boolean(message))
-            .filter(message => message.id !== trigger.id && message.id !== parent?.id).slice(0, 5).reverse();
-          related.push(...recent);
+          const recentRows = messageRows(result.data ?? result);
+          const triggerMs = resolvedTrigger.at ? Date.parse(resolvedTrigger.at) : NaN;
+          const recent: LarkContextMessage[] = [];
+          for (const row of recentRows) {
+            const message = contextMessage(row);
+            if (!message || message.id === resolvedTrigger.id || message.id === parent?.id) continue;
+            if (Number.isFinite(triggerMs) && message.at && Date.parse(message.at) > triggerMs) continue;
+            rawRows.set(message.id, row);
+            recent.push(message);
+            if (recent.length >= 5) break;
+          }
+          related.push(...recent.reverse());
         } catch { /* The quoted parent is the primary non-thread context. */ }
       }
     }
-    const before = [...new Map([...related, ...(parent ? [parent] : [])].map(message => [message.id, message])).values()]
-      .filter(message => message.id !== trigger.id)
+    const before = [...new Map([...(parent ? [parent] : []), ...related].map(message => [message.id, message])).values()]
+      .filter(message => message.id !== resolvedTrigger.id)
       .sort((a, b) => Date.parse(a.at ?? '') - Date.parse(b.at ?? ''))
       .slice(-MAX_CONTEXT_MESSAGES);
     let total = 0;
@@ -575,7 +685,8 @@ export class LarkSelfTrigger {
       return total <= MAX_CONTEXT_CHARS;
     }).reverse();
     const imageSources: Array<{ messageId: string; key: string }> = [];
-    for (const [row, message] of [[triggerRow, trigger], ...before.map(message => [null, message] as const)] as const) {
+    for (const message of [resolvedTrigger, ...(parent ? [parent] : []), ...before]) {
+      const row = rawRows.get(message.id);
       if (row) imageKeys(row, message.id, imageSources);
       else {
         // Context messages retain their text, including normalized image markers.
@@ -585,9 +696,9 @@ export class LarkSelfTrigger {
     }
     const uniqueImages = [...new Map(imageSources.map(image => [`${image.messageId}:${image.key}`, image])).values()];
     const images = await this.downloadImages(uniqueImages.slice(0, 4));
-    const text = [trigger.text, parent?.text ?? '', ...before.map(message => message.text)].join('\n');
+    const text = [resolvedTrigger.text, parent?.text ?? '', ...before.map(message => message.text)].join('\n');
     const context: LarkResearchContext = {
-      trigger, parent, before: bounded, links: extractSelfTriggerLinks(text), imageCount: uniqueImages.length, images, title: '',
+      trigger: resolvedTrigger, parent, before: bounded, links: extractSelfTriggerLinks(text), imageCount: uniqueImages.length, images, title: '',
     };
     context.title = researchThreadTitle(context);
     return context;
