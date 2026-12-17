@@ -6,8 +6,10 @@ import { Popover } from './Popover';
 import { TokenHeatmap } from './TokenHeatmap';
 import { TpmChart } from './TpmChart';
 import { UsageCost } from './UsageCost';
+import { NorthStarCard } from './NorthStarCard';
 import { IconCheck, IconCopy, IconRefresh, IconChevron } from './icons';
 import { formatDateTime, t } from '../i18n';
+import './NorthStarCard.css';
 
 const time = (s: string) => formatDateTime(s, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const cost = (value: UsageSample['cost']) => value ? `${value.estimated ? `${t('obs.estimated')} ` : ''}${value.currency} ${value.amount.toFixed(4)}` : t('common.unknown');
@@ -43,7 +45,7 @@ function Sample({ sample }: { sample: UsageSample }) {
   </div>;
 }
 
-function UsageView({ api, agents }: { api: Api; agents: AgentInfo[] }) {
+function UsageView({ api, agents, onOpenThread }: { api: Api; agents: AgentInfo[]; onOpenThread?: (threadId: string) => void }) {
   const [hours, setHours] = useState('24');
   const [agent, setAgent] = useState('');
   const [metric, setMetric] = useState<'total' | 'output'>('total');
@@ -65,6 +67,7 @@ function UsageView({ api, agents }: { api: Api; agents: AgentInfo[] }) {
     return () => { alive = false; clearInterval(timer); };
   }, [api, hours, agent, refresh]);
   return <>
+    <NorthStarCard api={api} onOpenThread={onOpenThread} />
     <div className="obs-toolbar">
       <Select label={t('activity.range')} value={hours} options={[{ id: '1', label: t('obs.lastHour') }, { id: '24', label: t('obs.last24h') }, { id: '168', label: t('obs.last7d') }]} onPick={setHours} />
       <Select label={t('obs.instance')} value={agent} options={[{ id: '', label: t('obs.allInstances') }, ...agents.map(a => ({ id: a.id, label: a.label }))]} onPick={setAgent} />
@@ -133,13 +136,13 @@ function DiagnosticRow({ api, agent, onResult }: { api: Api; agent: AgentInfo; o
   </article>;
 }
 
-export function ObservabilityPage({ api, agents, initial = 'usage', focusAgent, onResult }: { api: Api; agents: AgentInfo[]; initial?: 'usage' | 'diagnostics'; focusAgent?: string; onResult?: (data: AgentDiagnostic) => void }) {
+export function ObservabilityPage({ api, agents, initial = 'usage', focusAgent, onResult, onOpenThread }: { api: Api; agents: AgentInfo[]; initial?: 'usage' | 'diagnostics'; focusAgent?: string; onResult?: (data: AgentDiagnostic) => void; onOpenThread?: (threadId: string) => void }) {
   const [tab, setTab] = useState(initial);
   const ordered = [...agents].sort((a, b) => Number(b.id === focusAgent) - Number(a.id === focusAgent));
   return <section className="obs-page">
     <h1>{t('obs.title')}</h1>
     <nav className="obs-tabs" aria-label={t('obs.tabs')}>{([['usage', t('obs.tab.usage')], ['diagnostics', t('obs.tab.diagnostics')]] as const).map(([id, label]) => <button key={id} className={tab === id ? 'selected' : ''} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}</button>)}</nav>
-    <div className="obs-body">{tab === 'usage' ? <UsageView api={api} agents={agents} /> : <>
+    <div className="obs-body">{tab === 'usage' ? <UsageView api={api} agents={agents} onOpenThread={onOpenThread} /> : <>
       <p className="obs-note">{t('diag.note')}</p>
       {ordered.map(agent => <DiagnosticRow key={agent.id} api={api} agent={agent} onResult={onResult} />)}
     </>}</div>

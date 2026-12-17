@@ -281,6 +281,7 @@ export class PushService {
   private readonly digestMessageIds = new Set<string>();
   private hourly: number[] = [];
   private readonly records: PushRecord[] = [];
+  private readonly startedAt: number;
   private readonly queue: QueueItem[] = [];
   private dropped = 0;
   private working = false;
@@ -312,6 +313,7 @@ export class PushService {
     private readonly manager: ThreadManager,
     private readonly options: PushServiceOptions = {},
   ) {
+    this.startedAt = this.now();
     this.secretBox = new SecretBox(store.dataDir);
     this.registrar = new LarkRegistrar({
       fetchImpl: options.fetchImpl,
@@ -841,6 +843,15 @@ export class PushService {
   /** Whether a real push for this thread succeeded since `sinceMs`. */
   hasSentPush(threadId: string, sinceMs = 0): boolean {
     return this.records.some((r) => r.threadId === threadId && r.result === 'sent' && Date.parse(r.at) >= sinceMs);
+  }
+
+  /** The retained in-memory push log. Older process history does not exist after a restart. */
+  northStarHistory() {
+    return {
+      startedAt: new Date(this.startedAt).toISOString(),
+      limit: 20,
+      records: this.records.map(({ at, kind, threadId, result }) => ({ at, kind, threadId, result })),
+    };
   }
 
   /** Sends a rich structured DecisionBrief (up to 2,000 chars) through the normal push pipeline. */

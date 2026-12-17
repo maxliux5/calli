@@ -627,6 +627,13 @@ export class Store {
       -- Covers history paging, which reads everything but data: a cold cache then walks this
       -- compact index instead of seeking into 5GB of interleaved event bodies.
       CREATE INDEX IF NOT EXISTS idx_events_cover ON events(thread_id, seq, type, ts, turn_id);
+      -- North-star reads aggregate a time window across all threads. The cover and lifecycle
+      -- indexes lead with thread_id, so these global queries would otherwise scan every event
+      -- body (message deltas make the table very large). This partial index holds only the small
+      -- set of turn, request and supervision rows and needs no table migration.
+      CREATE INDEX IF NOT EXISTS idx_events_north_star_ts ON events(ts)
+        WHERE type IN ('turn.started', 'turn.done', 'turn.error', 'turn.interrupted',
+          'approval.request', 'approval.resolved', 'input.request', 'input.resolved', 'supervision.action');
       DROP INDEX IF EXISTS idx_events_tool_ids;
     `);
     // Migration: add pinned column if it doesn't exist

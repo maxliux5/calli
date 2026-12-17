@@ -9,6 +9,7 @@ const dash = args.indexOf('--');
 const ownArgs = dash === -1 ? args : args.slice(0, dash);
 if (!args.length || (args[0] !== 'browser' && ownArgs.includes('--help'))) {
   console.log(`calli agents | status | result ID | stop NAME
+calli north-star [--days 1|7] [--json]
 calli spawn --agent ID --name NAME [--cwd DIR] [--model ID] [--effort LEVEL] --message-file FILE [--handoff-file FILE] --request-id KEY
 calli spawn --fork --name NAME [--worktree] [--branch SLUG] --message-file FILE --request-id KEY
 calli send NAME --message-file FILE [--handoff-file FILE] --request-id KEY
@@ -80,6 +81,47 @@ ${personalHelp}`);
   process.exit(0);
 }
 try {
+  if (args[0] === 'north-star') {
+    let days = 1, daysSet = false, json = false;
+    const rest = args.slice(1);
+    while (rest.length) {
+      const flag = rest.shift();
+      if (flag === '--json' && !json) { json = true; continue; }
+      if (flag === '--days' && rest.length) {
+        const value = rest.shift();
+        if ((value !== '1' && value !== '7') || daysSet) throw new Error('Use --days 1 or 7.');
+        days = Number(value); daysSet = true;
+        continue;
+      }
+      throw new Error('Use calli north-star [--days 1|7] [--json].');
+    }
+    const host = !process.env.CALLI_HOST || ['0.0.0.0', '::'].includes(process.env.CALLI_HOST) ? '127.0.0.1' : process.env.CALLI_HOST;
+    const base = process.env.CALLI_URL || `http://${host.includes(':') ? `[${host}]` : host}:${process.env.CALLI_PORT || 8787}`;
+    const token = process.env.CALLI_TOKEN;
+    if (!token) throw new Error('Set CALLI_TOKEN for north-star commands.');
+    const response = await fetch(new URL(`/api/north-star?days=${days}`, base), {
+      signal: AbortSignal.timeout(30000),
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const report = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(report.error || `HTTP ${response.status}`);
+    if (json) { console.log(JSON.stringify(report)); process.exit(0); }
+    const interruptions = report.interruptions;
+    const availability = report.availability;
+    const count = value => value === null || value === undefined ? 'unknown' : String(value);
+    const wait = seconds => seconds == null ? 'unknown' : seconds >= 86400 ? `${Math.floor(seconds / 86400)}d` : seconds >= 3600 ? `${Math.floor(seconds / 3600)}h` : seconds >= 60 ? `${Math.floor(seconds / 60)}m` : `${seconds}s`;
+    const rate = availability.rate == null ? 'unknown (no attempts)' : `${Math.round(availability.rate * 100)}% (${availability.ok}/${availability.attempts} ok)`;
+    const total = `${interruptions.totalLowerBound ? '≥' : ''}${interruptions.total}`;
+    const pending = interruptions.pendingApprovals.count
+      ? `pending approvals: ${interruptions.pendingApprovals.count} (oldest ${wait(interruptions.pendingApprovals.oldestWaitSec)})`
+      : 'pending approvals: 0';
+    console.log(`North star ${report.date}${days === 7 ? ' · last 7 days' : ' · today'}${report.partial ? ' · partial coverage' : ''}`);
+    console.log(`Interruptions: ${total}${interruptions.totalLowerBound ? ' (recorded lower bound)' : ''} · approvals ${interruptions.approvals} · questions ${interruptions.questions} · pushes ${count(interruptions.pushNotices)} · errors ${interruptions.errorAttention}`);
+    console.log(`Supervisor handled: ${interruptions.supervisorHandled} · repeated items: ${interruptions.repeatedItems} · ${pending}`);
+    console.log(`Availability: ${rate} · failed ${availability.failed} · interrupted ${availability.interrupted} · unknown ${availability.unknown}`);
+    if (report.partial) for (const gap of report.coverage.gaps) console.log(`Coverage gap: ${gap}`);
+    process.exit(0);
+  }
   if (args[0] === 'agents' && !process.env.CALLI_TEAM_SOCKET && (process.env.CALLI_TODO_SOCKET || process.env.CALLI_TODO_KEY)) { await personalMain(args); process.exit(0); }
   if (['todo', 'threads', 'wish', 'quiet', 'review', 'profile', 'settings', 'signals', 'dispatch', 'plan', 'prep'].includes(args[0])) { await personalMain(args); process.exit(0); }
   if (args[0] === 'preview-note') { await previewNoteMain(args.slice(1)); process.exit(0); }

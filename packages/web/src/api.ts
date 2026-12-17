@@ -16,6 +16,8 @@ export interface GeneralSettings {
   autoArchiveDays: AutoArchiveDays;
 }
 import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/src/model-preferences';
+import type { NorthStarDays, NorthStarReport, NorthStarSummary, NorthStarAvailability, NorthStarCoverage } from '../../daemon/src/north-star';
+export type { NorthStarDays, NorthStarReport, NorthStarSummary, NorthStarAvailability, NorthStarCoverage } from '../../daemon/src/north-star';
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
 import type { DispatchDefault, DispatchDefaultsPatch, DispatchDefaultsSettings, DispatchPermissionMode } from '../../daemon/src/dispatch-defaults';
 export type { DispatchDefault, DispatchDefaultsPatch, DispatchDefaultsSettings, DispatchPermissionMode } from '../../daemon/src/dispatch-defaults';
@@ -1785,6 +1787,15 @@ export class Api {
   /** The daily digest of what was asked and what was called, newest day last. */
   activity(days = 14): Promise<ActivityReport> {
     return this.request('GET', `/api/activity?days=${days}`);
+  }
+
+  /** Interruptions and turn availability derived from the hub's event log. */
+  northStar(days: NorthStarDays, view: 'summary'): Promise<NorthStarSummary>;
+  northStar(days?: NorthStarDays): Promise<NorthStarReport>;
+  northStar(days: NorthStarDays = 1, view: 'summary' | 'full' = 'full'): Promise<NorthStarReport | NorthStarSummary> {
+    const query = new URLSearchParams({ days: String(days) });
+    if (view === 'summary') query.set('view', 'summary');
+    return this.request('GET', `/api/north-star?${query}`);
   }
 
   /** One turn of a thread as a trace; the last turn when none is named. */

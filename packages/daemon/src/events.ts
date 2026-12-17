@@ -21,6 +21,9 @@ export type EventType =
   | 'session.lifecycle'
   | 'turn.done'
   | 'turn.error'
+  /** A turn stopped because the daemon or its session was interrupted. Newer logs may use
+   * `turn.error` with code `interrupted`; readers accept both. */
+  | 'turn.interrupted'
   /** The daemon resent the last failed turn by itself after a transient provider error. */
   | 'turn.retry'
   | 'message.delta'

@@ -543,7 +543,7 @@ export class ThreadManager {
   private readonly settlingHandovers = new Set<Promise<unknown>>();
 
   constructor(
-    private readonly store: Store,
+    readonly store: Store,
     private readonly adapters: Map<string, AgentAdapter>,
     workdirs: string[] | Workdirs,
     private readonly attachments: AttachmentStore,

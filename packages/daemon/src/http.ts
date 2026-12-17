@@ -30,6 +30,7 @@ import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
+import { northStarSummary, readNorthStar } from './north-star.js';
 
 export interface HttpDeps {
   push?: PushService;
@@ -291,7 +292,7 @@ function serveDownload(
 }
 
 export function createHttpServer(deps: HttpDeps): Server {
-  const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
+  const { manager, push, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -625,6 +626,20 @@ export function createHttpServer(deps: HttpDeps): Server {
       const days = Number(url.searchParams.get('days') ?? 14);
       if (!Number.isFinite(days)) throw new HttpError(400, '天数须为数字');
       return sendJson(res, 200, { days: manager.activityReport(days, url.searchParams.get('agent') ?? '') });
+    }
+    // Derived interruptions and turn availability. The compact view is what the observability
+    // page loads first; daily rows, sources and per-agent detail are built only when expanded.
+    if (method === 'GET' && path === '/api/north-star') {
+      const rawDays = url.searchParams.get('days') ?? '1';
+      if (rawDays !== '1' && rawDays !== '7') throw new HttpError(400, 'days must be 1 or 7');
+      const summary = url.searchParams.get('view') === 'summary';
+      const report = readNorthStar(manager.store, {
+        days: Number(rawDays) as 1 | 7,
+        mainThreadId: manager.personal.router.status().threadId ?? undefined,
+        push: push?.northStarHistory() ?? null,
+        detail: !summary,
+      });
+      return sendJson(res, 200, summary ? northStarSummary(report) : report);
     }
     if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'diagnostics' && !parts[4]) {
       return sendJson(res, 200, await manager.agentDiagnostic(parts[2], url.searchParams.get('refresh') === '1'));
