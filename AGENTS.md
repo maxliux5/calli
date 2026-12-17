@@ -50,3 +50,5 @@
 ```bash
 npm run typecheck && npm test && npm run build
 ```
+
+测试的既有失败基线与对照方法、绿红怎么判、UI 改动怎么验证才不覆盖线上界面，见 `.agents/skills/test-gates/SKILL.md`。
