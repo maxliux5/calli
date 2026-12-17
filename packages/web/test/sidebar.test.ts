@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, withExternalSessions, type HostSource } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, partitionWorkspaceStrip, defaultSidebarWidth, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, withExternalSessions, type HostSource, type WorkspaceFilterItem } from '../src/sidebar.js';
 import { threadMark } from '../src/notices.js';
 
 let clock = 0;
@@ -508,4 +508,55 @@ test('sliceParallelBranches peeks only hot or selected branches in activity mode
   const quietOnly = sliceParallelBranches([{ thread: quietNew }, { thread: doneFork }], [], null, true);
   assert.deepEqual(quietOnly.forks.map((f) => f.thread.id), ['q-new', 'd-1']);
   assert.equal(quietOnly.hiddenCount, 0);
+});
+
+test('partitionWorkspaceStrip packs whole chips by width, promotes active overflow items, and bubbles hidden attention', () => {
+  const ws = (name: string, attention = false, i = 0): WorkspaceFilterItem => ({
+    key: `/work/${name}`,
+    name,
+    attention,
+    updatedAt: `2026-12-07T0${i}:00:00Z`,
+    count: i + 1,
+  });
+  const items = [
+    ws('agent-assets', false, 4),
+    ws('remote-agent-hub', false, 3),
+    ws('billing-api', false, 2),
+    ws('loopx', true, 1),
+    ws('docs', false, 0),
+  ];
+  const widths = new Map<string, number>([
+    ['/work/agent-assets', 96],
+    ['/work/remote-agent-hub', 124],
+    ['/work/billing-api', 88],
+    ['/work/loopx', 58],
+    ['/work/docs', 52],
+  ]);
+
+  // All items fit -> no overflow button.
+  const wide = partitionWorkspaceStrip(items, null, { availableWidth: 500, allWidth: 44, moreWidth: 52, itemWidths: widths, gap: 2 });
+  assert.deepEqual(wide.visible.map((w) => w.name), ['agent-assets', 'remote-agent-hub', 'billing-api', 'loopx', 'docs']);
+  assert.deepEqual(wide.overflow, []);
+  assert.equal(wide.overflowAttention, false);
+
+  // Typical 240px desktop sidebar: fits All(44) + agent-assets(96) + +4(52) + 3*2=6 = 198 <= 240; adding remote-agent-hub(124) would exceed 240.
+  const desk = partitionWorkspaceStrip(items, null, { availableWidth: 240, allWidth: 44, moreWidth: 52, itemWidths: widths, gap: 2 });
+  assert.deepEqual(desk.visible.map((w) => w.name), ['agent-assets']);
+  assert.deepEqual(desk.overflow.map((w) => w.name), ['remote-agent-hub', 'billing-api', 'loopx', 'docs']);
+  assert.equal(desk.overflowAttention, true, 'hidden loopx attention propagates to +N');
+
+  // Selecting an already-visible item keeps order stable without shifting chips.
+  const activeFront = partitionWorkspaceStrip(items, '/work/agent-assets', { availableWidth: 240, allWidth: 44, moreWidth: 52, itemWidths: widths, gap: 2 });
+  assert.deepEqual(activeFront.visible.map((w) => w.name), ['agent-assets']);
+
+  // Selecting an overflow item promotes it to the front and clears overflowAttention when it was the only urgent hidden dir.
+  const activeOverflow = partitionWorkspaceStrip(items, '/work/loopx', { availableWidth: 240, allWidth: 44, moreWidth: 52, itemWidths: widths, gap: 2 });
+  assert.deepEqual(activeOverflow.visible.map((w) => w.name), ['loopx']);
+  assert.deepEqual(activeOverflow.overflow.map((w) => w.name), ['agent-assets', 'remote-agent-hub', 'billing-api', 'docs']);
+  assert.equal(activeOverflow.overflowAttention, false);
+
+  // Before DOM measurement (availableWidth = 0), falls back to conservative slots without dumping every chip.
+  const preMeasure = partitionWorkspaceStrip(items, '/work/loopx', { availableWidth: 0, allWidth: 44, moreWidth: 52, itemWidths: widths, fallbackSlots: 2 });
+  assert.deepEqual(preMeasure.visible.map((w) => w.name), ['loopx', 'agent-assets']);
+  assert.equal(preMeasure.overflow.length, 3);
 });

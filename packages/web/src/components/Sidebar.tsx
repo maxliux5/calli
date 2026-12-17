@@ -6,11 +6,12 @@ import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, projectDir, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, withExternalSessions, type ForkSubchatItem, type HostSource } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, partitionWorkspaceStrip, projectDir, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, withExternalSessions, type ForkSubchatItem, type HostSource, type WorkspaceFilterItem } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
+import { Popover } from './Popover';
 import { PetBustImage, type PetBust } from './Pet';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
@@ -359,9 +360,9 @@ export function Sidebar({
   // machine's own list (the merged view) shows threads only.
   const [workspace, setWorkspace] = useState<string | null>(null);
   const withExternal = merged ? threads : withExternalSessions(threads, external);
-  // Extract distinct project workspaces for single-row quick filtering.
-  const workspaces = (() => {
-    const map = new Map<string, { key: string; name: string; attention: boolean; updatedAt: string }>();
+  // Extract distinct project workspaces for single-row quick filtering with a "+N" overflow menu.
+  const workspaces: WorkspaceFilterItem[] = (() => {
+    const map = new Map<string, WorkspaceFilterItem>();
     for (const thread of withExternal) {
       if (thread.doneAt || thread.scratch || thread.archivedAt) continue;
       const dir = projectDir(thread);
@@ -369,8 +370,9 @@ export function Sidebar({
       const name = key === personalDirectory ? t('personal.private') : folderName(dir.cwd);
       const attn = Boolean(thread.waiting || thread.status === 'error');
       const prev = map.get(key);
-      if (!prev) map.set(key, { key, name, attention: attn, updatedAt: thread.updatedAt });
+      if (!prev) map.set(key, { key, name, attention: attn, updatedAt: thread.updatedAt, count: 1 });
       else {
+        prev.count += 1;
         if (attn) prev.attention = true;
         if (thread.updatedAt > prev.updatedAt) prev.updatedAt = thread.updatedAt;
       }
@@ -378,6 +380,52 @@ export function Sidebar({
     return [...map.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
   })();
   const activeWorkspace = workspace && workspaces.some((w) => w.key === workspace) ? workspace : null;
+  const wsStripRef = useRef<HTMLDivElement>(null);
+  const wsMeasureRef = useRef<HTMLDivElement>(null);
+  const [wsQuery, setWsQuery] = useState('');
+  const [wsMetrics, setWsMetrics] = useState<{ availableWidth: number; allWidth: number; moreWidth: number; itemWidths: Map<string, number> }>({
+    availableWidth: 0,
+    allWidth: 44,
+    moreWidth: 52,
+    itemWidths: new Map(),
+  });
+  const wsMeasureSig = workspaces.map((w) => `${w.key}\0${w.name}\0${w.attention ? 1 : 0}`).join('\n');
+  useLayoutEffect(() => {
+    const strip = wsStripRef.current;
+    const ruler = wsMeasureRef.current;
+    if (!strip || !ruler) return;
+    const measure = () => {
+      const availableWidth = Math.floor(strip.clientWidth);
+      const allEl = ruler.querySelector<HTMLElement>('[data-ws-measure="all"]');
+      const moreEl = ruler.querySelector<HTMLElement>('[data-ws-measure="more"]');
+      const allWidth = Math.ceil(allEl?.getBoundingClientRect().width ?? 44);
+      const moreWidth = Math.ceil(moreEl?.getBoundingClientRect().width ?? 52);
+      const itemWidths = new Map<string, number>();
+      for (const el of ruler.querySelectorAll<HTMLElement>('[data-ws-key]')) {
+        const key = el.dataset.wsKey;
+        if (key) itemWidths.set(key, Math.ceil(el.getBoundingClientRect().width));
+      }
+      setWsMetrics((prev) => {
+        if (
+          prev.availableWidth === availableWidth
+          && prev.allWidth === allWidth
+          && prev.moreWidth === moreWidth
+          && prev.itemWidths.size === itemWidths.size
+          && [...itemWidths.entries()].every(([k, v]) => prev.itemWidths.get(k) === v)
+        ) return prev;
+        return { availableWidth, allWidth, moreWidth, itemWidths };
+      });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(strip);
+    return () => observer.disconnect();
+  }, [wsMeasureSig, compact]);
+  const wsStrip = partitionWorkspaceStrip(workspaces, activeWorkspace, {
+    ...wsMetrics,
+    gap: 2,
+    fallbackSlots: compact ? 3 : 2,
+  });
   const visibleExternal = activeWorkspace && !search.trim()
     ? withExternal.filter((t) => t.doneAt || (!t.scratch && projectDir(t).real === activeWorkspace))
     : withExternal;
@@ -1082,26 +1130,114 @@ export function Sidebar({
         )}
         {!down && !search.trim() && !mergedModel && (workspaces.length > 0 || loading) && (
           <div className="sidebar-ws">
-            <div className="sidebar-ws-pills" role="group" aria-label={t('sidebar.workspaces')}>
-              <button
-                type="button"
-                className={`sidebar-ws-pill${activeWorkspace === null ? ' active' : ''}`}
-                aria-pressed={activeWorkspace === null}
-                onClick={() => setWorkspace(null)}
-              >
-                {t('sidebar.allWorkspaces')}
-              </button>
-              {workspaces.map((ws) => (
+            <div className="sidebar-ws-pills" ref={wsStripRef} role="group" aria-label={t('sidebar.workspaces')}>
+              <div className="sidebar-ws-track">
                 <button
-                  key={ws.key}
                   type="button"
-                  className={`sidebar-ws-pill${activeWorkspace === ws.key ? ' active' : ''}`}
-                  aria-pressed={activeWorkspace === ws.key}
-                  onClick={() => setWorkspace((prev) => (prev === ws.key ? null : ws.key))}
+                  className={`sidebar-ws-pill is-all${activeWorkspace === null ? ' active' : ''}`}
+                  aria-pressed={activeWorkspace === null}
+                  onClick={() => setWorkspace(null)}
                 >
-                  {ws.attention && <span className="sidebar-ws-dot" aria-hidden="true" />}
-                  <span>{ws.name}</span>
+                  {t('sidebar.allWorkspaces')}
                 </button>
+                {wsStrip.visible.map((ws) => (
+                  <button
+                    key={ws.key}
+                    type="button"
+                    className={`sidebar-ws-pill${activeWorkspace === ws.key ? ' active' : ''}`}
+                    aria-pressed={activeWorkspace === ws.key}
+                    title={ws.name}
+                    onClick={() => setWorkspace((prev) => (prev === ws.key ? null : ws.key))}
+                  >
+                    {ws.attention && <span className="sidebar-ws-dot" aria-hidden="true" />}
+                    <span className="sidebar-ws-label">{ws.name}</span>
+                  </button>
+                ))}
+              </div>
+              {wsStrip.overflow.length > 0 && (
+                <Popover
+                  label={t('sidebar.workspaces')}
+                  placement="below"
+                  align="end"
+                  triggerClassName="sidebar-ws-pill sidebar-ws-more"
+                  triggerLabel={t('sidebar.moreWorkspaces', wsStrip.overflow.length)}
+                  triggerTitle={t('sidebar.moreWorkspaces', wsStrip.overflow.length)}
+                  panelClassName="sidebar-ws-pop"
+                  onOpen={() => setWsQuery('')}
+                  trigger={(
+                    <>
+                      {wsStrip.overflowAttention && <span className="sidebar-ws-dot" aria-hidden="true" />}
+                      <span>+{wsStrip.overflow.length}</span>
+                      <IconChevron size={12} open />
+                    </>
+                  )}
+                >
+                  {(close) => {
+                    const q = wsQuery.trim().toLowerCase();
+                    const list = q
+                      ? workspaces.filter((ws) => ws.name.toLowerCase().includes(q) || ws.key.toLowerCase().includes(q))
+                      : wsStrip.overflow;
+                    return (
+                      <>
+                        {workspaces.length >= 7 && (
+                          <div className="pop-search">
+                            <input
+                              type="search"
+                              className="sidebar-ws-search"
+                              value={wsQuery}
+                              onChange={(e) => setWsQuery(e.target.value)}
+                              placeholder={t('sidebar.filterWorkspaces')}
+                              aria-label={t('sidebar.filterWorkspaces')}
+                            />
+                          </div>
+                        )}
+                        <div className="pop-scroll">
+                          {list.length === 0 ? (
+                            <div className="sidebar-ws-empty">{t('sidebar.noWorkspacesMatch')}</div>
+                          ) : list.map((ws) => {
+                            const selected = activeWorkspace === ws.key;
+                            return (
+                              <button
+                                key={ws.key}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={selected}
+                                className={`pop-item compact sidebar-ws-pop-row${selected ? ' active' : ''}`}
+                                title={ws.name}
+                                onClick={() => {
+                                  setWorkspace((prev) => (prev === ws.key ? null : ws.key));
+                                  close();
+                                }}
+                              >
+                                {ws.attention && <span className="sidebar-ws-dot" aria-hidden="true" />}
+                                <span className="sidebar-ws-pop-name">{ws.name}</span>
+                                <span className="sidebar-ws-pop-trail">
+                                  <span className="sidebar-ws-pop-count">{ws.count}</span>
+                                  {selected && <IconCheck size={14} />}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
+                    );
+                  }}
+                </Popover>
+              )}
+            </div>
+            {/* Visually hidden exact-font metric strip used by ResizeObserver to pack whole chips without clipping. */}
+            <div className="sidebar-ws-measure" ref={wsMeasureRef} aria-hidden="true">
+              <span className="sidebar-ws-pill is-all" data-ws-measure="all">{t('sidebar.allWorkspaces')}</span>
+              <span className="sidebar-ws-pill sidebar-ws-more" data-ws-measure="more">
+                {workspaces.some((w) => w.attention) && <span className="sidebar-ws-dot" />}
+                <span>+{workspaces.length}</span>
+                <IconChevron size={12} open />
+              </span>
+              {workspaces.map((ws) => (
+                <span key={ws.key} className="sidebar-ws-pill" data-ws-key={ws.key}>
+                  {ws.attention && <span className="sidebar-ws-dot" />}
+                  <span className="sidebar-ws-label">{ws.name}</span>
+                </span>
               ))}
             </div>
           </div>

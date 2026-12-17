@@ -603,3 +603,110 @@ export function buildMerged(sources: HostSource[], search: string, now: Date, se
     notes: sources.filter((s) => s.state === 'loading' || s.state === 'failed' || s.state === 'offline'),
   };
 }
+
+/** One directory entry in the sidebar's single-row workspace filter strip. */
+export interface WorkspaceFilterItem {
+  key: string;
+  name: string;
+  attention: boolean;
+  updatedAt: string;
+  count: number;
+}
+
+/** Measured pixel widths used to decide how many workspace chips fit beside "All" and "+N". */
+export interface WorkspaceStripMetrics {
+  availableWidth: number;
+  allWidth: number;
+  moreWidth: number;
+  itemWidths: ReadonlyMap<string, number>;
+  gap?: number;
+  /** Conservative slot count before the DOM has been measured. */
+  fallbackSlots?: number;
+}
+
+export interface WorkspaceStripLayout {
+  visible: WorkspaceFilterItem[];
+  overflow: WorkspaceFilterItem[];
+  overflowAttention: boolean;
+}
+
+/**
+ * Splits workspace filter chips into the single-row front strip and the "+N" overflow menu based
+ * on measured pixel widths. Never leaves a trailing chip clipped in half: once remaining items
+ * exceed the row, they fold cleanly behind "+N". If the active filter lives in overflow, it is
+ * promoted to the front slot so the active directory always stays visible.
+ */
+export function partitionWorkspaceStrip(
+  workspaces: readonly WorkspaceFilterItem[],
+  activeKey: string | null,
+  metrics: WorkspaceStripMetrics,
+): WorkspaceStripLayout {
+  if (workspaces.length === 0) {
+    return { visible: [], overflow: [], overflowAttention: false };
+  }
+
+  const gap = metrics.gap ?? 2;
+  const { availableWidth, allWidth, moreWidth, itemWidths } = metrics;
+  const widthOf = (item: WorkspaceFilterItem) => itemWidths.get(item.key) ?? 88;
+
+  // Before the strip has a real DOM width, show a conservative prefix so the first paint never
+  // flashes a row of half-clipped chips.
+  if (availableWidth <= 0) {
+    const slots = Math.max(1, metrics.fallbackSlots ?? 2);
+    const natural = workspaces.slice(0, slots);
+    let visible = natural;
+    if (activeKey && !natural.some((item) => item.key === activeKey)) {
+      const picked = workspaces.find((item) => item.key === activeKey);
+      if (picked) {
+        visible = [picked, ...workspaces.filter((item) => item.key !== activeKey).slice(0, Math.max(0, slots - 1))];
+      }
+    }
+    const visibleKeys = new Set(visible.map((item) => item.key));
+    const overflow = workspaces.filter((item) => !visibleKeys.has(item.key));
+    return { visible, overflow, overflowAttention: overflow.some((item) => item.attention) };
+  }
+
+  // Everything fits cleanly without a "+N" button.
+  const totalWithoutMore = allWidth + workspaces.reduce((sum, item) => sum + gap + widthOf(item), 0);
+  if (totalWithoutMore <= availableWidth) {
+    return { visible: [...workspaces], overflow: [], overflowAttention: false };
+  }
+
+  const budget = availableWidth - allWidth - moreWidth;
+  const packPrefix = (ordered: readonly WorkspaceFilterItem[]): WorkspaceFilterItem[] => {
+    const picked: WorkspaceFilterItem[] = [];
+    // Total overhead for k visible items is (k + 1) gaps: [All] gap [w0] ... [wk-1] gap [+N].
+    let used = gap;
+    for (const item of ordered) {
+      const next = used + gap + widthOf(item);
+      if (next <= budget) {
+        picked.push(item);
+        used = next;
+      } else {
+        break;
+      }
+    }
+    // Keep at least one visible chip when there is room for a truncated label so the strip
+    // still shows the most recent (or active) directory rather than only "All" + "+N".
+    if (picked.length === 0 && budget - gap * 2 >= 48) {
+      picked.push(ordered[0]);
+    }
+    return picked;
+  };
+
+  let visible = packPrefix(workspaces);
+  if (activeKey && !visible.some((item) => item.key === activeKey)) {
+    const active = workspaces.find((item) => item.key === activeKey);
+    if (active) {
+      const reordered = [active, ...workspaces.filter((item) => item.key !== activeKey)];
+      visible = packPrefix(reordered);
+      if (!visible.some((item) => item.key === activeKey) && budget - gap * 2 >= 48) {
+        visible = [active];
+      }
+    }
+  }
+
+  const visibleKeys = new Set(visible.map((item) => item.key));
+  const overflow = workspaces.filter((item) => !visibleKeys.has(item.key));
+  return { visible, overflow, overflowAttention: overflow.some((item) => item.attention) };
+}
