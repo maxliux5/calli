@@ -453,10 +453,17 @@ button.tsup-dispatch-hit {
 /* ---------- 4. @督办巡检 inline soft-grey patrol card (LoopX Screenshot style) ---------- */
 
 .tsup-patrol-card {
-  width: min(540px, 100%);
-  padding: 11px 14px;
-  border-radius: 14px;
-  background: #f4f5f7;
+  /* The thread's wide-screen code/table bleed belongs to ordinary answers; inside this card
+     everything stays within the card and wide tables scroll themselves. */
+  --column-extra: 0px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 14px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -505,15 +512,57 @@ button.tsup-dispatch-hit {
 }
 
 .tsup-patrol-body {
-  font-size: 0.85rem;
-  line-height: 1.55;
   color: var(--text);
   min-width: 0;
+  max-width: 100%;
 }
 
 .tsup-patrol-body .row.assistant {
   margin: 0;
   padding: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tsup-patrol-body .markdown {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tsup-patrol-body .markdown table,
+.tsup-patrol-body .markdown pre,
+.tsup-patrol-body .markdown .md-table-wrap {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Four-column reports keep readable columns on a phone and scroll inside their frame instead of
+   squeezing every cell into a narrow vertical stack. */
+.tsup-patrol-body .markdown .md-table-wrap:has(table th:nth-child(4)) table {
+  min-width: 600px;
+}
+
+/* A line clamp on the wrapper cannot clamp through .row.assistant/.markdown block children.
+   Keep the first paragraph as the preview and reveal tables, lists and headings only on expand,
+   so a collapsed report never ends with a half-cut table row. */
+.tsup-patrol-body.clamped .markdown > * {
+  display: none;
+}
+
+.tsup-patrol-body.clamped .markdown > p:first-of-type {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  margin-bottom: 0;
+}
+
+.tsup-patrol-body.clamped .markdown:not(:has(> p)) > :is(h1, h2, h3, h4):first-child {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  margin-bottom: 0;
 }
 
 .tsup-patrol-body .markdown > :first-child {
@@ -522,13 +571,6 @@ button.tsup-dispatch-hit {
 
 .tsup-patrol-body .markdown > :last-child {
   margin-bottom: 0;
-}
-
-.tsup-patrol-body.clamped {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
 }
 
 .tsup-patrol-toggle {
@@ -1142,11 +1184,6 @@ button.tsup-dispatch-hit {
   color: #5eead4;
 }
 
-:root[data-theme='dark'] .tsup-patrol-card,
-[data-theme='dark'] .tsup-patrol-card {
-  background: rgba(255, 255, 255, 0.055);
-}
-
 :root[data-theme='dark'] .tsup-patrol-tag,
 [data-theme='dark'] .tsup-patrol-tag,
 :root[data-theme='dark'] .tsup-patrol-toggle,
@@ -1201,7 +1238,6 @@ button.tsup-dispatch-hit {
   :root:not([data-theme='light']) .tsup-dispatch-status.is-running { color: #7ea6f8; }
   :root:not([data-theme='light']) .tsup-sup-chip,
   :root:not([data-theme='light']) .tsup-dock-pill.is-done.is-unseen { background: rgba(52, 211, 153, 0.16); color: #5eead4; }
-  :root:not([data-theme='light']) .tsup-patrol-card { background: rgba(255, 255, 255, 0.055); }
   :root:not([data-theme='light']) .tsup-patrol-tag,
   :root:not([data-theme='light']) .tsup-patrol-toggle { color: #6cb2ff; }
   :root:not([data-theme='light']) .tsup-patrol-chip.is-warn { background: rgba(240, 147, 90, 0.16); color: #f0935a; }
@@ -1216,6 +1252,9 @@ button.tsup-dispatch-hit {
 /* ---------- Mobile Touch Targets (>= 32px) ---------- */
 
 @media (max-width: 640px) {
+  .tsup-patrol-card {
+    padding: 12px 14px;
+  }
   .tsup-dispatch-meta {
     padding-left: 16px;
   }

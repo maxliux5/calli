@@ -16,7 +16,9 @@ const shotsDir = join(import.meta.dirname, '..', 'shots', 'topic-supervision');
 
 before(async () => {
   mkdirSync(shotsDir, { recursive: true });
-  daemon = await startDaemon();
+  // The harness defaults to this repo's web/dist; an explicit CALLI_WEB_DIR lets UI checks run
+  // against a temporary build without touching the dist served by the live hub.
+  daemon = await startDaemon(process.env.CALLI_WEB_DIR ? { CALLI_WEB_DIR: process.env.CALLI_WEB_DIR } : {});
   browser = await launchBrowser();
 });
 
@@ -430,7 +432,21 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
     channel: { kind: 'supervise', count: 1, mode: 'loop', label: '定时巡检 · 检查接力分支' },
   }, '2026-12-07T02:52:00.000Z');
   append('p-t2', 'message.delta', {
-    text: '工具 Read File 已连续重复调用 5 次且无新进展，疑似陷入循环。请检查子分支审批与路径约束。',
+    text: [
+      '### 巡检结论',
+      '',
+      '**巡检发现异常**：集成回归分支连续 5 次读取同一文件，疑似陷入循环。',
+      '',
+      '| 分支 | 状态 | 最近动作 | 下一步 |',
+      '| --- | --- | --- | --- |',
+      '| 集成回归 | 运行中 | 重复读取 packages/daemon/src/task-ledger.ts | 核对回归日志 |',
+      '| 历史归档 | 已完成 | 提交测试报告 | 等待验收 |',
+      '| 推送确认 | 待处理 | 等待发布授权 | 需要你确认 |',
+      '| 桌面验收 | 进行中 | 检查表格和截图 | 补充移动端验证 |',
+      '',
+      '- 已暂停重复读取，保留现有测试进度。',
+      '- 其余分支未发现新增阻塞，下一轮继续核对回归结果。',
+    ].join('\n'),
   }, '2026-12-07T02:52:02.000Z');
   append('p-t2', 'turn.done', { stopReason: 'end_turn' }, '2026-12-07T02:52:03.000Z');
   db.close();
@@ -438,8 +454,9 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
   const outDir = process.env.CALLI_E2E_SHOTS_DIR || shotsDir;
   mkdirSync(outDir, { recursive: true });
   for (const mobile of [false, true]) {
+    const name = mobile ? 'phone' : 'desktop';
     const ctx = await browser.newContext({
-      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1400, height: 900 },
       isMobile: mobile,
       hasTouch: mobile,
       colorScheme: 'light',
@@ -457,25 +474,169 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
       await card.locator('.tsup-dispatch-detail-btn', { hasText: '详情' }).waitFor();
       await card.locator('.tsup-dispatch-reason.is-warn', { hasText: '等待你的确认或授权' }).waitFor();
 
-      // Patrol anomaly card renders with @督办巡检 tag, category chip and working expand toggle.
+      // Patrol anomaly card renders with @督办巡检 tag, category chip and a real 4-column report.
       const patrol = page.getByTestId('supervision-patrol-card');
       await patrol.waitFor({ timeout: 10_000 });
       await patrol.locator('.tsup-patrol-tag', { hasText: '@督办巡检' }).waitFor();
       await patrol.locator('.tsup-patrol-chip', { hasText: '巡检发现异常' }).waitFor();
-      await patrol.locator('.tsup-patrol-toggle').click();
-      assert.match(await patrol.locator('.tsup-patrol-toggle').innerText(), /收起/);
-      await patrol.locator('.tsup-patrol-toggle').click();
+      const patrolBody = patrol.locator('.tsup-patrol-body');
+      const toggle = patrol.locator('.tsup-patrol-toggle');
+      const table = patrol.locator('.markdown table').first();
+      const heading = patrol.locator('.markdown h3').first();
+      await table.waitFor({ state: 'attached' });
+      assert.equal(await table.locator('thead th').count(), 4, 'patrol report table must have 4 columns');
 
-      // Mist Blue bottom pill + pure white surface + zero horizontal overflow.
-      const needsPill = page.locator('.tsup-dock-pill.is-needs.attention', { hasText: '要你处理 1' });
-      await needsPill.waitFor();
+      const normalTypography = await page.locator('.row.assistant .markdown').evaluateAll((nodes) => {
+        const el = nodes.find((node) => !node.closest('.tsup-patrol-card'));
+        if (!el) return null;
+        const style = getComputedStyle(el);
+        return { fontSize: style.fontSize, lineHeight: style.lineHeight };
+      });
+      assert.ok(normalTypography, 'an ordinary assistant answer should provide the typography baseline');
+
+      const measure = () => patrol.evaluate((el) => {
+        const body = el.querySelector('.tsup-patrol-body');
+        const tableEl = el.querySelector('.tsup-patrol-body table');
+        const scrollEl = el.querySelector('.tsup-patrol-body .md-table-wrap') || tableEl;
+        const thread = el.closest('.thread');
+        const cardStyle = getComputedStyle(el);
+        const bodyStyle = getComputedStyle(body);
+        const tableStyle = getComputedStyle(scrollEl);
+        const cardRect = el.getBoundingClientRect();
+        const tableRect = scrollEl.getBoundingClientRect();
+        return {
+          cardWidth: cardRect.width,
+          cardClientWidth: el.clientWidth,
+          cardScrollWidth: el.scrollWidth,
+          threadWidth: thread.getBoundingClientRect().width,
+          bodyHeight: body.getBoundingClientRect().height,
+          fontSize: bodyStyle.fontSize,
+          lineHeight: bodyStyle.lineHeight,
+          paddingLeft: parseFloat(cardStyle.paddingLeft),
+          tableLeft: tableRect.left - cardRect.left,
+          tableRight: cardRect.right - tableRect.right,
+          tableClientWidth: scrollEl.clientWidth,
+          tableScrollWidth: scrollEl.scrollWidth,
+          tableOverflowX: tableStyle.overflowX,
+          pageOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+        };
+      });
+
+      // Collapsed by default: full conversation-column width and ordinary assistant body type.
+      assert.match(await patrolBody.getAttribute('class'), /\bclamped\b/);
+      assert.equal(await heading.isVisible(), false, 'collapsed preview keeps the first paragraph, not the heading');
+      assert.equal(await table.isVisible(), false, 'collapsed preview hides the table instead of cutting through it');
+      await patrol.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      await page.waitForTimeout(120);
+      const collapsed = await measure();
+      assert.ok(Math.abs(collapsed.cardWidth - collapsed.threadWidth) <= 1,
+        `card ${collapsed.cardWidth} should fill thread ${collapsed.threadWidth}`);
+      assert.ok(collapsed.cardWidth > (mobile ? 300 : 700), `unexpected narrow card: ${collapsed.cardWidth}`);
+      assert.equal(collapsed.fontSize, normalTypography.fontSize, 'patrol body must use ordinary answer font size');
+      assert.equal(collapsed.lineHeight, normalTypography.lineHeight, 'patrol body must use ordinary answer line height');
+      assert.equal(collapsed.pageOverflow, false, 'collapsed patrol must not overflow the page');
+      assert.ok(collapsed.cardScrollWidth <= collapsed.cardClientWidth + 1, 'collapsed content must not leak out of the card');
+      await page.screenshot({ path: join(outDir, `patrol-${name}-collapsed-light.png`) });
+      await patrol.screenshot({ path: join(outDir, `patrol-${name}-collapsed-card-light.png`) });
+
+      // Expanded: the table stays inside the card and scrolls internally if the phone is too narrow.
+      await toggle.click();
+      await page.waitForFunction(() => !document.querySelector('.tsup-patrol-body.clamped'));
+      await patrol.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      await page.waitForTimeout(120);
+      const expanded = await measure();
+      assert.match(await toggle.innerText(), /收起/);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      assert.equal(await heading.isVisible(), true, 'expanded report shows its heading');
+      assert.ok(expanded.bodyHeight > collapsed.bodyHeight + 8, 'expanded report should be taller than the clamp');
+      assert.ok(Math.abs(expanded.cardWidth - collapsed.cardWidth) <= 1, 'expanding must not change card width');
+      assert.ok(expanded.tableLeft >= expanded.paddingLeft - 1, 'table starts inside card padding');
+      assert.ok(expanded.tableRight >= expanded.paddingLeft - 1, 'table ends inside card padding');
+      assert.equal(expanded.pageOverflow, false, 'expanded table must not overflow the page');
+      assert.ok(expanded.cardScrollWidth <= expanded.cardClientWidth + 1, 'expanded table must not leak out of the card');
+      assert.equal(expanded.tableOverflowX, 'auto');
+      if (!mobile) {
+        assert.ok(expanded.tableScrollWidth <= expanded.tableClientWidth + 1,
+          `desktop 4-column table should fit without inner scrolling: ${expanded.tableScrollWidth}/${expanded.tableClientWidth}`);
+      } else {
+        assert.ok(expanded.tableScrollWidth > expanded.tableClientWidth + 1,
+          `phone 4-column table should keep its minimum width and scroll internally: ${expanded.tableScrollWidth}/${expanded.tableClientWidth}`);
+        const tableFrame = patrol.locator('.md-table-wrap');
+        const scrollLeft = await tableFrame.evaluate((el) => {
+          el.scrollLeft = 80;
+          return el.scrollLeft;
+        });
+        assert.ok(scrollLeft > 0, 'phone table frame must actually scroll horizontally');
+        await tableFrame.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+        const fourthVisible = await table.locator('th').nth(3).evaluate((th) => {
+          const frame = th.closest('.md-table-wrap').getBoundingClientRect();
+          const cell = th.getBoundingClientRect();
+          return cell.left >= frame.left - 1 && cell.right <= frame.right + 1;
+        });
+        assert.equal(fourthVisible, true, 'scrolling the phone table right must reveal the fourth column');
+        await patrol.screenshot({ path: join(outDir, 'patrol-phone-table-right-light.png') });
+        await tableFrame.evaluate((el) => { el.scrollLeft = 0; });
+      }
+      const stableHeight = await patrolBody.evaluate((el) => new Promise((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(el.getBoundingClientRect().height)));
+      }));
+      assert.ok(Math.abs(stableHeight - expanded.bodyHeight) <= 1, 'expanded card height should be stable');
+      await page.screenshot({ path: join(outDir, `patrol-${name}-expanded-light.png`) });
+      await patrol.screenshot({ path: join(outDir, `patrol-${name}-expanded-card-light.png`) });
+
+      if (!mobile) {
+        // Exercise both ends of the desktop reading measure without depending on sidebar breakpoints.
+        const main = page.locator('.main');
+        for (const width of [780, 960]) {
+          await main.evaluate((el, w) => el.style.setProperty('--content-w', `${w}px`), width);
+          await page.waitForFunction((w) => {
+            const thread = document.querySelector('.thread');
+            return thread && Math.abs(thread.getBoundingClientRect().width - w) <= 2;
+          }, width, { timeout: 5000 });
+          const fit = await measure();
+          assert.ok(Math.abs(fit.cardWidth - fit.threadWidth) <= 1, `${width}px: card fills the column`);
+          assert.ok(fit.tableScrollWidth <= fit.tableClientWidth + 1,
+            `${width}px column should show the 4-column table without inner scrolling: ${fit.tableScrollWidth}/${fit.tableClientWidth}`);
+          assert.equal(fit.pageOverflow, false, `${width}px: no page overflow`);
+        }
+        await main.evaluate((el) => el.style.removeProperty('--content-w'));
+        await page.waitForFunction(() => {
+          const card = document.querySelector('.tsup-patrol-card');
+          return card && card.getBoundingClientRect().width > 850;
+        }, null, { timeout: 5000 });
+        await page.waitForTimeout(150);
+      }
+
+      // The pending request is either in the dock or, on trees with the global queue, the bar above the composer.
+      await page.waitForFunction(() => Boolean(
+        document.querySelector('.pdecision-bar')
+        || document.querySelector('.tsup-dock-pill.is-needs.attention'),
+      ));
       const geom = await page.evaluate(() => ({
         bg: getComputedStyle(document.body).backgroundColor,
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
       }));
       assert.equal(geom.bg, 'rgb(255, 255, 255)');
       assert.equal(geom.overflow, false);
-      await page.screenshot({ path: join(outDir, `supervision-${mobile ? 'phone' : 'desktop'}-light.png`) });
+      await page.screenshot({ path: join(outDir, `supervision-${name}-light.png`) });
+
+      // Dark expanded and collapsed states use the same geometry.
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+      await page.waitForTimeout(160);
+      await patrol.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      await page.screenshot({ path: join(outDir, `patrol-${name}-expanded-dark.png`) });
+      await patrol.screenshot({ path: join(outDir, `patrol-${name}-expanded-card-dark.png`) });
+      await toggle.click();
+      await page.waitForFunction(() => document.querySelector('.tsup-patrol-body.clamped'));
+      await patrol.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      await page.waitForTimeout(120);
+      assert.match(await toggle.innerText(), /展开/);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      const darkCollapsed = await measure();
+      assert.equal(darkCollapsed.pageOverflow, false);
+      assert.ok(Math.abs(darkCollapsed.cardWidth - collapsed.cardWidth) <= 1);
+      await page.screenshot({ path: join(outDir, `patrol-${name}-collapsed-dark.png`) });
+      await patrol.screenshot({ path: join(outDir, `patrol-${name}-collapsed-card-dark.png`) });
     } finally {
       await ctx.close();
     }
