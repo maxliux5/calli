@@ -1,0 +1,298 @@
+/* Global pending-decision queue. Scoped under .pdecision-* (docs/LESSONS.md #9). */
+.pdecision {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: calc(var(--content-w) + 32px);
+  margin: 0 auto 6px;
+  padding: 0 16px;
+}
+
+.chat-composer .pdecision {
+  max-width: none;
+  padding: 0;
+}
+
+.pdecision-bar {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.pdecision-main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 0 5px 11px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  color: inherit;
+  font-size: 11px;
+}
+
+.pdecision-main:hover .pdecision-summary {
+  color: var(--text);
+}
+
+.pdecision-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--warn);
+}
+
+.pdecision-dot.danger {
+  background: var(--danger);
+}
+
+.pdecision-thread {
+  flex: none;
+  max-width: 32%;
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdecision-kind {
+  flex: none;
+  color: var(--warn);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pdecision-kind.danger {
+  color: var(--danger);
+}
+
+.pdecision-sep {
+  flex: none;
+  color: var(--faint);
+}
+
+.pdecision-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdecision-more {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  margin-right: 4px;
+  padding: 3px 5px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+}
+
+.pdecision-more:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.pdecision-count {
+  display: grid;
+  place-items: center;
+  min-width: 19px;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdecision-pop {
+  position: absolute;
+  z-index: var(--z-thread-peek);
+  left: 16px;
+  right: 16px;
+  bottom: calc(100% + 5px);
+  max-height: min(390px, 54vh);
+  overflow: auto;
+  padding: 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+}
+
+.chat-composer .pdecision-pop {
+  left: 0;
+  right: 0;
+}
+
+.pdecision-pop-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 7px 8px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.pdecision-pop-head span:last-child {
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.pdecision-row {
+  padding: 8px 6px;
+  border-top: 1px solid var(--border);
+}
+
+.pdecision-row-main {
+  display: flex;
+  width: 100%;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.pdecision-row-main > svg {
+  flex: none;
+  margin-top: 3px;
+  color: var(--faint);
+}
+
+.pdecision-row-copy {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 4px;
+}
+
+.pdecision-row-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.pdecision-row-title .pdecision-thread {
+  max-width: 55%;
+}
+
+.pdecision-row-summary {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdecision-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 0 14px;
+}
+
+.pdecision-act {
+  min-height: 27px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.pdecision-act:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.pdecision-act.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.pdecision-act.primary:hover:not(:disabled) {
+  color: var(--accent-fg);
+  background: var(--accent-soft);
+}
+
+.pdecision-act.quiet {
+  border-color: transparent;
+  background: transparent;
+}
+
+.pdecision-act:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.pdecision-error {
+  margin: 8px 7px 3px;
+  color: var(--danger);
+  font-size: 11px;
+}
+
+@media (max-width: 760px) {
+  .pdecision {
+    padding: 0 10px;
+    margin-bottom: 4px;
+  }
+
+  .pdecision-main {
+    gap: 5px;
+    padding-left: 9px;
+    font-size: 10px;
+  }
+
+  .pdecision-thread {
+    max-width: 30%;
+  }
+
+  .pdecision-pop {
+    left: 10px;
+    right: 10px;
+    max-height: 52vh;
+  }
+
+  .pdecision-act {
+    min-height: 32px;
+  }
+
+  .pdecision-more {
+    min-width: 32px;
+    min-height: 32px;
+    justify-content: center;
+  }
+
+  .chat-composer .pdecision-pop {
+    left: 0;
+    right: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdecision-more svg {
+    transition: none;
+  }
+}

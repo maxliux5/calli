@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { AgentMention, Api, ProjectDirectoryInfo, Thread } from '../api';
+import type { AgentMention, Api, LarkMessageSearchResult, ProjectDirectoryInfo, Thread } from '../api';
 import { referenceThreads, type ContextReference } from '../context-references';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import { Dialog } from './Dialog';
-import { IconAgents, IconChevron, IconClose, IconFolder, IconPaperclip, IconQuote } from './icons';
+import { IconAgents, IconChevron, IconClose, IconFolder, IconPaperclip, IconQuote, IconSearch } from './icons';
 
 export function ReferenceChips({ references, onRemove, disabled }: { references: ContextReference[]; onRemove?: (id: string) => void; disabled?: boolean }) {
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -25,18 +25,18 @@ export function ReferenceChips({ references, onRemove, disabled }: { references:
   </Dialog>, document.body)}</>;
 }
 
-export interface ReferenceSource { api: Api; cwd: string; threadId?: string; sourceId?: string }
+export interface ReferenceSource { api: Api; cwd: string; threadId?: string; sourceId?: string; /** Assistant composer: show only Feishu message dispatch, not all reference kinds. */ larkOnly?: boolean }
 
 /** Mounted only while the picker is open; never preload transcripts or recursive trees. */
-export function ReferencePicker({ source, scope = '', initialQuery, agents, onAgent, onPick, onPending }: {
+export function ReferencePicker({ source, scope = '', initialQuery, agents, onAgent, onPick, onPending, onDispatched }: {
   source: ReferenceSource; scope?: string; initialQuery: string; agents: AgentMention[];
   onAgent: (agent: AgentMention) => void; onPick: (reference: ContextReference) => void;
-  onPending?: (pending: boolean) => void;
+  onPending?: (pending: boolean) => void; onDispatched?: () => void;
 }) {
   const [query, setQuery] = useState(initialQuery);
   // One kind of reference at a time: sessions first, folders when an address is typed, agents
-  // one tap away. The three lists never share the screen, which made a long scroll on a phone.
-  const [tab, setTab] = useState<'threads' | 'dirs' | 'agents'>(initialQuery.includes('/') ? 'dirs' : 'threads');
+  // one tap away. The lists never share the screen, which made a long scroll on a phone.
+  const [tab, setTab] = useState<'threads' | 'dirs' | 'agents' | 'lark'>(source.larkOnly ? 'lark' : initialQuery.includes('/') ? 'dirs' : 'threads');
   const [folder, setFolder] = useState(source.cwd);
   const [threads, setThreads] = useState<Thread[] | null>(null);
   const [listing, setListing] = useState<ProjectDirectoryInfo | null>(null);
@@ -45,6 +45,10 @@ export function ReferencePicker({ source, scope = '', initialQuery, agents, onAg
   const [pickError, setPickError] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [messages, setMessages] = useState<LarkMessageSearchResult[] | null>(null);
+  const [larkSearching, setLarkSearching] = useState(false);
+  const [larkError, setLarkError] = useState(false);
+  const [dispatching, setDispatching] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const mounted = useRef(false);
   const request = useRef(0);
@@ -61,11 +65,12 @@ export function ReferencePicker({ source, scope = '', initialQuery, agents, onAg
     };
   }, [source.api, scope]);
   useEffect(() => {
+    if (source.larkOnly) return;
     let live = true;
     setThreadError('');
     void source.api.threads().then(value => { if (live) setThreads(value); }, () => { if (live) setThreadError(t('references.loadFailed')); });
     return () => { live = false; };
-  }, [source.api, retry]);
+  }, [source.api, retry, source.larkOnly]);
   const slash = query.lastIndexOf('/');
   const typed = slash >= 0 ? query.slice(0, slash + 1) : '';
   const path = typed ? typed.startsWith('/') || typed.startsWith('~/') ? typed : `${folder}/${typed}` : folder;
@@ -80,6 +85,44 @@ export function ReferencePicker({ source, scope = '', initialQuery, agents, onAg
     }, 120);
     return () => { live = false; clearTimeout(timer); };
   }, [source.api, path, tab, retry]);
+  useEffect(() => {
+    if (tab !== 'lark' || source.api.demo) return;
+    const keyword = query.trim();
+    if (!keyword) { setMessages(null); setLarkError(false); setLarkSearching(false); return; }
+    let live = true;
+    setLarkSearching(true); setLarkError(false);
+    const timer = setTimeout(() => {
+      void source.api.searchLark('messages', keyword).then(value => {
+        if (live) setMessages(value);
+      }, () => { if (live) { setMessages(null); setLarkError(true); } }).finally(() => { if (live) setLarkSearching(false); });
+    }, 350);
+    return () => { live = false; clearTimeout(timer); };
+  }, [source.api, query, tab, retry]);
+
+  const dispatchLark = async (message: LarkMessageSearchResult) => {
+    if (dispatching) return;
+    setDispatching(message.id); setPickError('');
+    current.current.onPending?.(true);
+    try {
+      const text = t('references.larkDispatchText',
+        message.chatName ?? t('references.larkUnknownChat'),
+        message.sender ?? t('references.larkUnknownSender'),
+        message.at ? formatDateTime(message.at, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '',
+        message.url ?? '', message.text);
+      await source.api.petSay(text);
+      current.current.onPending?.(false);
+      onDispatched?.();
+      if (window.location.hash !== '#/desk') window.location.hash = '#/desk';
+    } catch {
+      setPickError(t('references.larkDispatchFailed'));
+    } finally {
+      if (mounted.current) {
+        setDispatching(null);
+        current.current.onPending?.(false);
+      }
+    }
+  };
+
   const pick = async (input: { kind: 'thread'; sourceId: string } | { kind: 'directory'; path: string }) => {
     if (picking.current) return;
     picking.current = true;
@@ -101,9 +144,12 @@ export function ReferencePicker({ source, scope = '', initialQuery, agents, onAg
   const matches = referenceThreads(threads ?? [], source, query);
   const options = agents.filter(agent => `${agent.label} ${agent.id}`.toLowerCase().includes(query.toLowerCase())).slice(0, 8);
   const tabs = [
-    { id: 'threads' as const, label: t('references.tab.threads'), count: threads === null ? null : matches.length },
-    { id: 'dirs' as const, label: t('references.tab.directories'), count: listing ? listing.directories.filter(dir => dir.name.toLowerCase().includes(filter)).length : null },
-    { id: 'agents' as const, label: t('references.tab.agents'), count: options.length },
+    ...(source.larkOnly ? [] : [
+      { id: 'threads' as const, label: t('references.tab.threads'), count: threads === null ? null : matches.length },
+      { id: 'dirs' as const, label: t('references.tab.directories'), count: listing ? listing.directories.filter(dir => dir.name.toLowerCase().includes(filter)).length : null },
+      { id: 'agents' as const, label: t('references.tab.agents'), count: options.length },
+    ]),
+    ...(source.api.demo ? [] : [{ id: 'lark' as const, label: t('references.tab.lark'), count: messages?.length ?? null }]),
   ];
   return <div className="reference-picker" onKeyDown={event => {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
@@ -112,10 +158,10 @@ export function ReferencePicker({ source, scope = '', initialQuery, agents, onAg
       const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
       buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
     }
-    if (event.key === 'Enter' && event.target === search.current) { event.preventDefault(); event.currentTarget.querySelector<HTMLButtonElement>('[data-reference-pick]')?.click(); }
+    if (event.key === 'Enter' && event.target === search.current) { event.preventDefault(); event.currentTarget.querySelector<HTMLButtonElement>(tab === 'lark' ? '[data-lark-dispatch]' : '[data-reference-pick]')?.click(); }
   }}>
-    <input ref={search} className="reference-search" aria-label={t('references.search')} placeholder={t('references.search')} value={query}
-      onChange={event => { const value = event.target.value; setQuery(value); if (value.includes('/')) setTab('dirs'); }} />
+    <input ref={search} className="reference-search" aria-label={tab === 'lark' ? t('references.searchLark') : t('references.search')} placeholder={tab === 'lark' ? t('references.searchLark') : t('references.search')} value={query}
+      onChange={event => { const value = event.target.value; setQuery(value); if (value.includes('/') && tab !== 'lark') setTab('dirs'); }} />
     <div className="reference-tabs" role="tablist">
       {tabs.map(item => <button key={item.id} type="button" role="tab" aria-selected={tab === item.id}
         className={tab === item.id ? 'on' : undefined} onClick={() => setTab(item.id)}>
@@ -146,7 +192,22 @@ export function ReferencePicker({ source, scope = '', initialQuery, agents, onAg
       {tab === 'agents' && (options.length
         ? options.map(agent => <button className="reference-option" key={`${agent.kind}:${agent.id}`} disabled={busy} onClick={() => onAgent(agent)}><IconAgents size={16} /><span>{agent.label}</span></button>)
         : <p className="reference-state">{t('references.empty')}</p>)}
+      {tab === 'lark' && <>
+        {!query.trim() ? <p className="reference-state">{t('references.larkEmptyQuery')}</p>
+          : larkError ? <p role="alert">{t('references.larkUnavailable')} <button onClick={() => setRetry(value => value + 1)}>{t('references.retry')}</button></p>
+            : larkSearching || messages === null ? <p className="reference-state">{t('references.loading')}</p>
+              : messages.length === 0 ? <p className="reference-state">{t('references.larkNoResults')}</p>
+                : messages.map(message => {
+                  const meta = [message.chatName, message.sender, message.at ? formatDateTime(message.at, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : null].filter(Boolean).join(' · ');
+                  return <button type="button" className="reference-option lark-result" key={message.id} data-lark-dispatch
+                    disabled={dispatching !== null} onClick={() => void dispatchLark(message)} title={t('references.larkDispatchHint')}>
+                    <IconSearch size={16} />
+                    <span><strong>{message.text}</strong><small>{meta}</small></span>
+                    <span className="lark-dispatch">{dispatching === message.id ? t('references.larkDispatching') : t('references.larkDispatch')}</span>
+                  </button>;
+                })}
+      </>}
     </div>
-    <div className="reference-status" role="status">{pickError || (busy ? t('references.adding') : t('references.localOnly'))}</div>
+    <div className="reference-status" role="status">{pickError || (busy ? t('references.adding') : tab === 'lark' ? t('references.larkHint') : t('references.localOnly'))}</div>
   </div>;
 }

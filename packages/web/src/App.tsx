@@ -10,6 +10,7 @@ import { GeneralSettingsDialog } from './components/GeneralSettingsDialog';
 import { AutoHandoverNotice, HandoverSettingsDialog } from './components/AutoHandover';
 import { DispatchSettingsSection } from './components/DispatchSettingsSection';
 import { TopicSupervisionDock, topicFamilyBuckets } from './components/SupervisionFeed';
+import { PendingDecisionBar } from './components/PendingDecisionBar';
 import { useWorkSources, WorkSummary } from './extensions/work';
 import { HostIcon } from './extensions/ui';
 import { historyPage, mergeHistory, mergeHistoryPage, peekCachedPage, prependHistory, refreshHistoryPage, watchHistory } from './history';
@@ -820,6 +821,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [onboardStep, setOnboardStep] = useState<'ask' | 'results'>('ask');
   // Counters that open the composer's pickers from elsewhere (the slash menu).
   const [permissionSignal, setPermissionSignal] = useState(0);
+  const [globalPending, setGlobalPending] = useState(false);
   const [modelSignal, setModelSignal] = useState(0);
   const [atBottom, setAtBottom] = useState(true);
   // The thread has turns older than the ones loaded; they are fetched a page at a time.
@@ -3453,7 +3455,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {!onPage && !(host && !hostUp) && (
         <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}`}>
         {selectedId && <WorkSummary items={workSources} />}
-        {selected && !onPage && !voice.state.active && <TopicSupervisionDock api={api} thread={selected} threads={threads} agents={agents} onOpenThread={openThreadById} onRefresh={refreshThreads} onError={handleError} />}
+        {!voice.state.active && <PendingDecisionBar api={api} excludeThreadId={selectedId ?? undefined} onPresence={setGlobalPending} onChanged={refreshThreads}
+          onOpenThread={id => { if (id === routerThreadId) openDesk(false); else openThreadById(id); }} />}
+        {selected && !onPage && !voice.state.active && <TopicSupervisionDock api={api} thread={selected} threads={threads} agents={agents} suppressNeeds={globalPending} onOpenThread={openThreadById} onRefresh={refreshThreads} onError={handleError} />}
         {(voice.state.active || voice.state.error) && <VoiceOrb session={voice.state} provider={agentLabel(voice.state.providerId ?? selected?.agent ?? '')}
           levels={voice.levels} empty={timeline.items.length === 0} awaitingApproval={Boolean(waitingOn) || teamWaiting}
           tasks={[...(running && selected ? [{ id: selected.id, title: selected.title, since: selected.runningSince }] : []), ...(coordination?.members.filter(m => m.thread?.status === 'running').map(m => ({ id: m.id, title: m.name, since: m.thread?.runningSince })) ?? [])]}

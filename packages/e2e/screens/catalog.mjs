@@ -11,6 +11,31 @@ export const VIEWPORTS = [
 
 export const THEMES = ['light', 'dark'];
 
+const pendingFixture = {
+  total: 2,
+  observedAt: '2026-12-10T02:00:00.000Z',
+  items: [
+    {
+      kind: 'approval', requestId: 'catalog-approval-1', threadId: 'catalog-source', threadTitle: 'Sample Dedup Check', threadUpdatedAt: '2026-12-10T02:00:00.000Z',
+      title: 'Run read-only dedup query', command: 'python3 dedup.py --batch-a --batch-b', risk: 'safe',
+      options: [{ optionId: 'once', name: '允许这一次', kind: 'allow_once' }, { optionId: 'session', name: '本会话不再询问', kind: 'allow_always' }],
+    },
+    {
+      kind: 'question', requestId: 'catalog-question-1', threadId: 'catalog-source-2', threadTitle: 'Document Audit Check', threadUpdatedAt: '2026-12-10T01:40:00.000Z',
+      title: '是否交付', questions: [{ id: 'q1', question: '128 条样例已通过质检，是否现在交付？', options: [{ value: 'yes', label: '直接交付', recommended: true }, { value: 'wait', label: '先看清单' }] }],
+    },
+  ],
+};
+
+const larkMessagesFixture = [{
+  id: 'om_catalog_1', chatId: 'oc_catalog', chatName: 'Sample Data Pipeline', sender: 'Alex Lin',
+  at: '2026-12-10T02:00:00.000Z', url: 'https://applink.feishu.cn/client/message/om_catalog_1',
+  text: '新批次有 10k 条样例，按链接与文件指纹去重后再看汇总量。', msgType: 'text',
+}];
+
+const json = (route, body) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+const stubPending = page => page.route('**/api/personal/pending', route => json(route, pendingFixture));
+
 /**
  * `hash(seed)` is the address the screen opens at; `ready` is a selector that is on screen once
  * its content has arrived; `phone` runs after load on a phone (opening the drawer, for one).
@@ -28,6 +53,33 @@ export const SCREENS = [
     name: '出错的对话',
     hash: (seed) => `#/thread/${encodeURIComponent(seed.threads.failed.id)}`,
     ready: '.composer',
+  },
+  {
+    id: 'thread-pending',
+    name: '待拍板集中栏',
+    hash: (seed) => `#/thread/${encodeURIComponent(seed.threads.rich.id)}`,
+    ready: '.pdecision-bar',
+    prepare: stubPending,
+    open: async (page) => {
+      await page.locator('.pdecision-more').click();
+      await page.locator('.pdecision-pop').waitFor();
+    },
+  },
+  {
+    id: 'thread-lark-search',
+    name: '飞书消息派活',
+    hash: (seed) => `#/thread/${encodeURIComponent(seed.threads.rich.id)}`,
+    ready: '.composer',
+    prepare: async (page) => {
+      await page.route('**/api/personal/pending', route => json(route, { total: 0, items: [], observedAt: new Date().toISOString() }));
+      await page.route('**/api/personal/channels/lark/search?kind=messages*', route => json(route, larkMessagesFixture));
+    },
+    open: async (page) => {
+      await page.getByRole('button', { name: '引用会话或目录', exact: true }).click();
+      await page.getByRole('tab', { name: /飞书消息/ }).click();
+      await page.locator('.reference-search').fill('去重');
+      await page.locator('.lark-result').waitFor();
+    },
   },
   {
     id: 'desktop-password',

@@ -1,0 +1,48 @@
+/* Feishu message search lives inside the existing @ reference picker. */
+.lark-result {
+  align-items: flex-start;
+}
+
+.lark-result > span:not(.lark-dispatch) {
+  flex: 1;
+  white-space: normal;
+}
+
+.lark-result strong {
+  display: -webkit-box;
+  overflow: hidden;
+  white-space: normal;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.lark-result small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lark-dispatch {
+  flex: none;
+  padding-top: 1px;
+  color: var(--link);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.lark-result:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+@media (max-width: 760px) {
+  .lark-result {
+    gap: 8px;
+    padding: 9px 8px;
+  }
+
+  .lark-dispatch {
+    font-size: 10px;
+  }
+}

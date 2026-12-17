@@ -13,6 +13,7 @@ import { useChatChromeOverlap, useMinWidth } from '../hooks';
 import { t } from '../i18n';
 import { ActionSheet, type SheetTarget } from './ActionSheet';
 import { Composer, type DraftNote } from './Composer';
+import { PendingDecisionBar } from './PendingDecisionBar';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { AgentPicker, ModelPicker, effortsForModel } from './Pickers';
 import { ThreadView } from './ThreadView';
@@ -634,6 +635,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   useEffect(() => () => { onNotesChangeRef.current?.('assistant-home', []); }, []);
 
   const composer = <div className="chat-composer">
+    <PendingDecisionBar api={api} excludeThreadId={threadId ?? undefined} onChanged={refresh} onOpenThread={id => { if (id !== threadId) onOpenThread(id); }} />
     {askCards}
     <Composer attachBlocked={null} attachmentsBlocked={threadId ? undefined : t('desk.chatAttachFirst')} restore={restore}
       note={assistantImageQuotes.note}
@@ -641,6 +643,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
       onNotesChange={assistantImageQuotes.onNotesChange}
       noteImages={threadId ? { loadFile, loadImage } : undefined}
       draftKey="assistant-home" running={running && !handingTo} placeholder={t('desk.chatPlaceholder')}
+      referenceSource={api.demo ? undefined : { api, cwd: thread?.cwd ?? personal?.directory ?? '', threadId: threadId ?? undefined, larkOnly: true }}
       onSend={async (text, images, _mentions, videos = []) => {
         await send(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos.map(video => video.file));
       }}

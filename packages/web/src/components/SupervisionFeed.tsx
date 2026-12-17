@@ -934,6 +934,7 @@ export function TopicSupervisionDock({
   thread,
   threads,
   agents,
+  suppressNeeds = false,
   onOpenThread,
   onRefresh,
   onError,
@@ -942,6 +943,8 @@ export function TopicSupervisionDock({
   thread: Thread;
   threads: Thread[];
   agents?: AgentInfo[];
+  /** The global pending-decision bar already shows this queue; keep only working/done here. */
+  suppressNeeds?: boolean;
   onOpenThread: (threadId: string) => void;
   onRefresh: () => unknown;
   onError: (error: unknown) => void;
@@ -954,6 +957,7 @@ export function TopicSupervisionDock({
   const watch = thread.supervision?.active ? thread.supervision : null;
 
   if (buckets.total === 0 && !watch) return null;
+  if (suppressNeeds && !watch && buckets.working.length === 0 && buckets.done.length === 0) return null;
 
   const stopWatch = async (close: () => void) => {
     setStopping(true);
@@ -1025,9 +1029,9 @@ export function TopicSupervisionDock({
         </div>
       )}
 
-      {buckets.total > 0 && (
+      {buckets.total > 0 && (buckets.working.length > 0 || buckets.done.length > 0 || !suppressNeeds) && (
         <div className="tsup-dock-pills">
-          <Popover
+          {!suppressNeeds && <Popover
             label={t('supervise.bucketNeedsYou')}
             placement="above"
             align="start"
@@ -1051,7 +1055,7 @@ export function TopicSupervisionDock({
                 onError={onError}
               />
             )}
-          </Popover>
+          </Popover>}
 
           <Popover
             label={t('supervise.bucketWorking')}

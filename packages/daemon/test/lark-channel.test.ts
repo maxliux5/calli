@@ -103,6 +103,31 @@ test('no watch list means no message searches; search and settings validation', 
   } finally { await h.close(); }
 });
 
+test('keyword message search returns readable source material for one-click dispatch', async () => {
+  const h = setup({ messageSearch: [
+    { message_id: 'om_search_1', chat_id: 'oc_watch', chat_name: '数据问答群', sender: { name: '示例同事' }, msg_type: 'text',
+      create_time: '2026-12-10 10:00', message_app_link: 'https://applink.feishu.cn/client/message/om_search_1',
+      content: JSON.stringify({ text: '新的总量有 1kw，和昨天去重后看拆页量' }) },
+    { message_id: 'om_search_2', chat_id: 'oc_watch', chat_name: '数据问答群', sender: { name: '机器人' }, msg_type: 'interactive',
+      content: '<card><div>核查已完成</div><div>净新增 3.2 万</div></card>' },
+    { message_id: 'om_deleted', deleted: true, content: '已删除' },
+    { message_id: 'om_empty', msg_type: 'image' },
+  ] });
+  try {
+    const found = await h.channel.search('messages', '去重') as Array<{ id: string; text: string; chatName: string | null; sender: string | null; url: string | null }>;
+    assert.deepEqual(found.map(row => row.id), ['om_search_1', 'om_search_2']);
+    assert.equal(found[0].text, '新的总量有 1kw，和昨天去重后看拆页量');
+    assert.equal(found[0].chatName, '数据问答群');
+    assert.equal(found[0].sender, '示例同事');
+    assert.equal(found[0].url, 'https://applink.feishu.cn/client/message/om_search_1');
+    assert.equal(found[1].text, '核查已完成 净新增 3.2 万');
+    const args = h.calls().filter(a => a[1] === '+messages-search').at(-1)!;
+    assert.equal(args[args.indexOf('--query') + 1], '去重');
+    assert.ok(args.includes('--no-reactions'));
+    await assert.rejects(h.channel.search('messages', 'x'.repeat(101)), /query/);
+  } finally { await h.close(); }
+});
+
 test('read/send failures do not advance cursors or leak CLI stderr; retry recovers all signals', async () => {
   const h = setup({ fail: 'calendar +agenda' }); try {
     h.channel.save(settings); assert.equal((await h.channel.run()).lastError, 'cli_failed'); assert.equal(h.sent.length, 0); assert.throws(h.cursor, /ENOENT/);

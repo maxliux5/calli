@@ -293,6 +293,17 @@ export interface TopicSupervisionSnapshot {
   watch: TopicWatchView | null;
   threads: TopicSupervisionBranch[];
 }
+/** One actionable request from any active thread, for the global pending-decision bar. */
+export type PendingQueueItem = TopicPendingRequest & {
+  threadId: string;
+  threadTitle: string;
+  threadUpdatedAt: string;
+};
+export interface PendingQueueView {
+  items: PendingQueueItem[];
+  total: number;
+  observedAt: string;
+}
 /** Attribution recorded when a supervising main conversation answers a child prompt/approval. */
 export interface SupervisorAttribution {
   kind: 'supervisor';
@@ -669,6 +680,16 @@ export interface MatterSignal {
   material?: SignalMaterial | null;
 }
 export interface LarkSearchResult { id: string; name: string; hint?: string }
+export interface LarkMessageSearchResult {
+  id: string;
+  chatId: string | null;
+  chatName: string | null;
+  sender: string | null;
+  at: string | null;
+  url: string | null;
+  text: string;
+  msgType: string;
+}
 export interface TodoNote { text: string; updatedAt: string | null; threadId: string | null; rev: number }
 export interface PetStatus { id: string; commit: string; installed: boolean; installing: boolean; error: string | null; clips: Record<string, number>; frameMs: number }
 export interface TodoSummaryStatus { threadId: string | null; running: boolean; days: number | null; startedAt: string | null }
@@ -1413,6 +1434,7 @@ export class Api {
   superagentSettings(): Promise<SuperagentSettings> { return this.request('GET', '/api/personal/superagent/settings'); }
   saveSuperagentSettings(value: Partial<SuperagentSettings>): Promise<SuperagentSettings> { return this.request('PUT', '/api/personal/superagent/settings', value); }
   superagentTriage(): Promise<SuperagentTriageView> { return this.request('GET', '/api/personal/superagent/triage'); }
+  pendingQueue(): Promise<PendingQueueView> { return this.request('GET', '/api/personal/pending'); }
   shelveSuperagentTriage(id: string): Promise<{ id: string; shelved: boolean }> { return this.request('POST', `/api/personal/superagent/triage/${encodeURIComponent(id)}/shelve`); }
   recordThreadOpen(threadId: string, source: ThreadOpenSource, userInitiated = true): Promise<void> {
     if (this.demo) return Promise.resolve();
@@ -1435,7 +1457,9 @@ export class Api {
   saveLarkChannel(value: LarkChannelSettings): Promise<LarkChannelSettings> { return this.request('PUT', '/api/personal/channels/lark', value); }
   larkStatus(): Promise<LarkChannelStatus> { return this.request('GET', '/api/personal/channels/lark/status'); }
   runLark(): Promise<LarkChannelStatus> { return this.request('POST', '/api/personal/channels/lark/run'); }
-  searchLark(kind: 'people' | 'chats', q: string): Promise<LarkSearchResult[]> { return this.request('GET', `/api/personal/channels/lark/search?kind=${kind}&q=${encodeURIComponent(q)}`); }
+  searchLark(kind: 'people' | 'chats', q: string): Promise<LarkSearchResult[]>;
+  searchLark(kind: 'messages', q: string): Promise<LarkMessageSearchResult[]>;
+  searchLark(kind: 'people' | 'chats' | 'messages', q: string): Promise<LarkSearchResult[] | LarkMessageSearchResult[]> { return this.request('GET', `/api/personal/channels/lark/search?kind=${kind}&q=${encodeURIComponent(q)}`); }
   matterSignals(matterId: string): Promise<{ signals: MatterSignal[] }> { return this.request('GET', `/api/personal/signals?matterId=${encodeURIComponent(matterId)}`); }
   readSignalMaterial(key: string): Promise<SignalMaterialRead> { return this.request('GET', `/api/personal/signals/${encodeURIComponent(key)}/material`); }
   todoNote(id: string): Promise<TodoNote> { return this.request('GET', `/api/todos/${id}/note`); }

@@ -356,6 +356,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, manager.personal.supervision.settings());
       if (method === 'PUT') return sendJson(res, 200, manager.personal.supervision.saveSettings(await readJson(req)));
     }
+    if (path === '/api/personal/pending' && method === 'GET') {
+      return sendJson(res, 200, manager.personal.ledger.pendingQueue());
+    }
     if (path === '/api/personal/superagent/triage' && method === 'GET') {
       const limitParam = url.searchParams.get('limit');
       return sendJson(res, 200, manager.personal.ledger.triage({

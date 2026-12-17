@@ -1740,11 +1740,11 @@ export function Composer({
             </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
               onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}><IconPlus size={20} /></button>}
-            {referenceSource && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
+            {referenceSource && <Popover key={scope} label={referenceSource.larkOnly ? t('references.larkOpen') : t('references.add')} triggerLabel={referenceSource.larkOnly ? t('references.larkOpen') : t('references.add')} triggerTitle={referenceSource.larkOnly ? t('references.larkOpen') : undefined} triggerClassName="tool-btn icon-only"
               trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
               {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}
                 onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}
-                onAgent={agent => { close(); chooseMention(agent); }} onPick={reference => { if (scopeRef.current !== scope) return; close(); chooseReference(reference); }} />}
+                onAgent={agent => { close(); chooseMention(agent); }} onPick={reference => { if (scopeRef.current !== scope) return; close(); chooseReference(reference); }} onDispatched={close} />}
             </Popover>}
             {!collapsed && left}
             {/* Only active modes take space; their compact marks can turn them off. */}

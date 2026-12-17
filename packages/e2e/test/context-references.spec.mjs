@@ -42,7 +42,7 @@ test('compact references coexist with notes, survive reload/failure/queue editin
       await input.fill('Please use @');
       await page.locator('.reference-picker').waitFor();
       // One kind of reference at a time: folders wait in their own tab, not below the chats.
-      assert.equal(await page.getByRole('tab').count(), 3);
+      assert.equal(await page.getByRole('tab').count(), 4);
       assert.equal(await page.getByRole('button', { name: '引用此目录', exact: true }).count(), 0);
       await page.locator('.reference-option', { hasText: 'Reference source' }).click();
       await composer.locator('.context-reference').waitFor();

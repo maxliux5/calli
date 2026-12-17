@@ -532,3 +532,37 @@ test('auto follow-up covers direct unarchived sessions, forwards native approval
     await h.close();
   }
 });
+
+test('global pending queue exposes every live approval with its thread and clears after resolution', async () => {
+  const h = await setup();
+  try {
+    const direct = await h.manager.createThread({ agent: 'pi', cwd: h.repo, title: 'Stem 去重核查' });
+    (h.manager as any).approvals.set('appr-global-1', {
+      threadId: direct.id,
+      turnId: 'turn-global-1',
+      title: 'Run read-only dedup query',
+      toolCall: { command: 'python dedup.py' },
+      options: [
+        { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+      optionIds: ['once', 'reject'],
+      resolve: () => undefined,
+    });
+
+    const response = await h.api('/api/personal/pending');
+    assert.equal(response.status, 200);
+    const queue = await response.json() as { total: number; items: Array<Record<string, unknown>> };
+    assert.equal(queue.total, 1);
+    assert.equal(queue.items[0].requestId, 'appr-global-1');
+    assert.equal(queue.items[0].threadId, direct.id);
+    assert.equal(queue.items[0].threadTitle, 'Stem 去重核查');
+    assert.equal(queue.items[0].kind, 'approval');
+
+    assert.equal(await h.manager.resolveApproval('appr-global-1', { optionId: 'once' }), true);
+    const cleared = await (await h.api('/api/personal/pending')).json() as { total: number };
+    assert.equal(cleared.total, 0);
+  } finally {
+    await h.close();
+  }
+});

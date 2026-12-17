@@ -20,6 +20,7 @@ import {
   type TodoUrgency,
 } from './store.js';
 import type { ThreadManager, ThreadView } from './threads.js';
+import type { PendingRelatedRequest } from './topic-supervision.js';
 import { importantOf, quadrantOf, type Quadrant } from './todo-priority.js';
 
 export type TaskPhase =
@@ -159,6 +160,19 @@ export interface SuperagentTriageView {
   items: SuperagentTriageItem[];
   total: number;
   overflowCount: number;
+}
+
+/** One live approval, question or plan prompt anywhere in the user's active work. */
+export type PendingQueueItem = PendingRelatedRequest & {
+  threadId: string;
+  threadTitle: string;
+  threadUpdatedAt: string;
+};
+
+export interface PendingQueueView {
+  items: PendingQueueItem[];
+  total: number;
+  observedAt: string;
 }
 
 const LEDGER_STATE_KEY = 'superagent.ledgerState';
@@ -831,6 +845,43 @@ export class TaskLedger {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     const turnRef = (targetThreadId ? this.store.recentLifecycle(targetThreadId, 1)[0]?.turnId : null) ?? active?.lastTurnId ?? String(view.rev);
     return `turn:${targetThreadId ?? active?.id ?? view.id}:${turnRef}:${view.phase}`;
+  }
+
+  /**
+   * Every live request the person can answer, across active direct sessions, dispatched branches
+   * and team members. Unlike triage this is not capped or importance-filtered: the pending bar
+   * must not hide an approval because its matter is old or unimportant.
+   */
+  pendingQueue(now = new Date()): PendingQueueView {
+    const routerId = this.personal.router.status().threadId;
+    const items: PendingQueueItem[] = [];
+    for (const record of this.store.listThreads()) {
+      if (record.archivedAt || record.doneAt) continue;
+      // Pending approvals/inputs live in memory. Cheap map lookups avoid building a full view
+      // for every active conversation on every browser poll.
+      if (this.manager.pendingApprovals(record.id).length === 0 && this.manager.pendingInputs(record.id).length === 0) continue;
+      const thread = this.manager.threadView(record.id);
+      if (thread.scratch) continue;
+      // The assistant's own prompt is a real user decision; its background review/summary threads are not.
+      if (thread.id !== routerId && this.isInternalThread(thread.id)) continue;
+      for (const request of this.manager.topicSupervision.pendingRequests(thread.id)) {
+        items.push({
+          ...request,
+          threadId: thread.id,
+          threadTitle: thread.title === 'New thread' ? '' : thread.title,
+          threadUpdatedAt: thread.updatedAt,
+        });
+      }
+    }
+    const rank = (item: PendingQueueItem): number => {
+      if (item.kind === 'approval') return item.risk === 'redline' ? 0 : 1;
+      if (item.kind === 'question') return item.requestId.startsWith('dispatch-') ? 3 : 2;
+      return 4;
+    };
+    items.sort((a, b) => rank(a) - rank(b)
+      || b.threadUpdatedAt.localeCompare(a.threadUpdatedAt)
+      || b.requestId.localeCompare(a.requestId));
+    return { items, total: items.length, observedAt: now.toISOString() };
   }
 
   /**

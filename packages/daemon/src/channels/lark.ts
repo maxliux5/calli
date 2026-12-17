@@ -102,6 +102,40 @@ export function messageThread(row: ObjectValue): TodoThread | undefined {
   const ref = row.thread_id || row.root_id;
   return typeof ref === 'string' && ref.length > 0 && ref.length <= 200 && !/\s/.test(ref) ? { kind: 'lark-thread', ref } : undefined;
 }
+export interface LarkMessageSearchResult {
+  id: string;
+  chatId: string | null;
+  chatName: string | null;
+  sender: string | null;
+  at: string | null;
+  url: string | null;
+  text: string;
+  msgType: string;
+}
+
+/** Text from search results: the CLI may return plain text, a JSON text body, or rendered card XML. */
+export function larkMessageText(row: ObjectValue): string {
+  let content = row.content?.text ?? row.content ?? row.body?.content ?? '';
+  if (typeof content === 'string') {
+    try {
+      const parsed = JSON.parse(content);
+      if (parsed && typeof parsed === 'object') content = parsed.text ?? parsed.content ?? content;
+    } catch { /* Already rendered by the CLI. */ }
+  }
+  if (typeof content !== 'string') return '';
+  // Leave room for metadata and the dispatch instruction under PersonalRouter's 4000-char limit.
+  const plain = content
+    .replace(/<at\b[^>]*>([\s\S]*?)<\/at>/gi, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\s+/g, ' ').trim();
+  const chars = [...plain];
+  return chars.length > 2400 ? `${chars.slice(0, 2399).join('')}…` : plain;
+}
+
 function rows(data: unknown, keys: string[]): ObjectValue[] {
   if (Array.isArray(data)) return data.map(object);
   for (const key of keys) if (Array.isArray(object(data)[key])) return object(data)[key].map(object);
@@ -464,11 +498,26 @@ export class LarkChannel {
       this.identity = ''; this.loggedIn = false; this.probeError = 'lark_auth_failed';
     }
   }
-  async search(kind: unknown, q: unknown): Promise<Array<{ id: string; name: string; hint?: string }>> {
-    if (kind !== 'people' && kind !== 'chats') throw new HttpError(400, 'kind must be people or chats');
-    if (typeof q !== 'string' || !q.trim() || q.length > 50) throw new HttpError(400, 'query must have 1–50 characters');
+  async search(kind: unknown, q: unknown): Promise<Array<{ id: string; name: string; hint?: string } | LarkMessageSearchResult>> {
+    if (kind !== 'people' && kind !== 'chats' && kind !== 'messages') throw new HttpError(400, 'kind must be people, chats or messages');
+    if (typeof q !== 'string' || !q.trim() || q.length > (kind === 'messages' ? 100 : 50)) throw new HttpError(400, 'query has an invalid length');
     await this.probe();
     if (!this.loggedIn) throw new HttpError(409, this.probeError ?? 'lark_not_logged_in');
+    if (kind === 'messages') {
+      const result = await this.json(['im', '+messages-search', '--as', 'user', '--query', q.trim(), '--page-size', '20', '--no-reactions', '--format', 'json']);
+      return rows(result.data, ['messages', 'items']).flatMap(row => {
+        const s = source('lark-message', row, row.message_id ?? row.id);
+        if (!s || row.deleted === true) return [];
+        const text = larkMessageText(row);
+        if (!text) return [];
+        const chatId = typeof row.chat_id === 'string' && /^[\w-]{1,128}$/.test(row.chat_id) ? row.chat_id : null;
+        const chatName = typeof row.chat_name === 'string' && row.chat_name.trim() ? summary(row.chat_name, 140) : null;
+        const appLink = row.message_app_link ?? row.url ?? row.web_url;
+        const url = typeof appLink === 'string' && /^https:\/\//.test(appLink) && appLink.length <= 500 ? appLink : null;
+        return [{ id: s.ref, chatId, chatName, sender: s.from ?? null, at: s.at ?? null, url, text,
+          msgType: typeof row.msg_type === 'string' ? summary(row.msg_type, 40) : 'text' }];
+      });
+    }
     const result = await this.json([kind === 'people' ? 'contact' : 'im', kind === 'people' ? '+search-user' : '+chat-search', '--as', 'user', '--query', q.trim(), '--page-size', '20', '--format', 'json', ...(kind === 'chats' ? ['--search-types', 'private,public_joined,external'] : [])]);
     return rows(result.data, [kind === 'people' ? 'users' : 'chats']).flatMap(row => {
       const id = kind === 'people' ? row.open_id : row.chat_id;
