@@ -338,6 +338,7 @@ export interface OptimisticMainSendArgs {
   mentions?: AgentMention[];
   videos: PreparedVideo[];
   references: string[];
+  delegate?: boolean;
   teamAttachmentsError: string;
   consumeDraftWarmup: () => string | undefined;
   setThreads: Dispatch<SetStateAction<Thread[]>>;
@@ -366,7 +367,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
     api, selected, events, draftTeam, draftAgent, draftCwd, draftScratch, draftPermission, draftWorkMode,
     draftModel, draftEffort, draftSpeed, draftSectionId, draftWorktree, draftWriting, hasWorktreeOffer,
     besideThreadId, draftCollaboration, collaborationDirectories, startingDefaults, memberPermission,
-    text, images, isNewThread, mentions, videos, references, teamAttachmentsError, consumeDraftWarmup,
+    text, images, isNewThread, mentions, videos, references, delegate, teamAttachmentsError, consumeDraftWarmup,
     setThreads, setSelectedId, setView, setDraftWriting, setDraftSectionId, setDraftWorktree, setDraftTeam,
     pinnedThreadIds, shownThread, stickToBottom, optimistic, pendingCreations, refreshThreads,
   } = args;
@@ -401,7 +402,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
     }
     stickToBottom.current = true;
     await api.startTurn(id, text, outgoingImages, {
-      queue: true, mentions, references,
+      queue: true, mentions, references, ...(delegate ? { delegate: true } : {}),
       videos: await Promise.all(videos.map(async video => (await api.uploadVideo(id!, video.file)).id)),
     });
     refreshThreads();
@@ -522,7 +523,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
         ? await Promise.all(videos.map(async video => (await api.uploadVideo(created!.id, video.file)).id))
         : [];
       const result = await api.startTurn(created.id, text, outgoingImages, {
-        queue: true, mentions, collaboration, references, videos: uploadedVideos,
+        queue: true, mentions, collaboration, references, videos: uploadedVideos, ...(delegate ? { delegate: true } : {}),
       });
       if ('turnId' in result) optimistic.bindTurnId(optTurn.localId, result.turnId);
       else optimistic.remove(optTurn.localId);
@@ -569,7 +570,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       ? await Promise.all(videos.map(async video => (await api.uploadVideo(id!, video.file)).id))
       : [];
     const result = await api.startTurn(id, text, outgoingImages, {
-      queue: true, mentions, collaboration, references, videos: uploadedVideos,
+      queue: true, mentions, collaboration, references, videos: uploadedVideos, ...(delegate ? { delegate: true } : {}),
     });
     if ('turnId' in result) {
       if (optTurn) optimistic.bindTurnId(optTurn.localId, result.turnId);

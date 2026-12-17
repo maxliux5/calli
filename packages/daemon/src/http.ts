@@ -1441,6 +1441,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
       if (method === 'POST' && sub === 'turns') {
         const body = await readJson(req, MAX_TURN_BODY);
+        if (body.delegate !== undefined && typeof body.delegate !== 'boolean') throw new HttpError(400, 'delegate must be a boolean');
         if (manager.coordination?.metadata(threadId)?.team) {
           const { images } = teamMessage(body);
           const thread = manager.threadView(threadId);
@@ -1460,6 +1461,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           workMode: body.workMode,
           ...(typeof body.displayText === 'string' ? { displayText: body.displayText.slice(0, 30_000) } : {}),
           ...(body.proactive === true ? { proactive: true } : { fromUser: true }),
+          ...(body.delegate === true ? { delegate: true } : {}),
         }));
       }
 

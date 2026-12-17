@@ -1797,7 +1797,7 @@ export class Api {
     threadId: string,
     text: string,
     images: OutgoingImage[] = [],
-    opts: { queue?: boolean; collaboration?: { directories?: string[]; defaults?: Record<string, MemberDefault>; permission?: string }; mentions?: AgentMention[]; videos?: string[]; workMode?: WorkMode; references?: string[] } = {},
+    opts: { queue?: boolean; collaboration?: { directories?: string[]; defaults?: Record<string, MemberDefault>; permission?: string }; mentions?: AgentMention[]; videos?: string[]; workMode?: WorkMode; references?: string[]; delegate?: boolean } = {},
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
     return this.request('POST', `/api/threads/${threadId}/turns`, {
       text,
@@ -1808,6 +1808,7 @@ export class Api {
       ...(opts.videos?.length ? { videos: opts.videos } : {}),
       ...(opts.workMode ? { workMode: opts.workMode } : {}),
       ...(opts.references !== undefined ? { references: opts.references } : {}),
+      ...(opts.delegate ? { delegate: true } : {}),
     });
   }
 

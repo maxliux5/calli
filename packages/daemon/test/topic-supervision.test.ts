@@ -25,6 +25,7 @@ import { BorrowingService } from '../src/borrowing.js';
 import { borrowingServer } from '../src/borrowing-server.js';
 import { CoordinationManager, coordinationServer } from '../src/coordination.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
+import { Injections } from '../src/injections.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import {
@@ -1314,6 +1315,109 @@ test('manual handoff continuations (supervised=false) can dispatch & supervise w
       /受督办子分支仅负责执行当前任务/,
     );
   } finally {
+    await h.close();
+  }
+});
+
+test('delegate switch and explicit speech force fresh fork instructions without leaking into displayed messages', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '派发识别' });
+    const invalid = await h.req('POST', `/api/threads/${main.id}/turns`, { text: 'bad flag', delegate: 'yes' });
+    assert.equal(invalid.status, 400);
+
+    const send = async (text: string, delegate?: boolean) => {
+      await h.manager.startTurn(main.id, { text, fromUser: true, ...(delegate === undefined ? {} : { delegate }) });
+      await waitFor(() => h.manager.getThread(main.id).status !== 'running');
+      const started = h.store.listEventsOfType(main.id, 'turn.started').at(-1)!;
+      return { prompt: String(started.data.text), display: String(started.data.displayText ?? ''), data: started.data };
+    };
+
+    const supervision = await send('督促一下');
+    assert.match(supervision.prompt, /<calli-forks>[\s\S]*calli related spawn[\s\S]*<\/calli-forks>/);
+    assert.doesNotMatch(supervision.prompt, /<calli-dispatch>/);
+    const forkBlock = supervision.prompt.match(/<calli-forks>[\s\S]*?<\/calli-forks>/)![0];
+    assert.equal(new Injections(h.store).needed(main.id, 'forks', forkBlock), false, 'the unchanged block is inside its normal deduplication window');
+
+    const spoken = await send('派agent修复');
+    assert.match(spoken.prompt, /<calli-forks>/, 'explicit speech bypasses the unchanged-block dedupe');
+    assert.match(spoken.prompt, /<calli-dispatch>[\s\S]*检测到用户明确要求派给子 Agent[\s\S]*<\/calli-dispatch>/);
+    assert.doesNotMatch(spoken.prompt, /用户已开启本轮/);
+    assert.equal(new Injections(h.store).needed(main.id, 'forks', forkBlock), false);
+
+    const switched = await send('修复这个问题', true);
+    assert.match(switched.prompt, /<calli-forks>/, 'the switch also bypasses fork-block dedupe');
+    assert.match(switched.prompt, /<calli-dispatch>[\s\S]*用户已开启本轮「派给子 Agent」开关[\s\S]*calli related spawn --worktree[\s\S]*<\/calli-dispatch>/);
+
+    for (const [text, result] of [['督促一下', supervision], ['派agent修复', spoken], ['修复这个问题', switched]] as const) {
+      assert.equal(askedText(result.prompt), text);
+      assert.equal(result.display, text);
+      assert.doesNotMatch(result.display, /<calli-(?:dispatch|forks)>/);
+    }
+
+    const plain = await send('今天天气不错');
+    assert.doesNotMatch(plain.prompt, /<calli-forks>|<calli-dispatch>/);
+
+    const slash = await send('/dispatch 修复', true);
+    assert.doesNotMatch(slash.prompt, /<calli-forks>|<calli-dispatch>/, 'slash commands never receive hidden arguments');
+
+    const worker = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '执行分支', forkGroup: main.id, forkKind: 'ask' });
+    await h.manager.startTurn(worker.id, { text: '派agent修复', fromUser: true, delegate: true });
+    await waitFor(() => h.manager.getThread(worker.id).status !== 'running');
+    const workerPrompt = String(h.store.listEventsOfType(worker.id, 'turn.started').at(-1)!.data.text);
+    assert.doesNotMatch(workerPrompt, /<calli-dispatch>|calli related spawn/);
+
+    const collab = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '协作主控' });
+    await h.coordination.enable(collab.id, { directories: [h.dir], agents: ['fake'] });
+    await h.manager.startTurn(collab.id, { text: '派agent修复', fromUser: true, delegate: true });
+    await waitFor(() => h.manager.getThread(collab.id).status !== 'running');
+    const collabPrompt = String(h.store.listEventsOfType(collab.id, 'turn.started').at(-1)!.data.text);
+    assert.match(collabPrompt, /<calli-coordination>/);
+    assert.doesNotMatch(collabPrompt, /<calli-dispatch>|calli related spawn/);
+  } finally {
+    await h.close();
+  }
+});
+
+test('queued turns preserve the delegate flag through HTTP enqueue and queue replay', async () => {
+  let releaseFirst: (() => void) | null = null;
+  let markEntered: (() => void) | null = null;
+  const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks) {
+      if (input.text.includes('QUEUE_BLOCK')) {
+        await new Promise<void>((resolve) => { releaseFirst = resolve; markEntered?.(); });
+      }
+      hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '排队派发' });
+    await h.manager.startTurn(main.id, { text: 'QUEUE_BLOCK', fromUser: true });
+    await entered;
+
+    const queued = await h.req('POST', `/api/threads/${main.id}/turns`, { text: 'QUEUED_DELEGATE', queue: true, delegate: true });
+    assert.equal(queued.status, 202);
+    assert.equal((await queued.json()).queued, true);
+    releaseFirst?.();
+    await waitFor(() => h.store.listEventsOfType(main.id, 'turn.started').length >= 2 && h.manager.getThread(main.id).status !== 'running');
+
+    const started = h.store.listEventsOfType(main.id, 'turn.started').at(-1)!;
+    const prompt = String(started.data.text);
+    assert.match(prompt, /QUEUED_DELEGATE/);
+    assert.match(prompt, /<calli-forks>/);
+    assert.match(prompt, /<calli-dispatch>[\s\S]*用户已开启本轮/);
+    assert.equal(started.data.displayText, 'QUEUED_DELEGATE');
+  } finally {
+    releaseFirst?.();
     await h.close();
   }
 });

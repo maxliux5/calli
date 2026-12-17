@@ -195,6 +195,8 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
 interface QueuedTurn {
   assistantSay?: string;
   dispatchRunId?: string;
+  /** This turn was explicitly locked to delegation by the person. */
+  delegate?: boolean;
   displayText?: string;
   channel?: TurnChannel;
   /** Later sends carrying a batch fold into this one instead of queueing behind it. */
@@ -235,6 +237,23 @@ export interface GoalView {
 
 /** How many messages may wait behind a running turn. */
 export const MAX_QUEUED = 5;
+
+const EXPLICIT_DISPATCH = /派活|派发|派给|派(?:个)?子|派(?:个|出|去|一下)?\s*(?:子\s*)?(?:agents?|助手|分支|任务)|(?:让|叫|交给|丢给|扔给)\s*(?:子\s*)?(?:agents?|助手|分支)|\b(?:delegate|dispatch)\b/i;
+const SUPERVISION_INTENT = /督办|督促|接力分支|子分支|开(?:个)?(?:子)?分支|接手(?:推进|分支)?|盯着做完|定时巡检|\bsupervis/i;
+
+/** Words that ask for a new agent or branch, rather than only supervising existing work. */
+export function hasExplicitDispatchIntent(rawText: string): boolean {
+  return EXPLICIT_DISPATCH.test(rawText);
+}
+
+/** Words that justify showing the related-branch command block on a fresh topic. */
+export function detectDelegationIntent(rawText: string): boolean {
+  return hasExplicitDispatchIntent(rawText) || SUPERVISION_INTENT.test(rawText);
+}
+
+const SWITCH_DISPATCH_PROMPT = '<calli-dispatch>\n用户已开启本轮「派给子 Agent」开关，要求把本轮任务委派给受督办子分支执行。禁止在主线程直接修改业务代码、提交代码或执行长耗时测试；只做必要的快速定位后，第一时间调用 `calli related spawn --worktree --tag <短标签> --done <验收要点> --text-file -` 派发子分支（自动纳入督办），并简短回报已派出的分支。若主线程已有未完成的半成品改动，先停手说明或交由子分支处理，不得顺手代做完。\n</calli-dispatch>';
+const SPOKEN_DISPATCH_PROMPT = '<calli-dispatch>\n检测到用户明确要求派给子 Agent / 子分支处理。除纯问答或需用户拍板的红线决策外，请勿因为改动看似不大或主线程已改到一半而顺手在主线程修改代码，优先快速定位后直接调用 `calli related spawn` 派发受督办子分支并回报。\n</calli-dispatch>';
+
 /** The largest image file the hub will serve from a thread's directory. */
 const MAX_SERVED_IMAGE_BYTES = 20 * 1024 * 1024;
 /** An SVG is text, and the page holds it whole to show it; a drawing is far smaller than this. */
@@ -1285,7 +1304,7 @@ export class ThreadManager {
   }
 
   /** Compact, on-demand directory of sibling conversations in the same grouped fork family. */
-  private forkDirectoryBlock(thread: ThreadRecord, rawText = ''): string | null {
+  private forkDirectoryBlock(thread: ThreadRecord, rawText = '', includeForIntent = false): string | null {
     const isChild = Boolean(thread.forkGroup && thread.forkGroup !== thread.id);
     const isPureWorker = Boolean(isChild && (thread.supervised || thread.forkKind === 'ask'));
     const hasCollaboration = Boolean(this.coordination?.metadata(thread.id));
@@ -1294,9 +1313,7 @@ export class ThreadManager {
     if (!hasFamily) {
       if (isPureWorker || hasCollaboration) return null;
       // Zero extra tokens on ordinary threads without branches unless the user explicitly invokes supervision/delegation.
-      if (!/(?:督办|督促|接力分支|子分支|派(?:个)?子|派发|派活|派给|开(?:个)?分支|接手(?:推进|分支)?|盯着做完|定时巡检|\bsupervis)/i.test(rawText)) {
-        return null;
-      }
+      if (!includeForIntent && !detectDelegationIntent(rawText)) return null;
       return `<calli-forks>\n当前话题还没有受督办子分支。你可按需用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 拆出纯执行子分支（单层主从，子分支只干活不再套娃派生）；用户没点名实例时省略 --agent，按设置里的默认派发配置或已记住配置直派（无默认时先出选择卡；加 --choose 可重选）。新子分支自动纳入主对话督办与安全审批，也可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`accept\` / \`stop\` / \`watch on\` 跟进（红线停下问人）。子分支完成后先在主对话内核验证据：不达标用 \`calli related say\` 打回续做，达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成并一句汇总交付，不复述子会话全文。\n</calli-forks>`;
     }
 
@@ -3504,7 +3521,7 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; dispatchRunId?: string; replaceKey?: string; lowPriority?: boolean },
+    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; dispatchRunId?: string; replaceKey?: string; lowPriority?: boolean; delegate?: boolean },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
@@ -3563,7 +3580,7 @@ export class ThreadManager {
       if (tail && merged) {
         const shape = batchShape(merged.parts);
         const displayText = referenceDisplay(shape.displayText, this.references.prepare(threadId, '', true, undefined, ids).references);
-        this.setQueue(threadId, [...queue.slice(0, -1), { ...tail, ...shape, displayText, text: merged.body + merged.context, references: ids, coalesce: merged, fromUser: merged.parts.some(part => part.kind === 'person') }]);
+        this.setQueue(threadId, [...queue.slice(0, -1), { ...tail, ...shape, displayText, text: merged.body + merged.context, references: ids, coalesce: merged, fromUser: merged.parts.some(part => part.kind === 'person'), ...(tail.delegate || input.delegate ? { delegate: true } : {}) }]);
         return { queued: true, id: tail.id };
       }
       const replaceIndex = input.replaceKey
@@ -3571,7 +3588,7 @@ export class ThreadManager {
         : -1;
       if (replaceIndex < 0 && queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
-      const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: replaceIndex >= 0 ? queue[replaceIndex]!.id : randomUUID(), text: reference.displayText, ...(input.displayText !== undefined ? { displayText: referenceDisplay(input.displayText, reference.references) } : {}), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.replaceKey ? { replaceKey: input.replaceKey } : {}), ...(input.lowPriority ? { lowPriority: true } : {}) };
+      const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}), ...(input.delegate ? { delegate: true } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: replaceIndex >= 0 ? queue[replaceIndex]!.id : randomUUID(), text: reference.displayText, ...(input.displayText !== undefined ? { displayText: referenceDisplay(input.displayText, reference.references) } : {}), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.replaceKey ? { replaceKey: input.replaceKey } : {}), ...(input.lowPriority ? { lowPriority: true } : {}) };
       if (replaceIndex >= 0) {
         const nextQueue = [...queue];
         nextQueue[replaceIndex] = queued;
@@ -3614,8 +3631,18 @@ export class ThreadManager {
     const writing = !slashCommand && rawText ? thread.writing : null;
     const written = writing ? writingInstructions(discoverable, writing) : discoverable;
     const hasUserContent = Boolean(rawText || rawImages.length);
-    const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread, rawText) : null;
-    const withForks = forkBlock && (!gate || gate('forks', forkBlock)) ? (written ? `${written}\n\n${forkBlock}` : forkBlock) : written;
+    const isChild = Boolean(thread.forkGroup && thread.forkGroup !== thread.id);
+    const isPureWorker = Boolean(isChild && (thread.supervised || thread.forkKind === 'ask'));
+    const hasCollaboration = Boolean(this.coordination?.metadata(thread.id));
+    const canDelegate = !bare && !slashCommand && hasUserContent && !isPureWorker && !hasCollaboration;
+    const delegationIntent = canDelegate && (input.delegate === true || detectDelegationIntent(rawText));
+    const explicitDispatch = canDelegate && (input.delegate === true || hasExplicitDispatchIntent(rawText));
+    const dispatchBlock = explicitDispatch && !rawText.includes('<calli-dispatch>')
+      ? (input.delegate === true ? SWITCH_DISPATCH_PROMPT : SPOKEN_DISPATCH_PROMPT)
+      : null;
+    const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread, rawText, delegationIntent) : null;
+    const forksAlreadyPresent = rawText.includes('<calli-forks>');
+    const withForks = forkBlock && !forksAlreadyPresent && (delegationIntent || gate('forks', forkBlock)) ? (written ? `${written}\n\n${forkBlock}` : forkBlock) : written;
     // On a lightweight fork's first turn (no copied history, no native session yet), attach a
     // 0-token paired Q&A progress anchor from the source thread so the incoming agent/model can
     // continue seamlessly without LLM summarization or full-history replay.
@@ -3669,7 +3696,8 @@ export class ThreadManager {
       ? await this.personal.router.context(threadId, { includeCalendar: personalHuman })
       : null;
     const suffix = context?.suffix && !quoted.text.includes('<calli-personal-router>') ? context.suffix : '';
-    const promptText = (context?.text ?? '') + quoted.text + suffix + this.attachments.videoNote(threadId, storedVideos);
+    const promptText = (context?.text ?? '') + quoted.text + suffix + this.attachments.videoNote(threadId, storedVideos)
+      + (dispatchBlock ? `\n\n${dispatchBlock}` : '');
     const modelImages = quoted.images.length ? [...images, ...quoted.images] : images;
     // Internal callers may attach protocol context. Only the person's words (or a channel
     // summary) belong in the conversation, its queue, and later replay/continuation views.
@@ -4002,7 +4030,7 @@ export class ThreadManager {
     this.dispatchingQueues.add(threadId);
     if (rest.length) this.queues.set(threadId, rest);
     else this.queues.delete(threadId);
-    const input = { workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.dispatchRunId ? { dispatchRunId: next.dispatchRunId } : {}) };
+    const input = { workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.delegate ? { delegate: true } : {}), ...(next.dispatchRunId ? { dispatchRunId: next.dispatchRunId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
     this.startTurn(threadId, input, undefined, true, undefined, undefined, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.

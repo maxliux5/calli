@@ -1,7 +1,7 @@
 import { attachedReferences, recoverNoteReferences, replaceAutomaticReference, sameReferencedMessage, referencePreview, mergeReferences, withReferences, type ContextReference, type ReferenceAction } from '../context-references';
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips, ReferencePicker, type ReferenceSource } from './ContextReferences';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 import { ApiError, MAX_QUEUED, type AgentMention, type ModelQueue, type OutgoingImage, type QueuedMessage, type SlashCommand } from '../api';
 import { commandArgHint, commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../commands';
@@ -260,7 +260,7 @@ interface Props {
   mentionExtra?: (mention: AgentMention) => ReactNode;
   /** The mark of the agent behind a choice, for the @ list. */
   mentionIcon?: (mention: AgentMention) => string | undefined;
-  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], references?: string[]) => Promise<void> | void;
+  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], references?: string[], opts?: { delegate?: boolean }) => Promise<void> | void;
   onStop: () => void;
   /** Strip above the text area: which agent and which directory. */
   header: ReactNode;
@@ -349,6 +349,40 @@ const ACTION_ICONS: Record<string, (p: { size?: number }) => JSX.Element> = {
 };
 
 type Selectable = Exclude<MenuRow, { type: 'heading' }>;
+type DelegateModeAction = 'toggle' | 'off' | 'sent' | 'failed' | 'thread' | { type: 'set'; active: boolean };
+
+/** Delegation is one-turn state: success consumes it, failure leaves it available for the restored draft. */
+export function delegateModeReducer(active: boolean, action: DelegateModeAction): boolean {
+  if (typeof action === 'object') return action.active;
+  if (action === 'toggle') return !active;
+  if (action === 'failed') return active;
+  return false;
+}
+
+export function turnSendOptions(delegate: boolean): { delegate: true } | undefined {
+  return delegate ? { delegate: true } : undefined;
+}
+
+/** Consume the one-turn lock only after the send settles successfully; failure keeps it for the restored draft. */
+export async function sendTurnWithDelegate(
+  send: (opts?: { delegate?: boolean }) => Promise<void> | void,
+  delegate: boolean,
+  settle: (result: 'sent' | 'failed') => void,
+): Promise<void> {
+  try {
+    await send(turnSendOptions(delegate));
+    if (delegate) settle('sent');
+  } catch (error) {
+    if (delegate) settle('failed');
+    throw error;
+  }
+}
+
+export function DelegatePill({ onExit }: { onExit: () => void }) {
+  return <button type="button" className="plan-pill" aria-label={t('composer.delegateExit')} title={t('composer.delegateExit')} onClick={onExit}>
+    <IconFork size={15} /><span>{t('composer.delegatePill')}</span><IconClose size={13} />
+  </button>;
+}
 
 export function Composer({
   draftKey,
@@ -437,6 +471,7 @@ export function Composer({
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [delegateMode, dispatchDelegateMode] = useReducer(delegateModeReducer, false);
   const [collaborationSignal, setCollaborationSignal] = useState(0);
   const [addQuery, setAddQuery] = useState('');
   const [catalog, setCatalog] = useState<'all' | 'actions' | 'skills'>('all');
@@ -482,7 +517,7 @@ export function Composer({
   };
 
   useEffect(() => { setAddOpen(false); }, [draftKey, draftGeneration, narrow]);
-  useEffect(() => { setCollaborationSignal(0); }, [draftKey]);
+  useEffect(() => { setCollaborationSignal(0); dispatchDelegateMode('thread'); }, [draftKey]);
   useEffect(() => {
     if (!addOpen) return;
     const outside = (event: PointerEvent) => {
@@ -567,6 +602,7 @@ export function Composer({
       }
     }
     if (supervise) {
+      additions.push({ id: 'composer:delegate', label: t('composer.delegateMenu'), hint: t('composer.delegateHint'), keywords: ['dispatch', 'delegate', 'subagent', 'spawn', '派发', '派给', '派活', '子分支', 'agent'] });
       additions.push({ id: 'composer:supervise', label: t('supervise.menuLabel'), hint: t('supervise.menuHint'), keywords: ['supervise', 'watch', 'loop', 'takeover', '督办', '督促', '接手', '子分支'] });
     }
     const group = (label: string, entries: HubAction[]): MenuRow[] => searchCommands(query, entries, []).map(row => row.type === 'heading' ? { ...row, label } : row);
@@ -575,7 +611,7 @@ export function Composer({
       ...(!narrow ? group(t('composer.add'), additions) : []),
       ...searchCommands(query, actions, commands, hiddenCommands),
     ];
-  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, supervise, running, collaboration, referenceSource]);
+  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, supervise, delegateMode, running, collaboration, referenceSource]);
   const selectable = useMemo(() => rows.filter((r): r is Selectable => r.type !== 'heading' && !(r.type === 'action' && r.action.disabled)), [rows]);
   const menuOpen = addOpen || (rows.length > 0 && !dismissed);
 
@@ -937,6 +973,7 @@ export function Composer({
       else if (id === 'composer:writing') writingMode?.onChange(!writingMode.active);
       else if (id.startsWith('composer:goal:')) chooseGoal(id.slice('composer:goal:'.length) as GoalAction);
       else if (id === 'composer:supervise') chooseSupervise();
+      else if (id === 'composer:delegate') dispatchDelegateMode('toggle');
       else onAction(id);
     } else {
       setText(current => addOpen ? commandDraft(row.command.name, current, commands) : `/${row.command.name} `);
@@ -1143,6 +1180,7 @@ export function Composer({
     const message = asMessage(sent.text, sent.notes, sent.references);
     const mark: Sending = { text: message, after: lastSent?.turnId ?? null };
     const sentFrom = draftKey;
+    const delegate = Boolean(supervise && delegateMode);
     // Persist the in-flight marker so a mid-send reload still recovers an undelivered draft,
     // while immediately clearing the visible box so follow-up typing never sticks to sent text.
     const store = storage();
@@ -1161,8 +1199,12 @@ export function Composer({
     notifyDraftKeys();
     const slowTimer = setTimeout(() => setSlow(true), SLOW_SEND_MS);
     try {
-      if (taker) await takeover!.go(taker.id, [message, taker.task?.trim()].filter(Boolean).join('\n\n'), attached);
-      else await onSend(message, sent.images, sent.mentions, sent.videos, attached);
+      await sendTurnWithDelegate(async opts => {
+        if (taker) await takeover!.go(taker.id, [message, taker.task?.trim()].filter(Boolean).join('\n\n'), attached);
+        else await onSend(message, sent.images, sent.mentions, sent.videos, attached, opts);
+      }, delegate, result => {
+        if (result === 'failed' || owner.scope === scopeRef.current) dispatchDelegateMode(result);
+      });
       if (owner.scope === scopeRef.current) {
         if (sentFrom !== undefined && sentFrom !== keyRef.current) keepDraft(sentFrom, null);
         if (keyRef.current !== undefined) keepDraft(keyRef.current, draftRef.current);
@@ -1352,8 +1394,9 @@ export function Composer({
               const isAction = row.type === 'action';
               const plan = isAction && row.action.id === 'composer:plan';
               const writing = isAction && row.action.id === 'composer:writing';
-              const checked = plan ? planMode?.active : writing ? writingMode?.active : undefined;
-              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : row.action.id.startsWith('composer:goal:') ? IconTarget : row.action.id === 'composer:supervise' ? IconRefresh : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
+              const delegateAction = isAction && row.action.id === 'composer:delegate';
+              const checked = plan ? planMode?.active : writing ? writingMode?.active : delegateAction ? delegateMode : undefined;
+              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : delegateAction ? IconFork : row.action.id.startsWith('composer:goal:') ? IconTarget : row.action.id === 'composer:supervise' ? IconRefresh : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
               return (
                 <button
                   key={isAction ? `a-${row.action.id}` : `c-${row.command.name}`}
@@ -1642,7 +1685,7 @@ export function Composer({
             ref={ref}
             rows={1}
             value={text}
-            placeholder={dragOver ? t('composer.drop') : collapsed && running ? t('composer.appendOne') : placeholder}
+            placeholder={dragOver ? t('composer.drop') : delegateMode && supervise ? t('composer.delegatePlaceholder') : collapsed && running ? t('composer.appendOne') : placeholder}
             onChange={(e) => { updateDraft({ text: e.target.value }, false); readSelection(e.target); }}
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={compositionEnd}
@@ -1736,7 +1779,7 @@ export function Composer({
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
                 onReference={referenceSource ? () => openReferences() : undefined}
-                onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onSupervise={supervise ? chooseSupervise : undefined} onBrowse={browse} />}
+                onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} delegateMode={supervise ? { active: delegateMode, onChange: active => dispatchDelegateMode({ type: 'set', active }) } : undefined} onSupervise={supervise ? chooseSupervise : undefined} onBrowse={browse} />}
             </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
               onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}><IconPlus size={20} /></button>}
@@ -1761,6 +1804,7 @@ export function Composer({
                 <IconClose size={13} />
               </button>
             )}
+            {supervise && delegateMode && <DelegatePill onExit={() => dispatchDelegateMode('off')} />}
             <div className="spacer" />
             {!collapsed && right}
             {composerActions}
