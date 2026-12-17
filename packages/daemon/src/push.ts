@@ -868,6 +868,16 @@ export class PushService {
     return record;
   }
 
+  /** A completed Lark-triggered research turn owns its own single result card. */
+  sendResearchBrief(key: string, title: string, body: string, threadId: string): PushRecord | null {
+    const record = this.sendDecisionBrief(key, title, body, threadId);
+    if (record?.result === 'queued') {
+      this.lastThreadPush.set(threadId, this.now());
+      this.cancelDoneTimer(threadId);
+    }
+    return record;
+  }
+
   /** Sends one consolidated SuperAgent decision/review batch through the normal push pipeline. */
   sendSuperagentBatch(key: string, title: string, body: string, assistantThreadId: string | null): PushRecord | null {
     if (this.stopped || !this.settings().enabled) return null;

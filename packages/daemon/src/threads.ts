@@ -3454,7 +3454,7 @@ export class ThreadManager {
     return { turnId: newTurnId, revision: this.store.history.latest(threadId) };
   }
 
-  private async canSeeImages(agent: string, model: string | null): Promise<boolean> {
+  async canSeeImages(agent: string, model: string | null): Promise<boolean> {
     const adapter = this.adapters.get(agent);
     if (!adapter?.capabilities.images) return false;
     let option = await this.modelOption(adapter, model);

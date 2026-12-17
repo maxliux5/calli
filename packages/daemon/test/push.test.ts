@@ -122,6 +122,23 @@ test('CLI hashes long record keys to 44 characters and sends decision briefs as 
     assert.ok(!call.input.includes('"tag":"form"'));
   } finally { await h.close(); }
 });
+test('research cards cancel the pending AgentDone and mark the thread as recently pushed', async () => {
+  const h = await setup(); try {
+    h.push.putSettings({ enabled: true, baseUrl: 'https://example.invalid', done: 'always', doneDelaySeconds: 60 });
+    h.emit('turn.started'); h.emit('turn.done');
+    assert.equal((h.push as any).doneTimers.has(h.thread.id), true);
+    const record = h.push.sendResearchBrief(`research:${h.thread.id}:turn`, '[调研] 示例', '结论', h.thread.id)!;
+    assert.equal(record.result, 'queued');
+    assert.equal((h.push as any).doneTimers.has(h.thread.id), false);
+    assert.equal((h.push as any).lastThreadPush.has(h.thread.id), true);
+    await wait(() => h.sent().length === 1);
+    const card = JSON.parse(h.sent()[0].input);
+    assert.equal(card.schema, '2.0');
+    assert.ok(h.sent()[0].input.includes('结论'));
+    assert.ok(h.sent()[0].input.includes(`/#/thread/${h.thread.id}`));
+  } finally { await h.close(); }
+});
+
 test('CLI completion cards omit the reply-to-continue hint because CLI has no inbound listener', async () => {
   const h = await setup(); try {
     h.push.putSettings({

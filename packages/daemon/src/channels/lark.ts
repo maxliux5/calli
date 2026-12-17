@@ -7,6 +7,7 @@ import { HttpError } from '../errors.js';
 import type { PersonalService } from '../personal.js';
 import type { Store, TodoThread, TodoRecord, SignalDisposition, SignalRecord } from '../store.js';
 import { materialError, mergeMeetingReferences, readMeetingMaterial, resourceId, type MaterialCommandResult, type MeetingReference, type SignalMaterialRead } from './lark-material.js';
+import { LarkSelfTrigger, normalizeSelfTriggerSettings, type LarkResearchContext, type LarkResearchStart, type LarkSelfTriggerSettings, type LarkSelfTriggerStatus } from './lark-self-trigger.js';
 
 export interface LarkChannelSettings {
   enabled: boolean;
@@ -15,13 +16,20 @@ export interface LarkChannelSettings {
   intervalMin: number;
   events?: string[];
   workHours: { start: number; end: number; timeZone: string };
+  selfTriggers?: LarkSelfTriggerSettings;
 }
+export type ResolvedLarkChannelSettings = LarkChannelSettings & { selfTriggers: LarkSelfTriggerSettings };
+const materialSettings = (settings: ResolvedLarkChannelSettings) => {
+  const { selfTriggers: _selfTriggers, ...rest } = settings;
+  return rest;
+};
 export type LarkRealtimeStatus = 'off' | 'connecting' | 'live' | 'busy-elsewhere' | 'console-off' | 'unavailable' | 'error';
 export interface LarkChannelStatus {
   realtime: LarkRealtimeStatus;
   topicErrors: Array<{ ref: string; error: string }>;
   cli: boolean; loggedIn: boolean;
   lastRunAt: string | null; nextRunAt: string | null; lastError: string | null; lastSignals: number;
+  selfTrigger?: LarkSelfTriggerStatus;
 }
 export interface LarkSignal {
   summary: string;
@@ -282,6 +290,8 @@ export class LarkChannel {
   private materialGeneration = 0;
   private readonly materials = new Map<string, MaterialFlight>();
   private readonly materialFlights = new Set<MaterialFlight>();
+  private readonly selfTrigger: LarkSelfTrigger;
+  private researchHandler: ((context: LarkResearchContext) => Promise<LarkResearchStart | null>) | null = null;
   private readonly settingsListeners = new Set<() => void>();
   onSettingsChanged(listener: () => void): () => void { this.settingsListeners.add(listener); return () => { this.settingsListeners.delete(listener); }; }
   setRealtime(status: LarkRealtimeStatus): void { this.realtime = status; }
@@ -289,15 +299,50 @@ export class LarkChannel {
 
   constructor(private readonly store: Pick<Store, 'hubSetting' | 'saveHubSetting' | 'subscribedTodos' | 'todoThreadIds' | 'getThread' | 'isReviewThread' | 'isRouterThread' | 'activeSubscriptionThreads' | 'getTodo' | 'insertSignal' | 'getSignal' | 'updateSignalDisposition' | 'listSignals' | 'pruneSignals' | 'meetingSignals' | 'updateSignalMeeting' | 'associateSignal' | 'getSignalMaterial' | 'saveSignalMaterial' | 'clearSignalMaterials' | 'transaction'>,
     private readonly personal: Pick<PersonalService, 'directory' | 'router' | 'manager'>,
-    private readonly options: { executable?: string; env?: NodeJS.ProcessEnv; now?: () => Date; timeoutMs?: number; materialTimeoutMs?: number } = {}) {}
-  private now() { return this.options.now?.() ?? new Date(); }
-  settings(): LarkChannelSettings {
-    return { events: ['im.message.receive_v1'], ...this.store.hubSetting(SETTINGS, { enabled: false, people: [], chats: [], intervalMin: 120,
-      workHours: { start: 9, end: 21, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone } }) };
+    private readonly options: {
+      executable?: string;
+      env?: NodeJS.ProcessEnv;
+      now?: () => Date;
+      timeoutMs?: number;
+      materialTimeoutMs?: number;
+      createResearch?: (context: LarkResearchContext) => Promise<LarkResearchStart | null>;
+    } = {}) {
+    this.selfTrigger = new LarkSelfTrigger({
+      directory: () => this.personal.directory(),
+      settings: () => this.settings(),
+      now: () => this.now(),
+      identity: async () => {
+        if (!this.identity) await this.probe();
+        if (!this.loggedIn || !this.identity) throw new Error(this.probeError ?? 'lark_not_logged_in');
+        return this.identity;
+      },
+      json: args => this.json(args),
+      execute: args => this.execute(args),
+      startResearch: async context => {
+        const handler = this.researchHandler ?? this.options.createResearch;
+        if (!handler) throw new Error('personal_agent_unavailable');
+        return handler(context);
+      },
+    });
   }
-  save(input: Record<string, unknown>): LarkChannelSettings {
-    const value = { ...this.settings(), ...input } as LarkChannelSettings;
+  private now() { return this.options.now?.() ?? new Date(); }
+  settings(): ResolvedLarkChannelSettings {
+    const stored = this.store.hubSetting<LarkChannelSettings>(SETTINGS, { enabled: false, people: [], chats: [], intervalMin: 120,
+      workHours: { start: 9, end: 21, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone } });
+    const value = { events: ['im.message.receive_v1'], ...stored };
+    return { ...value, selfTriggers: normalizeSelfTriggerSettings(value.selfTriggers) };
+  }
+  save(input: Record<string, unknown>): ResolvedLarkChannelSettings {
+    const current = this.settings();
+    const value = { ...current, ...input } as LarkChannelSettings;
     if (typeof value.enabled !== 'boolean' || !Number.isInteger(value.intervalMin) || value.intervalMin < 5 || value.intervalMin > 1440) throw new HttpError(400, 'invalid Lark interval or enabled');
+    let selfTriggers: LarkSelfTriggerSettings;
+    try {
+      const raw = input.selfTriggers === undefined ? current.selfTriggers : input.selfTriggers;
+      const merged = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...current.selfTriggers, ...raw as object } : raw;
+      selfTriggers = normalizeSelfTriggerSettings(merged);
+    }
+    catch { throw new HttpError(400, 'invalid self trigger settings'); }
     const list = (v: unknown, people: boolean) => {
       if (!Array.isArray(v) || v.length > 50) throw new HttpError(400, 'watch list must have at most 50 entries');
       const entries = v.map(item => {
@@ -310,10 +355,11 @@ export class LarkChannel {
     if (!Array.isArray(value.events) || value.events.length > 10 || value.events.some(key => typeof key !== 'string' || !/^[a-z][a-z0-9_.]{1,100}$/.test(key))) throw new HttpError(400, 'invalid Lark events');
     const w = value.workHours;
     if (!w || !Number.isInteger(w.start) || !Number.isInteger(w.end) || w.start < 0 || w.end > 24 || w.start >= w.end || !isValidTimezone(w.timeZone)) throw new HttpError(400, 'invalid working hours');
-    const next = { events: [...new Set(value.events)], enabled: value.enabled, people: list(value.people, true), chats: list(value.chats, false), intervalMin: value.intervalMin, workHours: { start: w.start, end: w.end, timeZone: w.timeZone } };
-    if (JSON.stringify(next) !== JSON.stringify(this.settings())) this.invalidateMaterials(next.enabled ? 'lark_configuration_changed' : 'lark_disabled');
+    const next = { events: [...new Set(value.events)], enabled: value.enabled, people: list(value.people, true), chats: list(value.chats, false), intervalMin: value.intervalMin, workHours: { start: w.start, end: w.end, timeZone: w.timeZone }, selfTriggers };
+    if (JSON.stringify(materialSettings(next)) !== JSON.stringify(materialSettings(current))) this.invalidateMaterials(next.enabled ? 'lark_configuration_changed' : 'lark_disabled');
     this.store.saveHubSetting(SETTINGS, next);
     this.nextRunAt = nextLarkRun(next, this.now());
+    this.selfTrigger.wake();
     for (const listener of this.settingsListeners) listener();
     return next;
   }
@@ -323,6 +369,7 @@ export class LarkChannel {
     this.nextRunAt = nextLarkRun(this.settings(), this.now());
     this.timer = setInterval(() => { void this.tick(); }, 30_000);
     this.timer.unref();
+    this.selfTrigger.start();
   }
   async dispose(): Promise<void> {
     this.stopped = true; this.abort.abort();
@@ -331,9 +378,13 @@ export class LarkChannel {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     await this.running;
+    await this.selfTrigger.dispose();
     await this.receiving.catch(() => undefined);
     await Promise.all([...this.materialFlights].map(flight => flight.promise));
   }
+  scanSelfTriggers(): Promise<LarkSelfTriggerStatus> { return this.selfTrigger.scanNow(); }
+  attachResearch(handler: (context: LarkResearchContext) => Promise<LarkResearchStart | null>): void { this.researchHandler = handler; }
+  noteSelfTriggerError(code: string): void { this.selfTrigger.noteError(code); }
   async tick(): Promise<void> {
     if (this.stopped || !this.nextRunAt || this.now().getTime() < Date.parse(this.nextRunAt)) return;
     const settings = this.settings();
@@ -345,7 +396,7 @@ export class LarkChannel {
   }
   private view(): LarkChannelStatus {
     const last = this.store.hubSetting(STATUS, { lastRunAt: null, lastError: null, lastSignals: 0 });
-    return { ...last, realtime: this.realtime, topicErrors: this.topicErrors, cli: this.cli, loggedIn: this.loggedIn, nextRunAt: this.nextRunAt, lastError: this.probeError ?? last.lastError };
+    return { ...last, realtime: this.realtime, topicErrors: this.topicErrors, cli: this.cli, loggedIn: this.loggedIn, nextRunAt: this.nextRunAt, lastError: this.probeError ?? last.lastError, selfTrigger: this.selfTrigger.status() };
   }
   async status(): Promise<LarkChannelStatus> { await this.probe(); return this.view(); }
 
@@ -360,7 +411,7 @@ export class LarkChannel {
   materialScope(): string | undefined {
     if (this.stopped || !this.settings().enabled || !this.loggedIn || !this.identity) return undefined;
     const directory = this.personal.directory();
-    return directory ? createHash('sha256').update(JSON.stringify(['summary-todo-v1', this.identity, directory, this.settings()])).digest('hex') : undefined;
+    return directory ? createHash('sha256').update(JSON.stringify(['summary-todo-v1', this.identity, directory, materialSettings(this.settings())])).digest('hex') : undefined;
   }
   /** The archive, not a client-supplied resource ID, is the only material read target. */
   signal(key: string): SignalRecord {

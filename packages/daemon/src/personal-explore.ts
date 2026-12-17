@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { executeLark, parseLarkOutput, summary as clip, timestamp as larkTimestamp } from './channels/lark.js';
+import { localIso } from './channels/lark-time.js';
 import { HttpError } from './errors.js';
 import { personalText, type PersonalService } from './personal.js';
 import { PROFILE_TEMPLATE } from './personal-files.js';
@@ -167,14 +168,6 @@ function routineTime(values: number[]): number | null {
   const deviation = median(values.map(value => Math.abs(value - center)));
   const typical = values.filter(value => Math.abs(value - center) <= Math.max(60, 3 * deviation));
   return typical.length >= 3 ? median(typical) : null;
-}
-/** `+messages-search` rejects a bare `Z`; it wants an explicit offset (e.g. 2026-11-06T11:41:19+08:00). */
-export function localIso(at: Date): string {
-  const pad = (value: number) => String(value).padStart(2, '0');
-  const offset = -at.getTimezoneOffset();
-  const sign = offset >= 0 ? '+' : '-';
-  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`
-    + `${sign}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
 }
 const hhmm = (minutes: number): string => {
   const total = ((Math.round(minutes) % 1440) + 1440) % 1440;

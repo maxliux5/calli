@@ -633,13 +633,27 @@ export interface PersonalPlan {
 }
 export interface LastPersonalBrief { text: string; sentAt: string }
 export interface BriefSettings { enabled: boolean; morning: string; evening: string; deep?: boolean }
+export interface LarkSelfTriggerSettings {
+  enabled: boolean;
+  phrases: string[];
+  pollIntervalSec: number;
+}
+export interface LarkSelfTriggerStatus {
+  active: boolean;
+  lastScanAt: string | null;
+  lastTriggeredAt: string | null;
+  lastError: string | null;
+  count: number;
+}
 export interface LarkChannelSettings {
   enabled: boolean; people: Array<{ id: string; name: string; role?: string }>; chats: Array<{ id: string; name: string }>;
   intervalMin: number; workHours?: { start: number; end: number; timeZone: string };
   /** Missing on older hubs: the configured event list is unknown. */
   events?: string[];
+  /** Missing on configurations saved before conversational triggers were added. */
+  selfTriggers?: LarkSelfTriggerSettings;
 }
-export interface LarkChannelStatus { cli: boolean; realtime?: LarkRealtime; topicErrors?: Array<{ ref: string; error: string }>; loggedIn: boolean; lastRunAt: string | null; nextRunAt: string | null; lastError: string | null; lastSignals: number }
+export interface LarkChannelStatus { cli: boolean; realtime?: LarkRealtime; topicErrors?: Array<{ ref: string; error: string }>; loggedIn: boolean; lastRunAt: string | null; nextRunAt: string | null; lastError: string | null; lastSignals: number; selfTrigger?: LarkSelfTriggerStatus }
 export type LarkRealtime = 'off' | 'connecting' | 'live' | 'busy-elsewhere' | 'console-off' | 'unavailable' | 'error';
 export interface SignalSource {
   type: string;

@@ -1,0 +1,14 @@
+.lark-self-trigger-head { padding: 10px 0; }
+.lark-self-trigger-body .lark-group { padding: 7px 0; }
+.lark-self-trigger-add { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; }
+.lark-self-trigger-add input { width: 10em; min-width: 0; height: 30px; padding: 0 11px; font: inherit; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-pill); }
+.lark-self-trigger-add input:focus { border-color: var(--border-strong); outline: 1px solid var(--border-strong); outline-offset: 1px; }
+.lark-self-trigger-error { margin: 0 0 8px; color: var(--warn); font-size: 12px; line-height: 1.5; text-align: right; }
+.lark-self-trigger-status { margin: 2px 0 10px; color: var(--muted); font-size: 12px; line-height: 1.5; text-align: right; }
+@media (max-width: 640px) {
+  .lark-self-trigger-body .lark-group { flex-wrap: wrap; gap: 7px 12px; }
+  .lark-self-trigger-body .lark-items { justify-content: flex-start; }
+  .lark-self-trigger-add { flex: 1 1 100%; justify-content: flex-end; }
+  .lark-self-trigger-add input { flex: 1; max-width: 15em; }
+  .lark-self-trigger-error, .lark-self-trigger-status { text-align: left; }
+}

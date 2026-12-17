@@ -192,6 +192,10 @@ test('Lark HTTP channel uses the Router queue and scoped CLI to create sourced p
     const saved = await h.request('/api/personal/channels/lark', { enabled: true, people: ['boss', 'pm', 'other'].map(role => ({ id: `ou_${role}`, name: `示例${role}`, role })), chats: [], intervalMin: 20 }, 'PUT');
     assert.equal(saved.status, 200); assert.equal((await saved.json()).intervalMin, 20);
     assert.equal((await (await h.request('/api/personal/channels/lark')).json()).enabled, true);
+    const alias = await h.request('/api/personal/lark', { selfTriggers: { enabled: true, phrases: ['我看看'], pollIntervalSec: 15 } }, 'PUT');
+    assert.equal(alias.status, 200);
+    assert.deepEqual((await alias.json()).selfTriggers.phrases, ['我看看']);
+    assert.equal((await (await h.request('/api/personal/lark')).json()).selfTriggers.enabled, true);
     assert.equal((await h.request('/api/personal/channels/lark', { intervalMin: -1 }, 'PUT')).status, 400);
     assert.equal((await fetch(configResponse.url)).status, 401);
     const status = await (await h.request('/api/personal/channels/lark/status')).json(); assert.equal(status.loggedIn, true);

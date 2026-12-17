@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import { LARK_INTERVALS, LARK_ROLES, larkHealth, meetingEventCoverage, realtimeLine, withPostMeetingEvents } from '../lark';
 import { timeAgo } from '../sessions';
 import { IconChevron, IconClose, IconMinus, IconPlus, IconSearch } from './icons';
+import { LarkSelfTriggerSettings } from './LarkSelfTriggerSettings';
 import { Popover } from './Popover';
 
 /** The channel and how it is doing, for the settings section and the line on the desk. */
@@ -137,6 +138,7 @@ export function LarkSettings({ api, draft, onDraft, onLoaded }: { api: Api; draf
           {close => LARK_INTERVALS.map(minutes => <button key={minutes} className="pop-item compact" role="menuitemradio" aria-checked={channel.intervalMin === minutes} onClick={() => { close(); save({ ...channel, intervalMin: minutes }); }}>{t('lark.everyMinutes', minutes)}</button>)}
         </Popover>
       </div>
+      <LarkSelfTriggerSettings channel={channel} status={status} onChange={selfTriggers => save({ ...channel, selfTriggers })} />
       <small className="personal-talk-hint">{t('personal.talkHint')}</small>
     </div>}
   </>;

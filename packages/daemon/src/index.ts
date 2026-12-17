@@ -28,6 +28,7 @@ import { VoiceService } from './voice-service.js';
 import { displayForDesktop, PersonalBrowser } from './personal-browser.js';
 import { WorkerReports } from './worker-reports.js';
 import { LarkEvents } from './channels/lark-events.js';
+import { LarkResearchCoordinator } from './lark-research.js';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -128,6 +129,8 @@ async function main(): Promise<void> {
   const push = new PushService(store, manager);
   push.start();
   manager.personal.supervision.attachPush(push);
+  const larkResearch = new LarkResearchCoordinator(store, manager, push, code => manager.lark.noteSelfTriggerError(code));
+  manager.lark.attachResearch(context => larkResearch.start(context));
   const feishu = new FeishuChat(store, manager);
   void feishu.configure();
   manager.personal.proactive.attachDelivery(async (run, brief, markdown) => {
@@ -266,6 +269,7 @@ async function main(): Promise<void> {
     hosts.dispose();
     relay?.stop();
     scheduler.dispose();
+    larkResearch.dispose();
     push.dispose();
     feishu.dispose();
     await voice.dispose();

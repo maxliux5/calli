@@ -413,11 +413,11 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, manager.briefs.settings());
       if (method === 'PUT') return sendJson(res, 200, manager.briefs.save(await readJson(req)));
     }
-    if (path === '/api/personal/channels/lark') {
+    if (path === '/api/personal/channels/lark' || path === '/api/personal/lark') {
       if (method === 'GET') return sendJson(res, 200, manager.lark.settings());
       if (method === 'PUT') return sendJson(res, 200, manager.lark.save(await readJson(req)));
     }
-    if (path === '/api/personal/channels/lark/status' && method === 'GET') return sendJson(res, 200, await manager.lark.status());
+    if ((path === '/api/personal/channels/lark/status' || path === '/api/personal/lark/status') && method === 'GET') return sendJson(res, 200, await manager.lark.status());
     // What has reached a matter: the archive the channel keeps of every signal and where it went.
     if (path === '/api/personal/signals' && method === 'GET') {
       const matterId = url.searchParams.get('matterId') ?? undefined;

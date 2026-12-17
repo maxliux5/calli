@@ -2,6 +2,7 @@
  * Simplified Chinese, the source language. Every other locale is typed against this object, so
  * a key added here has to be added to them too. Messages with values are functions.
  */
+export const DEFAULT_SELF_TRIGGER_PHRASES = ['我看看', '我试试'];
 export const zh = {
   "references.message": (value: string) => `消息 · ${value}`,
   "references.messageHint": "保存这条消息的正文快照，供 agent 按需读取。",
@@ -548,6 +549,21 @@ export const zh = {
   "lark.lastRun": (ago: string, count: number) => `${ago}读取，${count} 条新信号`,
   "lark.everyMinutes": (minutes: number) => `每 ${minutes} 分钟`,
   "lark.remove": (name: string) => `移除 ${name}`,
+  "lark.selfTriggers.title": "口语触发调研",
+  "lark.selfTriggers.hint": "在引用回复或话题里发送触发词；群内不回复，完成后私聊推送结果。",
+  "lark.selfTriggers.phrases": "触发词",
+  "lark.selfTriggers.placeholder": "输入后回车添加",
+  "lark.selfTriggers.add": "添加",
+  "lark.selfTriggers.remove": (phrase: string) => `移除触发词 ${phrase}`,
+  "lark.selfTriggers.duplicate": "这个触发词已经有了",
+  "lark.selfTriggers.long": "触发词需为 1–40 个字符",
+  "lark.selfTriggers.many": "最多配置 20 条触发词",
+  "lark.selfTriggers.empty": "触发词为空时不会发起调研",
+  "lark.selfTriggers.interval": "扫描间隔",
+  "lark.selfTriggers.everySeconds": (seconds: number) => `${seconds} 秒`,
+  "lark.selfTriggers.status": (ago: string, count: number) => `${ago}扫描，累计触发 ${count} 次`,
+  "lark.selfTriggers.lastError": (code: string) => `最近扫描失败：${code}`,
+  "lark.selfTriggers.notYet": "还没开始扫描",
   "desk.overdueDays": (n: number) => `逾期 ${n} 天`,
   "desk.dueToday": (time: string) => `今天 ${time}`,
   "desk.dueTomorrow": "明天",
