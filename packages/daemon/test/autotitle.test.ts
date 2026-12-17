@@ -138,10 +138,10 @@ test('a Chinese title asks for an English slug and renames the placeholder workt
 
   const thread = await h.manager.createThread({ agent: 'claude', cwd: h.cwd, worktree: true, title: '登录接口总是超时', firstMessage: '登录接口总是超时，帮我查一下' });
   const shortId = thread.id.slice(0, 8);
-  assert.equal(thread.worktree?.branch, `calli/${shortId}`);
+  assert.equal(thread.worktree?.branch, `chore/${shortId}`);
   const root = thread.worktree!.root;
   await h.send(thread.id, '登录接口总是超时，帮我查一下');
-  await wait(() => h.manager.threadView(thread.id).worktree?.branch === 'calli/fix-echo-bridge');
+  await wait(() => h.manager.threadView(thread.id).worktree?.branch === 'fix/fix-echo-bridge');
   assert.equal(branchAsks, 1);
   assert.equal(h.manager.threadView(thread.id).worktree?.root, root);
 });

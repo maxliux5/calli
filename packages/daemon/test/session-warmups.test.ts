@@ -106,9 +106,11 @@ test('scratch warmup is adopted with its reserved directory and remains after se
   const f = await setup(t);
   const input = { ...f.input, cwd: '', scratch: true };
   const warm = await f.manager.warmDraft(input);
-  const folder = readdirSync(join(f.root, 'scratch'))[0];
+  const category = readdirSync(join(f.root, 'scratch'))[0];
+  const folder = readdirSync(join(f.root, 'scratch', category))[0];
+  assert.equal(category, 'general');
   const thread = await f.manager.createThread({ ...input, warmupId: warm.id! });
-  assert.equal(thread.cwd, join(f.root, 'scratch', folder));
+  assert.equal(thread.cwd, join(f.root, 'scratch', category, folder));
   await f.send(thread.id);
   assert.equal(f.rpc().filter(r => r.method === 'initialize').length, 1);
   assert.equal(existsSync(thread.cwd), true);

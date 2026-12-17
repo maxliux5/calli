@@ -311,7 +311,7 @@ test('a thread in no project gets a scratch folder of its own', async () => {
   assert.equal(res.status, 201);
   const thread = (await res.json()) as { id: string; cwd: string; scratch: boolean };
   assert.equal(thread.scratch, true);
-  assert.equal(dirname(thread.cwd), join(dataDir, 'scratch'));
+  assert.equal(dirname(thread.cwd), join(dataDir, 'scratch', 'general'));
   assert.match(thread.cwd, new RegExp(`\\d{4}-\\d{2}-\\d{2}-${thread.id.slice(0, 8)}$`));
   assert.ok(existsSync(thread.cwd));
   // It runs there like any other.
@@ -320,6 +320,15 @@ test('a thread in no project gets a scratch folder of its own', async () => {
   // Not offered as a project root.
   assert.deepEqual(((await (await api('/api/config')).json()) as { workdirs: string[] }).workdirs, [workdir]);
   assert.equal(((await newThread({ agent: 'pi' })) as unknown as { scratch: boolean }).scratch, false);
+
+  const tool = await manager.createThread({ agent: 'pi', cwd: '', scratch: true, scratchCategory: 'tool', title: 'browser · 12345678' });
+  assert.equal(dirname(tool.cwd), join(dataDir, 'scratch', 'tool'));
+  const fix = await manager.createThread({ agent: 'pi', cwd: '', scratch: true, title: '修复登录崩溃' });
+  assert.equal(dirname(fix.cwd), join(dataDir, 'scratch', 'fix'));
+  assert.match(fix.cwd, new RegExp(`\\d{4}-\\d{2}-\\d{2}-${fix.id.slice(0, 8)}$`), 'a title without an ASCII slug keeps the 8-id leaf');
+  const feat = await manager.createThread({ agent: 'pi', cwd: '', scratch: true, title: 'Add CSV export' });
+  assert.equal(dirname(feat.cwd), join(dataDir, 'scratch', 'feat'));
+  assert.match(feat.cwd, new RegExp(`\\d{4}-\\d{2}-\\d{2}-add-csv-export-${feat.id.slice(0, 4)}$`));
 });
 
 test('threads can start in an allowed workdir or below it, and nowhere else', async () => {
@@ -1536,10 +1545,10 @@ test('new thread in a worktree: offered for a git directory, made under .worktre
   assert.equal(res.status, 201);
   const thread = (await res.json()) as Record<string, any>;
   const name = thread.id.slice(0, 8);
-  const root = join(repo, '.worktrees', name);
+  const root = join(repo, '.worktrees', 'chore', name);
   assert.equal(thread.cwd, join(root, 'web'));
-  assert.deepEqual(thread.worktree, { root, branch: `calli/${name}`, of: join(repo, 'web'), ofReal: realpathSync(join(repo, 'web')) });
-  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), `calli/${name}`);
+  assert.deepEqual(thread.worktree, { root, branch: `chore/${name}`, of: join(repo, 'web'), ofReal: realpathSync(join(repo, 'web')) });
+  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), `chore/${name}`);
   assert.equal(readFileSync(join(root, 'draft.md'), 'utf8'), 'work in progress\n', 'uncommitted work comes along, as with a fork');
   assert.equal(git(repo, 'status', '--porcelain'), '?? draft.md', 'the repository itself is as it was');
 
@@ -1562,11 +1571,11 @@ test('new thread in a worktree: offered for a git directory, made under .worktre
   const renamedRes = await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ title: 'Fix Echo Bridge' }) });
   assert.equal(renamedRes.status, 200);
   const renamed = (await renamedRes.json()) as Record<string, any>;
-  assert.equal(renamed.worktree.branch, 'calli/fix-echo-bridge');
+  assert.equal(renamed.worktree.branch, 'fix/fix-echo-bridge');
   assert.equal(renamed.worktree.root, root);
-  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), 'calli/fix-echo-bridge');
+  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), 'fix/fix-echo-bridge');
   const sharedView = (await (await api(`/api/threads/${beside.id}`)).json()) as Record<string, any>;
-  assert.equal(sharedView.worktree.branch, 'calli/fix-echo-bridge', 'a thread sharing the checkout follows the renamed branch');
+  assert.equal(sharedView.worktree.branch, 'fix/fix-echo-bridge', 'a thread sharing the checkout follows the renamed branch');
   assert.equal((await api(`/api/threads/${beside.id}`, { method: 'DELETE' })).status, 204);
   // Deleted with its worktree, like a fork's: the carried-over file exists nowhere else, so it takes force.
   assert.equal((await api(`/api/threads/${thread.id}?worktree=1`, { method: 'DELETE' })).status, 409);
@@ -1584,9 +1593,9 @@ test('new thread in a worktree: offered for a git directory, made under .worktre
   };
   const named = await makeTitled();
   const namedAgain = await makeTitled();
-  assert.equal(named.worktree.branch, 'calli/meaningful-branch-names');
-  assert.equal(namedAgain.worktree.branch, 'calli/meaningful-branch-names-2');
-  assert.equal(named.worktree.root, join(repo, '.worktrees', named.id.slice(0, 8)));
+  assert.equal(named.worktree.branch, 'chore/meaningful-branch-names');
+  assert.equal(namedAgain.worktree.branch, 'chore/meaningful-branch-names-2');
+  assert.equal(named.worktree.root, join(repo, '.worktrees', 'chore', `meaningful-branch-names-${named.id.slice(0, 4)}`));
 });
 
 test('fork into a worktree: a checkout and a branch of its own, the uncommitted work brought along', async () => {
@@ -1625,15 +1634,15 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   const res = await forkInto(thread.id);
   assert.equal(res.status, 201);
   const copy = (await res.json()) as Record<string, any>;
-  const name = copy.id.slice(0, 8);
-  const root = join(repo, '.worktrees', name);
+  const root = copy.worktree.root as string;
+  const leaf = root.split('/').pop()!;
   const branch = copy.worktree.branch as string;
   assert.equal(copy.cwd, root);
-  assert.equal(branch, 'calli/hi', 'the source title names the fork branch');
+  assert.equal(branch, 'chore/hi', 'the source title names the fork branch');
   assert.deepEqual(copy.worktree, { root, branch, of: repo, ofReal: realpathSync(repo) });
   assert.equal(copy.forkedFrom, thread.id);
   // The agent made the copy for that directory.
-  assert.equal(copy.agentSessionId, `${source.agentSessionId}-fork-in-${name}`);
+  assert.equal(copy.agentSessionId, `${source.agentSessionId}-fork-in-${leaf}`);
   // The work in progress is there; what git ignores is not; the original directory is as it was.
   assert.equal(readFileSync(join(root, 'README.md'), 'utf8'), 'edited by the agent\n');
   assert.equal(readFileSync(join(root, 'notes.md'), 'utf8'), 'new\n');
@@ -1646,7 +1655,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   // The copy runs there.
   await api(`/api/threads/${copy.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'in the worktree' }) });
   await idle(copy.id);
-  assert.match(((await (await api(`/api/threads/${copy.id}`)).json()) as { resumeCommand: string }).resumeCommand, new RegExp(`^cd .*\\.worktrees/${name}`));
+  assert.match(((await (await api(`/api/threads/${copy.id}`)).json()) as { resumeCommand: string }).resumeCommand, new RegExp(`^cd .*\\.worktrees/chore/${leaf}`));
 
   // Forked again in place, the second copy shares the worktree and is listed under the same project.
   const twin = (await (await api(`/api/threads/${copy.id}/fork`, { method: 'POST' })).json()) as Record<string, any>;
@@ -1656,7 +1665,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
 
   // Forked from inside the worktree into another: beside the first, still listed under the project.
   const third = (await (await forkInto(copy.id)).json()) as Record<string, any>;
-  assert.equal(third.cwd, join(repo, '.worktrees', third.id.slice(0, 8)));
+  assert.equal(third.cwd, third.worktree.root);
   assert.equal(third.worktree.of, repo);
   assert.equal(readFileSync(join(third.cwd, 'notes.md'), 'utf8'), 'new\n');
 
@@ -1692,7 +1701,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   await api(`/api/threads/${deep.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hi' }) });
   await finishedEvents(deep.id);
   const deepCopy = (await (await forkInto(deep.id)).json()) as Record<string, any>;
-  assert.equal(deepCopy.cwd, join(repo, '.worktrees', deepCopy.id.slice(0, 8), 'app'));
+  assert.equal(deepCopy.cwd, join(deepCopy.worktree.root, 'app'));
   assert.equal(deepCopy.worktree.of, join(repo, 'app'));
   // pi copied the session into that directory itself, and can run it there.
   assert.equal(deepCopy.agentSessionId, 'pi-session-1-in-app');
@@ -1724,9 +1733,11 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   const stuck = await manager.createThread({ agent: 'claude', cwd: repo });
   store.updateThread(stuck.id, { agentSessionId: 'unforkable' });
   const trees = git(repo, 'worktree', 'list').split('\n').length;
+  const branches = () => git(repo, 'branch', '--list').split('\n').filter(Boolean).length;
+  const branchCount = branches();
   assert.equal((await forkInto(stuck.id)).status, 502);
   assert.equal(git(repo, 'worktree', 'list').split('\n').length, trees);
-  assert.equal(git(repo, 'branch', '--list', 'calli/*').split('\n').filter(Boolean).length, trees - 1);
+  assert.equal(branches(), branchCount, 'a failed fork leaves no generated branch behind');
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { forkInto: boolean } }>;
   assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkInto]).sort(), [['agy', true], ['claude', true], ['pi', true]]);

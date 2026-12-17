@@ -108,6 +108,8 @@ test('task ledger auto-captures direct user sessions, normalizes worktree repoKe
   const h = await setup();
   try {
     assert.equal(repoKeyForCwd('/a/repo/.worktrees/abc'), '/a/repo');
+    assert.equal(repoKeyForCwd('/a/repo/.worktrees/fix/patrol-card-ab12'), '/a/repo');
+    assert.equal(repoKeyForCwd('/a/repo/.worktrees/fix/patrol-card-ab12/packages/web'), '/a/repo');
     assert.equal(repoKeyForCwd('/a/repo'), '/a/repo');
 
     // User directly opens a thread in a worktree and sends a turn.

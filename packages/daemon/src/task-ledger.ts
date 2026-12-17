@@ -22,6 +22,7 @@ import {
 import type { ThreadManager, ThreadView } from './threads.js';
 import type { PendingRelatedRequest } from './topic-supervision.js';
 import { importantOf, quadrantOf, type Quadrant } from './todo-priority.js';
+import { worktreeRepoMain } from './worktrees.js';
 
 export type TaskPhase =
   | 'not_started'
@@ -204,13 +205,11 @@ const PHASE_PRIORITY: Record<TaskPhase, number> = {
 };
 const QUADRANT_SCORE: Record<Quadrant, number> = { now: 400, plan: 300, quick: 200, later: 100 };
 
-/** Normalizes `<repo>/.worktrees/<name>` back to `<repo>`, matching Calli's project grouping. */
+/** Normalizes a flat or categorized `.worktrees` checkout back to `<repo>`, matching project grouping. */
 export function repoKeyForCwd(cwd: string): string | null {
   if (!cwd) return null;
   const normalized = cwd.replace(/\/+$/, '');
-  const marker = `${sep}.worktrees${sep}`;
-  const idx = normalized.indexOf(marker);
-  return idx > 0 ? normalized.slice(0, idx) : normalized || null;
+  return worktreeRepoMain(cwd) ?? (normalized || null);
 }
 
 /** First non-heading content line under `## 下一步` in a matter's continuation note. */

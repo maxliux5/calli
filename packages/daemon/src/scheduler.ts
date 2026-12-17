@@ -10,6 +10,9 @@ import { turnOutcome } from './lifecycle.js';
 import type { ScheduleRecord, ScheduleRunRecord, Store, ThreadRecord } from './store.js';
 import type { ThreadManager } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
+import { formatAutomationTitle } from './naming.js';
+
+export { formatAutomationTitle } from './naming.js';
 
 /** A schedule as the API returns it: the stored record plus what the page shows beside it. */
 export interface ScheduleView extends ScheduleRecord {
@@ -248,7 +251,7 @@ export class Scheduler {
       const settings = await this.manager.personal.resolvedSettings();
       const adapter = settings.agent ? this.adapters.get(settings.agent) : undefined;
       if (!adapter || !settings.agent) throw new HttpError(503, 'personal agent unavailable');
-      const title = `${shortDate(new Date())} 盘点`;
+      const title = formatAutomationTitle(`${shortDate(new Date())} 盘点`);
       const prevId = review.status().lastThreadId;
       const prev = prevId ? this.store.getThread(prevId) : null;
       const humanReplied = prev ? this.store.listEventsOfType(prev.id, 'turn.started').some(ev => !ev.data.scheduled) : false;
@@ -381,10 +384,13 @@ export class Scheduler {
       threadId = bound.id;
     } else {
       try {
+        // Older or internally created schedules may have no project; those get an automation scratch folder.
+        const noProject = !s.cwd?.trim();
         const thread = await this.manager.createThread({
           agent: s.agent,
           cwd: s.cwd,
-          title: `${shortDate(at, s.timezone)} ${s.name}`,
+          ...(noProject ? { scratch: true, scratchCategory: 'automation' as const } : {}),
+          title: formatAutomationTitle(`${shortDate(at, s.timezone)} ${s.name}`),
           permissionMode: s.permissionMode,
           schedule: { id: s.id, name: s.name },
         });

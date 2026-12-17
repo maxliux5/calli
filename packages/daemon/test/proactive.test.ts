@@ -332,7 +332,8 @@ test('L2 requires a prior linked work thread inside an explicitly allowed repo a
     h.store.saveHubSetting('personalProactiveRuns', [historical('yesterday', 'sandbox', at(9, 0))]);
     await h.service.tick(now); const run = await h.settled(h.service.runs().at(-1)!.id);
     assert.equal(run.status, 'ready', run.summary); assert.equal(run.kind, 'sandbox'); assert.equal(run.repo, repo);
-    assert.equal(run.branch, `calli/proactive/${todo.id}`); assert.notEqual(h.store.getThread(run.threadId)!.cwd, repo);
+    assert.equal(run.branch, `automation/${todo.id}`); assert.notEqual(h.store.getThread(run.threadId)!.cwd, repo);
+    assert.equal(h.store.getThread(run.threadId)!.title, `[Automation] ${todo.text}`);
     assert.equal(existsSync(join(repo, 'proactive-fixture.txt')), false);
     assert.equal(run.summary, '补好沙盒示例。'); assert.equal(run.testReport, 'fixture check: passed');
     assert.deepEqual(run.files, [{ path: 'proactive-fixture.txt', additions: 1, deletions: 0 }]);

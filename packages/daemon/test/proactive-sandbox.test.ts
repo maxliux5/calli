@@ -52,9 +52,9 @@ const ancestor = (cwd: string, of: string, it: string): boolean => {
 test('prepare opens a worktree on its own branch from the default branch, and reuses what is there', async () => {
   const dir = repo();
   const tree = await sandbox.prepare(dir, 'm-1');
-  assert.equal(tree.branch, 'calli/proactive/m-1');
-  assert.equal(tree.root, join(dir, '.worktrees', 'calli-proactive-m-1'));
-  assert.equal(git(tree.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/proactive/m-1');
+  assert.equal(tree.branch, 'automation/m-1');
+  assert.equal(tree.root, join(dir, '.worktrees', 'automation', 'm-1'));
+  assert.equal(git(tree.root, 'symbolic-ref', '--short', 'HEAD'), 'automation/m-1');
   assert.equal(git(tree.root, 'rev-parse', 'HEAD'), git(dir, 'rev-parse', 'main'));
   assert.equal(git(dir, 'status', '--porcelain'), '', 'the worktrees stay out of git status');
 
@@ -63,13 +63,13 @@ test('prepare opens a worktree on its own branch from the default branch, and re
   writeFileSync(join(dir, 'README.md'), 'hello, moved on\n');
   git(dir, 'commit', '--quiet', '-am', 'default branch moves on');
   assert.deepEqual(await sandbox.prepare(dir, 'm-1'), tree);
-  assert.equal(git(tree.root, 'rev-parse', 'HEAD'), git(dir, 'rev-parse', 'calli/proactive/m-1'));
+  assert.equal(git(tree.root, 'rev-parse', 'HEAD'), git(dir, 'rev-parse', 'automation/m-1'));
 
   // A worktree lost by hand is hung back onto the branch it had, commits included.
   rmSync(tree.root, { recursive: true, force: true });
   const again = await sandbox.prepare(dir, 'm-1');
   assert.equal(again.root, tree.root);
-  assert.equal(git(again.root, 'rev-parse', 'HEAD'), git(dir, 'rev-parse', 'calli/proactive/m-1'));
+  assert.equal(git(again.root, 'rev-parse', 'HEAD'), git(dir, 'rev-parse', 'automation/m-1'));
 
   // After a discard a run starts over from the default branch.
   await sandbox.discard(dir, 'm-1');
@@ -81,15 +81,16 @@ test('a titled run gets a semantic branch, while a historical branch is reused a
   const dir = repo();
   const matterId = '12345678-1234-1234-1234-123456789abc';
   const tree = await sandbox.prepare(dir, matterId, { title: '修复 Echo Bridge 超时' });
-  assert.equal(tree.branch, 'calli/proactive/echo-bridge-12345678');
-  assert.equal(tree.root, join(dir, '.worktrees', `calli-proactive-${matterId}`));
+  assert.equal(tree.branch, 'automation/echo-bridge-12345678');
+  assert.equal(tree.root, join(dir, '.worktrees', 'automation', 'echo-bridge-12345678'));
   assert.equal((await sandbox.changes(dir, matterId)).files.length, 0);
 
   commitIn(tree.root, 'semantic.md', 'work\n', matterId);
   assert.equal((await sandbox.changes(dir, matterId)).files.length, 1, 'changes finds the semantic branch without an explicit name');
   await sandbox.merge(dir, matterId);
   await sandbox.discard(dir, matterId);
-  assert.equal(git(dir, 'branch', '--list', 'calli/proactive/echo-bridge-12345678'), '');
+  assert.equal(git(dir, 'branch', '--list', 'automation/echo-bridge-12345678'), '');
+  assert.equal(existsSync(join(dir, '.worktrees', 'automation')), false, 'the empty category directory is removed');
 
   const legacyRepo = repo();
   git(legacyRepo, 'branch', 'calli/proactive/m-old');
@@ -98,13 +99,31 @@ test('a titled run gets a semantic branch, while a historical branch is reused a
   assert.equal(git(reused.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/proactive/m-old');
 });
 
+test('a registered historical flat sandbox keeps working through prepare, changes and discard', async () => {
+  const dir = repo();
+  const matterId = '12345678-1234-1234-1234-123456789abc';
+  const root = join(dir, '.worktrees', `calli-proactive-${matterId}`);
+  const branch = 'calli/proactive/echo-bridge-12345678';
+  mkdirSync(join(dir, '.worktrees'), { recursive: true });
+  git(dir, 'worktree', 'add', '--quiet', '-b', branch, root, 'main');
+
+  const reused = await sandbox.prepare(dir, matterId, { title: 'A Different Title' });
+  assert.deepEqual(reused, { root, branch });
+  commitIn(root, 'legacy.md', 'work\n', matterId);
+  assert.equal((await sandbox.changes(dir, matterId)).files.length, 1, 'the old semantic branch is found by its matter suffix');
+  await sandbox.discard(dir, matterId);
+  assert.equal(existsSync(root), false);
+  assert.equal(git(dir, 'branch', '--list', branch), '');
+  assert.equal(existsSync(join(dir, '.worktrees')), true, 'discard keeps the worktrees root');
+});
+
 test('a long title keeps the matter suffix within the branch slug budget and remains resolvable', async () => {
   const dir = repo();
   const matterId = 'abcdef12-1234-1234-1234-123456789abc';
   const shortId = 'abcdef12';
   const title = 'Fix remote agent hub proactive sandbox branch naming bug';
   const tree = await sandbox.prepare(dir, matterId, { title });
-  const leaf = tree.branch.slice('calli/proactive/'.length);
+  const leaf = tree.branch.slice('automation/'.length);
   assert.ok(leaf.length <= 40, `${leaf} is ${leaf.length} characters`);
   assert.ok(leaf.endsWith(`-${shortId}`), `${leaf} lost its matter suffix`);
 
@@ -208,7 +227,7 @@ test('merge folds the branch back with the trailer, and only from a clean defaul
   assert.equal(parents.length, 2, 'the merge is a true merge, not a fast-forward');
   assert.equal(parents[1], branchTip);
   const lines = git(dir, 'log', '-1', '--format=%B').split('\n').filter(l => l.trim());
-  assert.equal(lines[0], 'Merge sandbox branch calli/proactive/m-3');
+  assert.equal(lines[0], 'Merge sandbox branch automation/m-3');
   assert.equal(lines[lines.length - 1], 'Calli-Proactive: m-3', 'the trailer is the last line, on its own');
 
   // Merging again does nothing: the branch holds nothing new beyond the default branch.
@@ -216,8 +235,8 @@ test('merge folds the branch back with the trailer, and only from a clean defaul
 
   // The branch survives the merge; cleaning it up is discard's job.
   assert.equal(existsSync(tree.root), true);
-  assert.equal(git(tree.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/proactive/m-3');
-  assert.match(git(dir, 'branch', '--list', 'calli/proactive/m-3'), /calli\/proactive\/m-3/);
+  assert.equal(git(tree.root, 'symbolic-ref', '--short', 'HEAD'), 'automation/m-3');
+  assert.match(git(dir, 'branch', '--list', 'automation/m-3'), /automation\/m-3/);
 });
 
 test('discard removes the worktree and the branch, and is happy when they are gone', async () => {
@@ -227,6 +246,7 @@ test('discard removes the worktree and the branch, and is happy when they are go
   await sandbox.discard(dir, 'm-4');
   assert.equal(existsSync(tree.root), false);
   assert.equal(git(dir, 'branch', '--list', 'calli/*'), '');
+  assert.equal(git(dir, 'branch', '--list', 'automation/*'), '');
   assert.equal(git(dir, 'worktree', 'list').split('\n').length, 1);
 
   await sandbox.discard(dir, 'm-4'); // gone means gone, and twice is fine

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addWorktree, countChanges, findCheckout, pickAvailableBranch, removeWorktree, renameWorktreeBranch, slugifyBranchName, worktreeLeftovers, WORKTREES_DIR } from '../src/worktrees.js';
+import { addWorktree, classifyWorkCategory, countChanges, findCheckout, formatAutomationTitle, isPlaceholderBranch, pickAvailableBranch, removeWorktree, renameWorktreeBranch, slugifyBranchName, worktreeDirectoryLeaf, worktreeRepoMain, worktreeLeftovers, WORKTREES_DIR } from '../src/worktrees.js';
 
 // A machine with no git identity and no settings of its own: the hub must not lean on either.
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'calli-test-git-')));
@@ -197,9 +197,9 @@ test('renameWorktreeBranch moves only an untouched, unpublished placeholder and 
   const dir = repo();
   const checkout = (await findCheckout(dir))!;
   const moved = await addWorktree(checkout, 'abcd1234');
-  assert.equal(await renameWorktreeBranch(dir, moved.root, 'calli/abcd1234', 'fix echo bridge'), 'calli/fix-echo-bridge');
+  assert.equal(await renameWorktreeBranch(dir, moved.root, 'calli/abcd1234', 'fix echo bridge'), 'fix/fix-echo-bridge');
   assert.equal(existsSync(moved.root), true);
-  assert.equal(git(moved.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/fix-echo-bridge');
+  assert.equal(git(moved.root, 'symbolic-ref', '--short', 'HEAD'), 'fix/fix-echo-bridge');
   assert.equal(git(dir, 'branch', '--list', 'calli/abcd1234'), '');
 
   const switched = await addWorktree(checkout, 'bbbb2222');
@@ -216,4 +216,71 @@ test('renameWorktreeBranch moves only an untouched, unpublished placeholder and 
   git(dir, 'update-ref', 'refs/remotes/origin/calli/dddd4444', 'HEAD');
   assert.equal(await renameWorktreeBranch(dir, pushed.root, 'calli/dddd4444', 'pushed task'), null);
   assert.equal(git(pushed.root, 'symbolic-ref', '--short', 'HEAD'), 'calli/dddd4444');
+});
+
+test('work categories follow explicit prefix, automation source, keywords and chore fallback', () => {
+  const cases: Array<[string, string]> = [
+    ['修复登录崩溃', 'fix'],
+    ['重构目录并清理旧代码', 'refactor'],
+    ['接口延迟与耗时优化', 'perf'],
+    ['补齐回归测试和 e2e', 'test'],
+    ['撰写周报与 RFC 文档', 'docs'],
+    ['定时巡检与日报', 'automation'],
+    ['新增飞书接入', 'feat'],
+    ['something unrelated', 'chore'],
+  ];
+  for (const [text, category] of cases) assert.equal(classifyWorkCategory(text), category, text);
+  assert.equal(classifyWorkCategory({ branchName: 'docs/readme', scheduled: true, title: '修复崩溃' }), 'docs');
+  assert.equal(classifyWorkCategory({ title: '普通任务', scheduled: true }), 'automation');
+  assert.equal(classifyWorkCategory({ title: '主动沙盒', proactive: true }), 'automation');
+  assert.equal(classifyWorkCategory('[Automation] fix the patrol card'), 'automation');
+  assert.equal(classifyWorkCategory('feat/feishu-persona-card'), 'feat');
+  assert.equal(formatAutomationTitle('12-17 巡检'), '[Automation] 12-17 巡检');
+  assert.equal(formatAutomationTitle('[Automation] 12-17 巡检'), '[Automation] 12-17 巡检');
+  assert.equal(formatAutomationTitle('[Automation] [Automation] 日报'), '[Automation] 日报');
+  assert.equal(slugifyBranchName('[Automation] daily radar'), 'daily-radar');
+});
+
+test('placeholder recognition covers historical calli ids and every categorized id', () => {
+  assert.equal(isPlaceholderBranch('calli/abcd1234'), true);
+  assert.equal(isPlaceholderBranch('calli/abcd1234-2'), true);
+  for (const category of ['feat', 'fix', 'refactor', 'perf', 'test', 'docs', 'chore', 'automation']) {
+    assert.equal(isPlaceholderBranch(`${category}/abcd1234`), true);
+    assert.equal(isPlaceholderBranch(`${category}/abcd1234-3`), true);
+  }
+  assert.equal(isPlaceholderBranch('fix/patrol-card-width'), false);
+  assert.equal(isPlaceholderBranch('calli/proactive/abcd1234'), false);
+  assert.equal(isPlaceholderBranch('manual/abcd1234'), false);
+});
+
+test('worktreeRepoMain understands flat, categorized and nested checkout paths', () => {
+  assert.equal(worktreeRepoMain('/repo/.worktrees/abcd1234'), '/repo');
+  assert.equal(worktreeRepoMain('/repo/.worktrees/fix/patrol-card-ab12'), '/repo');
+  assert.equal(worktreeRepoMain('/repo/.worktrees/fix/patrol-card-ab12/packages/web'), '/repo');
+  assert.equal(worktreeRepoMain('/repo/packages/web'), null);
+  assert.equal(worktreeDirectoryLeaf('patrol-card-width', '12345678-abcd'), 'patrol-card-width-1234');
+  assert.equal(worktreeDirectoryLeaf('', '12345678-abcd'), '12345678');
+});
+
+test('categorized worktree directories are created, removed and pruned without moving on rename', async () => {
+  const dir = repo();
+  const checkout = (await findCheckout(dir))!;
+  const leaf = worktreeDirectoryLeaf('patrol-card-width', '12345678-abcd');
+  const tree = await addWorktree(checkout, leaf, { branch: 'fix/patrol-card-width', category: 'fix' });
+  assert.equal(tree.root, join(dir, WORKTREES_DIR, 'fix', leaf));
+  assert.equal(git(tree.root, 'symbolic-ref', '--short', 'HEAD'), 'fix/patrol-card-width');
+  await removeWorktree(dir, tree);
+  assert.equal(existsSync(tree.root), false);
+  assert.equal(existsSync(join(dir, WORKTREES_DIR, 'fix')), false, 'the empty category directory is removed');
+  assert.equal(existsSync(join(dir, WORKTREES_DIR)), true, 'the worktrees root stays');
+
+  const placeholder = await addWorktree(checkout, 'abcd1234', { branch: 'fix/abcd1234', category: 'fix' });
+  assert.equal(await renameWorktreeBranch(dir, placeholder.root, 'fix/abcd1234', 'echo-bridge'), 'fix/echo-bridge');
+  assert.equal(placeholder.root, join(dir, WORKTREES_DIR, 'fix', 'abcd1234'));
+  assert.equal(existsSync(placeholder.root), true, 'only the branch moves');
+  await removeWorktree(dir, placeholder);
+
+  git(dir, 'branch', 'feat/taken');
+  await assert.rejects(addWorktree(checkout, 'eeee5555', { branch: 'feat/taken', category: 'feat' }));
+  assert.equal(existsSync(join(dir, WORKTREES_DIR, 'feat')), false, 'a failed create leaves no empty category behind');
 });

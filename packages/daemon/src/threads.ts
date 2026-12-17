@@ -24,7 +24,7 @@ import { Injections, type InjectionGate } from './injections.js';
 import { parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
 import { habitsPath, isEditableArticle, isWritingStage, newestArticle, noteFile, saveArticle, writingInstructions, type WritingState } from './writing.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, rmdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
@@ -65,7 +65,7 @@ import { buildTrace, type TurnTrace } from './trace.js';
 import { aggregateThreadStats, statsOfTrace, type ThreadStats, type TurnStatsRow } from './turn-stats.js';
 import { askedText } from './util.js';
 import { MessageEdits } from './message-edits.js';
-import { addWorktree, firstBranchSlug, isPlaceholderBranch, pickAvailableBranch, removeWorktree, renameWorktreeBranch as renameGitWorktreeBranch, countChanges, findCheckout, initRepository, samePath, worktreeLeftovers, type Checkout, type Worktree } from './worktrees.js';
+import { addWorktree, classifyWorkCategory, inferWorkCategory, firstWorkSlug, isPlaceholderBranch, pickAvailableBranch, removeWorktree, renameWorktreeBranch as renameGitWorktreeBranch, countChanges, findCheckout, initRepository, samePath, worktreeDirectoryLeaf, worktreeLeftovers, worktreeRepoMain, WORK_CATEGORIES, type Checkout, type Worktree, type WorkCategory } from './worktrees.js';
 import { isProbeSession } from './local-sessions.js';
 
 type SessionContext = Pick<ThreadRecord, 'id' | 'agent' | 'cwd' | 'permissionMode' | 'workMode' | 'model' | 'effort' | 'speed'> & { agentSessionId?: string | null; title?: string };
@@ -86,6 +86,10 @@ const WORKTREE_REFUSALS = {
   not_git: 'the directory is not in a git repository with a commit to start a worktree from',
   outside_workdirs: 'the repository is outside the allowed workdirs, so a worktree in it would be too',
 } as const;
+
+/** Scratch purposes that get their own directory below the hub scratch root. */
+export type ScratchCategory = 'ask' | 'tool' | 'general' | WorkCategory;
+const SCRATCH_CATEGORIES = new Set<string>(['ask', 'tool', 'general', ...WORK_CATEGORIES]);
 
 /** The placeholder title carries no task meaning and must not become a branch name. */
 function meaningfulTitle(title: unknown): string | undefined {
@@ -961,15 +965,23 @@ export class ThreadManager {
         const plan = await this.worktreePlan(thread, lightweight);
         if (!plan.checkout) throw new HttpError(400, WORKTREE_REFUSALS[plan.reason]);
         const shortId = copyId.slice(0, 8);
-        const preferred = firstBranchSlug(
+        const naming = {
+          branchName: opts.branchName,
+          forkTag: rawTag,
+          title: meaningfulTitle(opts.title),
+          firstMessage: opts.firstMessage,
+          text: meaningfulTitle(thread.title),
+        };
+        const category = classifyWorkCategory(naming);
+        const slug = firstWorkSlug(
           opts.branchName,
           rawTag,
           meaningfulTitle(opts.title),
           opts.firstMessage,
           meaningfulTitle(thread.title),
         );
-        const branch = await pickAvailableBranch(plan.checkout.main, preferred, shortId);
-        const tree = await addWorktree(plan.checkout, shortId, { branch }).catch((err) => {
+        const branch = await pickAvailableBranch(plan.checkout.main, slug, shortId, category);
+        const tree = await addWorktree(plan.checkout, worktreeDirectoryLeaf(slug, copyId), { branch, category }).catch((err) => {
           throw new HttpError(500, `could not add a git worktree: ${err instanceof Error ? err.message : err}`);
         });
         added = { main: plan.checkout.main, tree };
@@ -1687,7 +1699,7 @@ export class ThreadManager {
       thread = this.view(this.getThread(pooled.id));
     } else {
       thread = await this.createThread({
-        agent, cwd: '', scratch: true, title: opts.title ?? 'Calli', model: requestedModel,
+        agent, cwd: '', scratch: true, scratchCategory: 'ask', title: opts.title ?? 'Calli', model: requestedModel,
         permissionMode,
       });
       await this.updateThread(thread.id, { archived: true });
@@ -1742,7 +1754,7 @@ export class ThreadManager {
       // one question does not leave a resident process behind.
       await this.dropSession(thread.id, 'background_question_done');
       if (this.store.getThread(thread.id)) this.store.updateThread(thread.id, { agentSessionId: null });
-      if (this.dirs.scratchRoot && thread.cwd.startsWith(this.dirs.scratchRoot + sep)) rmSync(thread.cwd, { recursive: true, force: true });
+      if (this.dirs.scratchRoot && thread.cwd.startsWith(this.dirs.scratchRoot + sep)) this.removeScratchDirectory(thread.cwd);
     }
   }
 
@@ -1808,9 +1820,10 @@ export class ThreadManager {
   async renameWorktreeBranchFromText(id: string, text: string): Promise<string | null> {
     const thread = this.store.getThread(id);
     const tree = thread?.worktree;
-    if (!tree || !isPlaceholderBranch(tree.branch) || !firstBranchSlug(text)) return null;
-    const main = dirname(dirname(tree.root));
-    const next = await renameGitWorktreeBranch(main, tree.root, tree.branch, text);
+    if (!tree || !isPlaceholderBranch(tree.branch) || !firstWorkSlug(text)) return null;
+    const main = worktreeRepoMain(tree.root);
+    if (!main) return null;
+    const next = await renameGitWorktreeBranch(main, tree.root, tree.branch, text, { hints: [thread.title] });
     if (!next || next === tree.branch) return next;
     const records = [...this.store.listThreads(), ...this.store.listThreads({ archived: true })];
     for (const current of records) {
@@ -2654,8 +2667,9 @@ export class ThreadManager {
       if (others.some((t) => t.id !== id && t.worktree && samePath(t.worktree.root, tree.root))) {
         throw new HttpError(409, 'another thread still runs in this worktree', { code: 'worktree_shared' });
       }
-      // `<repository>/.worktrees/<name>`: the repository is two levels up.
-      const main = dirname(dirname(tree.root));
+      // Both `.worktrees/<name>` and `.worktrees/<category>/<name>` point back to the repository.
+      const main = worktreeRepoMain(tree.root);
+      if (!main) throw new HttpError(400, 'cannot locate the repository for this worktree');
       const left = await worktreeLeftovers(main, tree);
       if ((left.changes > 0 || left.commits > 0) && !opts.force) {
         throw new HttpError(409, 'the worktree holds work that exists nowhere else', { code: 'worktree_dirty', ...left });
@@ -3025,25 +3039,52 @@ export class ThreadManager {
     if (!adapter.prewarm) return { id: null };
     const settings = await this.draftSessionSettings(input);
     const threadId = randomUUID();
-    const cwd = input.scratch === true ? this.scratchDirectory(threadId) : resolve(input.cwd);
+    const cwd = input.scratch === true ? this.scratchDirectory(threadId, { category: 'general' }) : resolve(input.cwd);
     this.checkThreadDirectory(cwd);
     const context = { id: threadId, agent: input.agent, cwd, ...settings };
     const entry = this.warmups.start({ threadId, cwd, adapter, key: this.draftSessionKey({ ...input, cwd, ...settings }) },
       signal => adapter.start(this.sessionOptions(context, signal)), () => {
         this.borrowing?.forgetEnvironment(threadId);
         this.personal.forgetEnvironment(threadId);
-        if (input.scratch) rmSync(cwd, { recursive: true, force: true });
+        if (input.scratch) this.removeScratchDirectory(cwd);
       });
     return { id: entry.id };
   }
 
   cancelWarmDraft(id: string): Promise<void> { return this.warmups.remove(id); }
 
-  private scratchDirectory(id: string): string {
+  /**
+   * Creates `<scratchRoot>/<category>/YYYY-MM-DD-<slug>-<4id>`. Without an ASCII slug the leaf is
+   * `YYYY-MM-DD-<8id>`. A forced purpose (ask/tool) wins; ordinary threads use a category inferred
+   * from their title and fall back to `general`.
+   */
+  private scratchDirectory(id: string, opts: ScratchCategory | { category?: string; title?: string; firstMessage?: string; scheduled?: boolean } = {}): string {
     if (!this.dirs.scratchRoot) throw new HttpError(400, 'this hub has no scratch area for threads outside a project');
-    const cwd = join(this.dirs.scratchRoot, `${new Date().toISOString().slice(0, 10)}-${id.slice(0, 8)}`);
+    const options = typeof opts === 'string' ? { category: opts } : opts;
+    const inferred = inferWorkCategory({ title: options.title, firstMessage: options.firstMessage, scheduled: options.scheduled === true });
+    const requested = options.category && SCRATCH_CATEGORIES.has(options.category) ? options.category : null;
+    const category = requested ?? inferred ?? 'general';
+    const title = options.title && !/^(?:New thread|Calli)$/i.test(options.title.trim()) ? options.title : undefined;
+    const slug = firstWorkSlug(title, options.firstMessage);
+    const date = new Date().toISOString().slice(0, 10);
+    const leaf = slug ? `${date}-${slug}-${id.slice(0, 4)}` : `${date}-${id.slice(0, 8)}`;
+    const cwd = join(this.dirs.scratchRoot, category, leaf);
     mkdirSync(cwd, { recursive: true });
     return cwd;
+  }
+
+  /** Removes a scratch leaf and its now-empty category directory, keeping the scratch root. */
+  private removeScratchDirectory(cwd: string): void {
+    const root = this.dirs.scratchRoot;
+    if (!root || !cwd.startsWith(root + sep)) return;
+    rmSync(cwd, { recursive: true, force: true });
+    const categoryDir = dirname(cwd);
+    if (dirname(categoryDir) !== root || categoryDir === root) return;
+    try {
+      rmdirSync(categoryDir);
+    } catch {
+      // Missing or non-empty: another scratch thread still lives there.
+    }
   }
 
   private checkThreadDirectory(cwd: string): void {
@@ -3082,6 +3123,8 @@ export class ThreadManager {
     firstMessage?: string;
     /** In no project: the thread gets a fresh folder of its own in the hub's scratch area; `cwd` is ignored. */
     scratch?: boolean;
+    /** Scratch purpose: ask/tool for internal threads; otherwise inferred from the title or general. */
+    scratchCategory?: ScratchCategory;
     /** The scheduled task that starts this thread, if any: shown as its badge. */
     schedule?: { id: string; name: string } | null;
     /** A fresh conversation where this thread works: its exact directory, sharing its worktree. */
@@ -3102,7 +3145,15 @@ export class ThreadManager {
       inheritedWorktree ??= beside.worktree ?? null;
     }
     let id: string = randomUUID();
-    let cwd = input.scratch === true ? this.scratchDirectory(id) : resolve(input.cwd);
+    const title = (input.title ?? '').trim() || 'New thread';
+    let cwd = input.scratch === true
+      ? this.scratchDirectory(id, {
+        category: input.scratchCategory,
+        title,
+        firstMessage: input.firstMessage,
+        scheduled: Boolean(input.schedule),
+      })
+      : resolve(input.cwd);
     this.checkThreadDirectory(cwd);
     if (input.sectionId !== undefined && input.sectionId !== null && !this.store.getSection(input.sectionId)) {
       throw new HttpError(400, 'section not found');
@@ -3111,27 +3162,40 @@ export class ThreadManager {
     const warm = !input.worktree && !handover && !inheritedWorktree && !input.schedule
       ? this.warmups.take(input.warmupId, this.draftSessionKey({ ...input, cwd, permissionMode, workMode, model, effort, speed }), adapter) : null;
     if (warm) {
-      if (input.scratch) rmSync(cwd, { recursive: true, force: true });
+      if (input.scratch) this.removeScratchDirectory(cwd);
       id = warm.threadId;
       cwd = warm.cwd;
     }
-    const title = (input.title ?? '').trim() || 'New thread';
     // A new thread has no conversation to move, so any agent can start in a worktree.
     let added: { main: string; tree: Worktree; cwd: string } | null = null;
     if (input.worktree === true) {
-      const plan = await this.checkoutFor(cwd);
-      if (!plan.checkout) throw new HttpError(400, WORKTREE_REFUSALS[plan.reason]);
-      const shortId = id.slice(0, 8);
-      const preferred = firstBranchSlug(input.branchName, input.forkTag, meaningfulTitle(title), input.firstMessage);
-      const branch = await pickAvailableBranch(plan.checkout.main, preferred, shortId);
-      const tree = await addWorktree(plan.checkout, shortId, { branch }).catch((err) => {
-        throw new HttpError(500, `could not add a git worktree: ${err instanceof Error ? err.message : err}`);
-      });
-      added = { main: plan.checkout.main, tree, cwd: plan.checkout.prefix ? join(tree.root, plan.checkout.prefix) : tree.root };
-      // `.worktrees` could be a link to somewhere else; where it really is still has to be allowed.
-      if (!isWithinWorkdirs(added.cwd, this.workdirs)) {
-        await removeWorktree(added.main, tree).catch(() => undefined);
-        throw new HttpError(400, WORKTREE_REFUSALS.outside_workdirs);
+      try {
+        const plan = await this.checkoutFor(cwd);
+        if (!plan.checkout) throw new HttpError(400, WORKTREE_REFUSALS[plan.reason]);
+        const shortId = id.slice(0, 8);
+        const naming = {
+          branchName: input.branchName,
+          forkTag: input.forkTag,
+          title: meaningfulTitle(title),
+          firstMessage: input.firstMessage,
+          schedule: input.schedule,
+        };
+        const category = classifyWorkCategory(naming);
+        const slug = firstWorkSlug(input.branchName, input.forkTag, meaningfulTitle(title), input.firstMessage);
+        const branch = await pickAvailableBranch(plan.checkout.main, slug, shortId, category);
+        const dirName = worktreeDirectoryLeaf(slug, id);
+        const tree = await addWorktree(plan.checkout, dirName, { branch, category }).catch((err) => {
+          throw new HttpError(500, `could not add a git worktree: ${err instanceof Error ? err.message : err}`);
+        });
+        added = { main: plan.checkout.main, tree, cwd: plan.checkout.prefix ? join(tree.root, plan.checkout.prefix) : tree.root };
+        // `.worktrees` could be a link to somewhere else; where it really is still has to be allowed.
+        if (!isWithinWorkdirs(added.cwd, this.workdirs)) {
+          await removeWorktree(added.main, tree).catch(() => undefined);
+          throw new HttpError(400, WORKTREE_REFUSALS.outside_workdirs);
+        }
+      } catch (err) {
+        if (input.scratch) this.removeScratchDirectory(cwd);
+        throw err;
       }
     }
     let resolvedForkGroup: string | null = null;
@@ -3170,7 +3234,7 @@ export class ThreadManager {
         this.store.setTitleBy(id, 'default');
       }
     } catch (err) {
-      if (warm) { await warm.dispose(); if (input.scratch) rmSync(cwd, { recursive: true, force: true }); }
+      if (warm) { await warm.dispose(); if (input.scratch) this.removeScratchDirectory(cwd); }
       if (added) await removeWorktree(added.main, added.tree).catch(() => undefined);
       throw err;
     }
@@ -3621,7 +3685,7 @@ export class ThreadManager {
     // fork whose log was copied. Once renamed the check is a cheap branch-name comparison; pure
     // Chinese text returns before any git command. Never delays the turn.
     const spokenText = askedText(displayText);
-    const upgradeFromMessage = thread.worktree && isPlaceholderBranch(thread.worktree.branch) && firstBranchSlug(spokenText)
+    const upgradeFromMessage = thread.worktree && isPlaceholderBranch(thread.worktree.branch) && firstWorkSlug(spokenText)
       ? spokenText
       : null;
     let firstMessageText: string | null = upgradeFromMessage;

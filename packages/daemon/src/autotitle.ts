@@ -5,7 +5,7 @@ import type { ExtensionHost } from './extension-host.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 import { askedText } from './util.js';
-import { firstBranchSlug, slugifyBranchName } from './worktrees.js';
+import { firstWorkSlug } from './worktrees.js';
 
 /**
  * The daemon side of the built-in 自动取名 extension: once a new thread's first turn ends, the agent
@@ -74,13 +74,15 @@ export function cleanTitle(answer: string): string {
   return graphemes.slice(0, MAX_TITLE).join('').trim();
 }
 
-/** Asks for an English branch slug only when the localized title produced none. */
+/** Asks for a categorized English branch name only when the localized title produced no slug. */
 export function branchNamingPrompt(title: string, question: string): string {
   const excerpt = question.length > 800 ? `${[...question].slice(0, 800).join('')}…` : question;
   return [
-    'Generate a short English git branch slug for this coding task.',
-    'Use 2 to 5 lowercase English words in kebab-case, for example fix-echo-bridge.',
-    'Output only the slug, one line, with no explanation and no tools.',
+    'Generate a short English git branch slug for this coding task as a categorized branch name.',
+    'Use exactly one of these categories: feat, fix, refactor, perf, test, docs, chore, automation.',
+    'Output <category>/<kebab-slug>, with 2 to 5 lowercase English words after the category.',
+    'Examples: fix/patrol-card-width, feat/feishu-persona-card, automation/daily-radar.',
+    'Output only the branch name, one line, with no explanation and no tools.',
     '',
     `Thread title: ${title}`,
     `First message: ${excerpt}`,
@@ -298,15 +300,15 @@ export class AutoTitle implements DaemonExtension {
   ): Promise<void> {
     try {
       if (!this.manager.worktreeBranchNeedsName(threadId)) return;
-      if (firstBranchSlug(title)) {
+      if (firstWorkSlug(title)) {
         await this.manager.renameWorktreeBranchFromText(threadId, title);
         return;
       }
       const reply = await this.manager.askOnce(settings.agent!, branchNamingPrompt(title, question), {
         model: settings.model, title: `${this.manifest.name.zh} · branch · ${threadId.slice(0, 8)}`, timeoutMs: 60_000,
       });
-      const slug = slugifyBranchName(reply.split('\n').map(line => line.trim()).find(Boolean) ?? '');
-      if (slug) await this.manager.renameWorktreeBranchFromText(threadId, slug);
+      const branch = reply.split('\n').map(line => line.trim()).find(Boolean) ?? '';
+      if (firstWorkSlug(branch)) await this.manager.renameWorktreeBranchFromText(threadId, branch);
     } catch {
       // Keep the short-id branch; a later manual rename can retry.
     }

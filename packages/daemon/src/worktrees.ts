@@ -1,6 +1,29 @@
 import { execFile } from 'node:child_process';
-import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmdirSync } from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import {
+  explicitWorkCategory,
+  firstWorkSlug,
+  inferWorkCategory,
+  isWorkCategory,
+  slugifyBranchName,
+  WORK_CATEGORIES,
+  type WorkCategory,
+} from './naming.js';
+
+export {
+  classifyWorkCategory,
+  explicitWorkCategory,
+  firstBranchSlug,
+  firstWorkSlug,
+  formatAutomationTitle,
+  inferWorkCategory,
+  isWorkCategory,
+  slugifyBranchName,
+  WORK_CATEGORIES,
+} from './naming.js';
+export type { WorkCategory } from './naming.js';
+export { MAX_BRANCH_SLUG } from './naming.js';
 
 /**
  * Git worktrees for forked threads: the copy of a conversation gets a checkout of its own, on a
@@ -16,61 +39,52 @@ export const WORKTREES_DIR = '.worktrees';
 const MAX_UNTRACKED_FILES = 5000;
 const MAX_UNTRACKED_BYTES = 500 * 1024 * 1024;
 
-/** Longest semantic part of an automatically named branch. */
-export const MAX_BRANCH_SLUG = 40;
-
-/**
- * Turns a title, tag or task text into the ASCII kebab-case part of a branch name. Text with no
- * ASCII letters or digits (for example a Chinese title) yields an empty string so the caller can
- * keep the short-id placeholder until an English name is available.
- */
-export function slugifyBranchName(text: string): string {
-  let value = String(text ?? '').normalize('NFKD');
-  // Decorative labels carry no meaning for the branch: "# 任务卡 1:", "[调研]", "Re:".
-  for (let i = 0; i < 3; i++) {
-    const next = value
-      .replace(/^\s*calli\//i, '')
-      .replace(/^\s*#\s*(?:任务卡|task(?:\s+card)?)\s*\d+\s*[:：\-–—]?\s*/i, '')
-      .replace(/^\s*\[[^\]]{1,30}\]\s*/, '')
-      .replace(/^\s*(?:re|fw|fwd)\s*:\s*/i, '');
-    if (next === value) break;
-    value = next;
-  }
-  value = value
-    .replace(/[̀-ͯ]/g, '')
-    .replace(/&/g, ' and ')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .toLowerCase();
-  let slug = value.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-  if (slug.length > MAX_BRANCH_SLUG) {
-    slug = slug.slice(0, MAX_BRANCH_SLUG);
-    const lastWord = slug.lastIndexOf('-');
-    if (lastWord >= 32) slug = slug.slice(0, lastWord);
-    slug = slug.replace(/-+$/g, '');
-  }
-  // The character whitelist already excludes these; keep the ref-format rules explicit.
-  if (!slug || slug === '.' || slug === '..' || slug.includes('..') || slug.includes('@{') || slug.endsWith('.lock')) return '';
-  return slug;
-}
-
-/** The first candidate that contains an ASCII slug, so a Chinese tag does not hide an English task. */
-export function firstBranchSlug(...candidates: unknown[]): string {
-  for (const candidate of candidates) {
-    if (typeof candidate !== 'string') continue;
-    const slug = slugifyBranchName(candidate);
-    if (slug) return slug;
-  }
-  return '';
-}
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /** Whether a branch is still the automatically generated short-id placeholder. */
-export function isPlaceholderBranch(branch: string, prefix = 'calli'): boolean {
-  return new RegExp(`^${escapeRegExp(prefix)}/[0-9a-f]{8}(?:-\\d+)?$`).test(branch);
+export function isPlaceholderBranch(branch: string, prefix?: string): boolean {
+  const id = '[0-9a-f]{8}(?:-\\d+)?';
+  if (new RegExp(`^calli/${id}$`).test(branch)) return true;
+  if (new RegExp(`^(?:${WORK_CATEGORIES.join('|')})/${id}$`).test(branch)) return true;
+  return Boolean(prefix && prefix !== 'calli' && new RegExp(`^${escapeRegExp(prefix)}/${id}$`).test(branch));
+}
+
+/** The category of a new-style `<category>/...` branch, or null for a historical one. */
+export function workBranchCategory(branch: string): WorkCategory | null {
+  const slash = branch.indexOf('/');
+  return slash > 0 && isWorkCategory(branch.slice(0, slash)) ? branch.slice(0, slash) as WorkCategory : null;
+}
+
+/**
+ * The repository a `.worktrees` checkout belongs to. Both the historical flat layout
+ * `.worktrees/<name>` and the categorized layout `.worktrees/<category>/<name>` resolve to the
+ * directory before the `.worktrees` segment. Returns null when the path has no such segment.
+ */
+export function worktreeRepoMain(root: string): string | null {
+  const parts = resolve(root).split(sep);
+  const marker = parts.lastIndexOf(WORKTREES_DIR);
+  if (marker <= 0 || marker >= parts.length - 1) return null;
+  return parts.slice(0, marker).join(sep) || sep;
+}
+
+/** A regular thread's directory leaf: `<slug>-<4id>`, or `<8id>` without an ASCII slug. */
+export function worktreeDirectoryLeaf(slug: string, threadId: string): string {
+  const id = threadId.slice(0, 8);
+  return slug ? `${slug}-${id.slice(0, 4)}` : id;
+}
+
+/** Removes an empty `.worktrees/<category>` directory after its last checkout is gone. */
+export function cleanupEmptyWorktreeCategory(main: string, root: string): void {
+  const worktreesRoot = join(main, WORKTREES_DIR);
+  const categoryDir = dirname(root);
+  if (dirname(categoryDir) !== worktreesRoot || categoryDir === worktreesRoot) return;
+  try {
+    rmdirSync(categoryDir);
+  } catch {
+    // Missing or non-empty: another checkout of the same category is still there.
+  }
 }
 
 async function localBranchExists(main: string, branch: string): Promise<boolean> {
@@ -113,30 +127,49 @@ export async function pickAvailableBranch(main: string, preferred: string, fallb
   }
 }
 
+export interface RenameBranchOptions {
+  /** Force the branch prefix, for callers that still use the historical `calli` namespace. */
+  prefix?: string;
+  /** Category to use when the text has no keyword and the old branch has none either. */
+  category?: WorkCategory;
+  /** Additional naming text, such as the current thread title, used for category heuristics. */
+  hints?: unknown[];
+}
+
 /**
  * Renames an untouched placeholder branch in place. The directory never moves. Returns the new
  * branch, or null when the branch is not an automatic placeholder, HEAD has moved, or it already
- * has an upstream/remote copy.
+ * has an upstream/remote copy. An explicit `<category>/slug` in the desired text wins; a bare slug
+ * keeps the old placeholder's category when it has no category signal of its own.
  */
 export async function renameWorktreeBranch(
   main: string,
   root: string,
   oldBranch: string,
   desiredSlug: string,
-  prefix = 'calli',
+  options: string | RenameBranchOptions = {},
 ): Promise<string | null> {
+  const opts = typeof options === 'string' ? { prefix: options } : options;
   if (!existsSync(root) || !lstatSync(root).isDirectory()) return null;
-  if (!isPlaceholderBranch(oldBranch, prefix)) return null;
+  if (!isPlaceholderBranch(oldBranch, opts.prefix)) return null;
   const head = await git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD']).then((s) => s.trim(), () => '');
   if (head !== oldBranch) return null;
   const hasUpstream = await git(root, ['rev-parse', '--abbrev-ref', `${oldBranch}@{u}`]).then(() => true, () => false);
   if (hasUpstream) return null;
   if (await remoteBranchExists(main, oldBranch)) return null;
-  const slug = slugifyBranchName(desiredSlug);
+  const slug = firstWorkSlug(desiredSlug);
   if (!slug) return null;
+  const inferred = inferWorkCategory(desiredSlug, ...(opts.hints ?? []));
+  const category = explicitWorkCategory(desiredSlug)
+    ?? (inferred && inferred !== 'chore' ? inferred : null)
+    ?? opts.category
+    ?? workBranchCategory(oldBranch)
+    ?? 'chore';
+  const prefix = opts.prefix ?? category;
   const base = `${prefix}/${slug}`;
   if (base === oldBranch) return oldBranch;
-  const next = await pickAvailableBranch(main, slug, oldBranch.slice(prefix.length + 1), prefix);
+  const shortId = oldBranch.split('/').pop() || 'thread';
+  const next = await pickAvailableBranch(main, slug, shortId, prefix);
   try {
     await git(root, ['branch', '-m', oldBranch, next]);
     return next;
@@ -256,23 +289,31 @@ async function carryChanges(from: string, to: string): Promise<void> {
 }
 
 /**
- * Adds a worktree at `.worktrees/<dirName>` on a new branch, at the commit `from` is on, with
- * whatever is not committed there brought along. The directory name and branch name are
- * independent: callers pick a semantic branch while the directory stays the stable short id.
+ * Adds a worktree at `.worktrees/[<category>/]<dirName>` on a new branch, at the commit `from`
+ * is on, with whatever is not committed there brought along. The directory and branch names are
+ * independent: callers pick a semantic branch while the directory keeps the thread id suffix.
  * On any failure nothing is left behind.
  */
 export async function addWorktree(
   from: Checkout,
   dirName: string,
-  opts: { branch?: string; prefix?: string } = {},
+  opts: { branch?: string; prefix?: string; category?: WorkCategory } = {},
 ): Promise<Worktree> {
-  const prefix = opts.prefix ?? 'calli';
+  const prefix = opts.category ?? opts.prefix ?? 'calli';
   const branch = opts.branch ?? `${prefix}/${dirName}`;
   if (branch.startsWith('-')) throw new Error(`invalid branch name: ${branch}`);
-  const tree: Worktree = { root: join(from.main, WORKTREES_DIR, dirName), branch };
+  const relative = opts.category ? join(opts.category, dirName) : dirName;
+  const tree: Worktree = { root: join(from.main, WORKTREES_DIR, relative), branch };
   if (existsSync(tree.root)) throw new Error(`${tree.root} already exists`);
   await ignoreWorktreesDir(from.main);
-  await git(from.top, ['worktree', 'add', '--quiet', '-b', tree.branch, tree.root, 'HEAD']);
+  const parent = dirname(tree.root);
+  mkdirSync(parent, { recursive: true });
+  try {
+    await git(from.top, ['worktree', 'add', '--quiet', '-b', tree.branch, tree.root, 'HEAD']);
+  } catch (err) {
+    cleanupEmptyWorktreeCategory(from.main, tree.root);
+    throw err;
+  }
   try {
     await carryChanges(from.top, tree.root);
   } catch (err) {
@@ -297,6 +338,7 @@ export async function removeWorktree(main: string, tree: Worktree): Promise<void
   if (existsSync(tree.root)) await git(main, ['worktree', 'remove', '--force', tree.root]);
   else await git(main, ['worktree', 'prune']);
   await git(main, ['branch', '-D', tree.branch]).catch(() => undefined);
+  cleanupEmptyWorktreeCategory(main, tree.root);
 }
 
 /** True when two paths are the same directory, however they are spelled. */

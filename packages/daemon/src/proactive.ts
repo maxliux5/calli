@@ -18,6 +18,9 @@ import { urgencyOf, type Store, type ThreadRecord, type TodoRecord } from './sto
 import type { ThreadManager } from './threads.js';
 import { todoStages } from './todo-stage.js';
 import { isWithinWorkdirs } from './workdirs.js';
+import { formatAutomationTitle } from './naming.js';
+
+export { formatAutomationTitle } from './naming.js';
 
 export type ProactiveMode = 'off' | 'observe' | 'auto';
 const MODES: ProactiveMode[] = ['off', 'observe', 'auto'];
@@ -812,7 +815,7 @@ export class ProactiveService {
       let thread: ReturnType<ThreadManager['threadView']>;
       if (sandbox) {
         thread = await this.manager.createThread({ agent: settings.agent!, cwd: sandbox.root,
-          title: todo.text, permissionMode: adapter.capabilities.defaultPermissionMode, ...(settings.model ? { model: settings.model } : {}) });
+          title: formatAutomationTitle(todo.text), permissionMode: adapter.capabilities.defaultPermissionMode, ...(settings.model ? { model: settings.model } : {}) });
         const createdId = thread.id;
         releaseEmpty = async () => {
           if (!this.store.listEventsOfType(createdId, 'turn.started').length) await this.manager.deleteThread(createdId).catch(() => undefined);

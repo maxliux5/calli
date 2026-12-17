@@ -282,7 +282,7 @@ export class BorrowingService {
 
   private async launch(id: string, text: string): Promise<void> {
     let job = this.store.toolJobs.get(id)!;
-    const thread = await this.manager.createThread({ agent: job.agent, cwd: '', scratch: true,
+    const thread = await this.manager.createThread({ agent: job.agent, cwd: '', scratch: true, scratchCategory: 'tool',
       permissionMode: this.tool(job.tool).spec.permissionMode, title: `${job.tool} · ${job.id.slice(0, 8)}` });
     job = this.store.toolJobs.get(id)!;
     job.threadId = thread.id;

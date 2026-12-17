@@ -13,7 +13,7 @@ import { personalFixture } from './personal.mjs';
 import { coordinationFixture } from './coordination.mjs';
 import { contextReaderFixture } from './context-reader.mjs';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import { recordSession } from './fake-session-store.mjs';
 import { execFileSync } from 'node:child_process';
@@ -327,9 +327,13 @@ rl.on('line', async (line) => {
         if (at && (at.version !== 1 || !HIST_MESSAGE_IDS.includes(at.messageId))) {
           return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: `Fork point message ${at.messageId} was not found` } });
         }
-        // Asked for from a worktree, the copy is one that runs there; its id says so.
-        const cwd = String(msg.params.cwd ?? '');
-        const into = basename(dirname(cwd)) === '.worktrees' ? `-in-${basename(cwd)}` : '';
+        // Asked for from a worktree, the copy is one that runs there; its id says so. The root is
+        // `.worktrees/<name>` for old checkouts and `.worktrees/<category>/<name>` for new ones.
+        const parts = String(msg.params.cwd ?? '').split(/[\\/]/);
+        const marker = parts.lastIndexOf('.worktrees');
+        const below = marker >= 0 ? parts.slice(marker + 1).filter(Boolean) : [];
+        const worktreeName = below.length === 1 ? below[0] : below.length === 2 ? below[1] : '';
+        const into = worktreeName ? `-in-${worktreeName}` : '';
         return out({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `${msg.params.sessionId}-fork${at ? `-at-${at.messageId}` : ''}${into}` } });
       }
     case 'session/load': {
