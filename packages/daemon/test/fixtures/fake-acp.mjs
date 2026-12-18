@@ -502,6 +502,25 @@ rl.on('line', async (line) => {
         }, 100);
         return;
       }
+      // Multi-step uncosted background loop (as on dsh/agy): pauses between thinking and tools
+      // exceed the short reply-settle window and must remain a single background turn.
+      if (text === 'background-multistep-uncosted') {
+        out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        backgroundWork = setTimeout(() => {
+          update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'dsh thinking' } });
+          backgroundWork = setTimeout(() => {
+            update({ sessionUpdate: 'tool_call', toolCallId: 'dsh-bg-1', title: 'Run check', kind: 'execute', status: 'in_progress', rawInput: { command: 'echo ok' } });
+            backgroundWork = setTimeout(() => {
+              update({ sessionUpdate: 'tool_call_update', toolCallId: 'dsh-bg-1', status: 'completed', rawOutput: 'ok' });
+              backgroundWork = setTimeout(() => {
+                update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'dsh background complete' } });
+                update({ sessionUpdate: 'usage_update', used: 1000, size: 200000 });
+              }, 100);
+            }, 20);
+          }, 100);
+        }, 20);
+        return;
+      }
       if (text === 'speed?') {
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `speed:${currentSpeed}` } });
         if (process.env.FAKE_ACP_SPEED_REVOKED) { currentSpeed = 'off'; update({ sessionUpdate: 'config_option_update', configOptions: sessionInfo().configOptions }); }

@@ -264,6 +264,42 @@ test('DshAcpAdapter: cancel resolves a slow prompt as cancelled', async () => {
   await session.close();
 });
 
+test('DshAcpAdapter: multi-step uncosted background work stays in one turn across thinking/tool pauses', async () => {
+  const adapter = new DshAcpAdapter([process.execPath, fakeAcp], {
+    FAKE_ACP_FLAVOR: 'dsh',
+    CALLI_ACP_BACKGROUND_IDLE_MS: '50',
+    CALLI_ACP_BACKGROUND_WORK_IDLE_MS: '400',
+  });
+  const session = await adapter.start({ cwd: here });
+  const started: string[] = [];
+  const finished: Array<{ id: string; stopReason: string }> = [];
+  const bgEvents: EmittedEvent[] = [];
+  session.setSessionHooks?.({
+    turnStarted: (id) => {
+      started.push(id);
+      return { emit: (e) => bgEvents.push(e), requestApproval: async () => ({ optionId: 'allow-once' }) };
+    },
+    turnFinished: (id, res) => { finished.push({ id, stopReason: res.stopReason }); },
+  });
+  try {
+    const { hooks } = collectingHooks();
+    const res = await session.prompt(turn('background-multistep-uncosted'), hooks);
+    assert.equal(res.stopReason, 'end_turn');
+    const deadline = Date.now() + 2000;
+    while (finished.length < 1) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for dsh background turn');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(started.length, 1);
+    assert.equal(finished[0].stopReason, 'end_turn');
+    assert.ok(bgEvents.some((e) => e.type === 'reasoning.delta' && e.data.text === 'dsh thinking'));
+    assert.ok(bgEvents.some((e) => e.type === 'tool.end' && e.data.status === 'completed'));
+    assert.ok(bgEvents.some((e) => e.type === 'message.delta' && e.data.text === 'dsh background complete'));
+  } finally {
+    await session.close();
+  }
+});
+
 test('PiRpcAdapter: prompt streams events and settles', async (t) => {
   const adapter = new PiRpcAdapter([process.execPath, fakePi]);
   assert.equal(await adapter.available(), true);

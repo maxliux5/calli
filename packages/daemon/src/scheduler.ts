@@ -506,7 +506,9 @@ export class Scheduler {
     const name = this.name(input.name, prompt);
     const timezone = this.timezone(input.timezone);
     const catchUp = input.catchUp === true;
-    const mode = input.mode === 'same' ? 'same' : input.mode === 'new' ? 'new' : undefined;
+    // New schedules default to a fixed thread: the first run creates the session and later runs append to it.
+    const requestedMode = input.mode === undefined || input.mode === null ? 'same' : input.mode;
+    const mode = requestedMode === 'same' ? 'same' : requestedMode === 'new' ? 'new' : undefined;
     if (!mode) throw new HttpError(400, "mode must be 'new' or 'same'");
     const thread = this.boundThread(input.threadId, mode);
     const record: ScheduleRecord = {

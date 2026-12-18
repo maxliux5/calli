@@ -333,7 +333,7 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
   const [timezone, setTimezone] = useState(schedule?.timezone ?? '');
   const [tzError, setTzError] = useState(false);
   const [catchUp, setCatchUp] = useState(schedule?.catchUp ?? false);
-  const [mode, setMode] = useState<'new' | 'same'>(schedule?.mode ?? 'new');
+  const [mode, setMode] = useState<'new' | 'same'>(schedule?.mode ?? 'same');
   const [boundThread, setBoundThread] = useState<PickThread | null>(null);
   const [permission, setPermission] = useState(schedule?.permissionMode ?? '');
   const [runs, setRuns] = useState<ScheduleRun[] | null>(null);

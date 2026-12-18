@@ -36,7 +36,7 @@
 | cwd | 工作目录，必须在 workdirs 白名单 |
 | prompt | 触发时发送的提示词 |
 | cron | 标准 5 字段表达式（分 时 日 月 周），预设由前端生成 |
-| mode | `new`（每次新线程）或 `same`（固定线程继续） |
+| mode | `new`（每次新线程）或 `same`（固定线程继续）；创建时省略默认 `same`，首次触发自建线程 |
 | threadId | `same` 模式绑定的线程；`new` 模式为空。第一次触发时自动创建并记下 |
 | permissionMode | 权限档位，默认 `default`；无人值守任务选 `bypassPermissions`。建线程时带上 |
 | enabled | 启用开关，默认开 |
