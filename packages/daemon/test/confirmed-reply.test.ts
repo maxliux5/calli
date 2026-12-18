@@ -222,27 +222,82 @@ test('5. shell metacharacters and newlines travel as JSON stdin to a real execFi
   const h = await setup({ realLocal: true });
   try {
     const inputPath = join(h.dir, 'stdin.json');
+    const envPath = join(h.dir, 'executor-env.json');
     const marker = join(h.dir, 'injected');
     const script = join(h.dir, 'read-stdin.mjs');
     writeFileSync(script, `import { readFileSync, writeFileSync } from 'node:fs';
       const input = readFileSync(0, 'utf8');
       writeFileSync(process.argv[2], input);
+      writeFileSync(process.argv[3], JSON.stringify({
+        calliToken: process.env.CALLI_TOKEN ?? null,
+        rahToken: process.env.RAH_TOKEN ?? null,
+        calliSecret: process.env.CALLI_SECRET ?? null,
+        hasPath: Boolean(process.env.PATH),
+        hasHome: Boolean(process.env.HOME),
+      }));
       process.stdout.write(JSON.stringify({ ok: true, messageId: 'sent-stdin' }));`);
     h.push.putConfirmedReplySettings({
       ...h.service.settings(), enabled: true,
-      command: `${process.execPath} ${script} ${inputPath}`,
+      command: `${process.execPath} ${script} ${inputPath} ${envPath}`,
     });
     const malicious = `第一行\n\`touch ${marker}\` $(touch ${marker}); echo unsafe\n\`$(printf unsafe)\``;
     const row = h.create(malicious);
     const claimed = h.service.claim(row.draft_id, APP, row.text_hash)!;
-    const result = await h.service.execute(claimed);
+    const secretNames = ['CALLI_TOKEN', 'RAH_TOKEN', 'CALLI_SECRET'] as const;
+    const previous = new Map(secretNames.map(name => [name, process.env[name]]));
+    for (const name of secretNames) process.env[name] = `must-not-pass-${name}`;
+    let result;
+    try { result = await h.service.execute(claimed); }
+    finally {
+      for (const name of secretNames) {
+        const value = previous.get(name);
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
     assert.equal(result.status, 'sent');
+    const executorEnv = JSON.parse(readFileSync(envPath, 'utf8'));
+    assert.deepEqual(
+      { token: executorEnv.calliToken, rah: executorEnv.rahToken, secret: executorEnv.calliSecret },
+      { token: null, rah: null, secret: null },
+    );
+    assert.equal(executorEnv.hasPath, true);
+    assert.equal(executorEnv.hasHome, true);
     const payload = JSON.parse(readFileSync(inputPath, 'utf8'));
     assert.equal(payload.text, malicious);
     assert.equal(payload.chatId, SOURCE.chatId);
     assert.equal(payload.replyToMessageId, SOURCE.replyToMessageId);
     assert.equal(payload.threadId, SOURCE.sourceThreadId);
     assert.equal(existsSync(marker), false);
+  } finally { await h.close(); }
+});
+
+test('5b. MAXBUFFER after a possible send is uncertain and locked; a second click cannot rerun it', async () => {
+  const h = await setup({ realLocal: true });
+  try {
+    const startsPath = join(h.dir, 'executor-starts.txt');
+    const script = join(h.dir, 'max-buffer.mjs');
+    writeFileSync(script, `import { writeFileSync } from 'node:fs';
+      writeFileSync(process.argv[2], 'start\\n', { flag: 'a' });
+      process.stdout.write(JSON.stringify({ ok: true, messageId: 'sent-before-maxbuffer' }));
+      process.stdout.write('x'.repeat(1024 * 1024 + 4096));
+      setTimeout(() => undefined, 50);`);
+    h.push.putConfirmedReplySettings({
+      ...h.service.settings(), enabled: true,
+      command: `${process.execPath} ${script} ${startsPath}`,
+    });
+    const row = h.create('maxbuffer must never become retryable');
+    await h.click(row);
+    await h.push.flushConfirmedReplies();
+    const first = h.row(row.draft_id);
+    assert.equal(first.status, 'uncertain');
+    assert.equal(first.error_code, 'process_error');
+
+    await h.click(first);
+    await h.push.flushConfirmedReplies();
+    assert.equal(h.row(row.draft_id).status, 'uncertain');
+    assert.equal(readFileSync(startsPath, 'utf8').trim().split('\n').length, 1);
+    assert.equal(h.botReplies, 0);
   } finally { await h.close(); }
 });
 
@@ -290,22 +345,25 @@ test('6. offline and explicit pre-send refusal fail without Bot fallback; the sa
   } finally { await h.close(); }
 });
 
-test('7. timeout and non-JSON output become uncertain and subsequent clicks never execute again', async () => {
+test('7. timeout, non-JSON and contradictory ok/sent output become uncertain and lock', async () => {
   const h = await setup();
   try {
-    for (const mode of ['timeout', 'non_json'] as const) {
+    for (const mode of ['timeout', 'non_json', 'contradictory'] as const) {
       const row = h.create(`uncertain-${mode}`);
       let calls = 0;
       h.setExecutor(async () => {
         calls++;
-        return mode === 'timeout'
-          ? { stdout: Buffer.alloc(0), stderr: '', code: 1, timedOut: true }
-          : { stdout: Buffer.from('not json at all'), stderr: '/private/path and credentials', code: 0 };
+        if (mode === 'timeout') return { stdout: Buffer.alloc(0), stderr: '', code: 1, timedOut: true };
+        if (mode === 'contradictory') {
+          return { stdout: Buffer.from(JSON.stringify({ ok: true, sent: false, code: 'refused' })), stderr: '', code: 0 };
+        }
+        return { stdout: Buffer.from('not json at all'), stderr: '/private/path and credentials', code: 0 };
       });
       await h.click(row);
       await h.push.flushConfirmedReplies();
       assert.equal(h.row(row.draft_id).status, 'uncertain');
-      assert.equal(h.row(row.draft_id).error_code, mode === 'timeout' ? 'timeout' : 'non_json');
+      assert.equal(h.row(row.draft_id).error_code,
+        mode === 'timeout' ? 'timeout' : mode === 'non_json' ? 'non_json' : 'invalid_response');
       await h.click(h.row(row.draft_id));
       await h.push.flushConfirmedReplies();
       assert.equal(calls, 1);

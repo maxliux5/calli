@@ -16,7 +16,7 @@ import {
 export type ConfirmedReplyExecutor = 'local' | 'remote';
 export type ConfirmedReplyStatus = 'pending' | 'sending' | 'sent' | 'uncertain' | 'failed' | 'cancelled';
 export type ConfirmedReplyFailureCode = 'offline' | 'not_logged_in' | 'refused' | 'invalid_target';
-export type ConfirmedReplyErrorCode = ConfirmedReplyFailureCode | 'timeout' | 'non_json' | 'invalid_response' | 'connection_lost' | 'interrupted';
+export type ConfirmedReplyErrorCode = ConfirmedReplyFailureCode | 'timeout' | 'non_json' | 'invalid_response' | 'connection_lost' | 'interrupted' | 'process_error';
 
 export interface ConfirmedReplySettings {
   enabled: boolean;
@@ -91,8 +91,14 @@ const DRAFT_TTL_MS = 24 * 60 * 60_000;
 const ALLOWED_FAILURE_CODES = new Set<ConfirmedReplyFailureCode>(['offline', 'not_logged_in', 'refused', 'invalid_target']);
 const ALLOWED_ERROR_CODES = new Set<ConfirmedReplyErrorCode>([
   ...ALLOWED_FAILURE_CODES,
-  'timeout', 'non_json', 'invalid_response', 'connection_lost', 'interrupted',
+  'timeout', 'non_json', 'invalid_response', 'connection_lost', 'interrupted', 'process_error',
 ]);
+const SPAWN_NOT_STARTED_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'EISDIR', 'ENOEXEC', 'E2BIG']);
+const EXECUTOR_ENV_KEYS = [
+  'PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TMP', 'TEMP', 'TZ',
+  'USER', 'LOGNAME', 'SHELL', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
+  'SystemRoot', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'WINDIR',
+];
 const VALID_ID = /^[\w:-]{1,200}$/;
 const VALID_HOST = /^[\w.-]{1,64}$/;
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
@@ -209,6 +215,15 @@ function parseLocalCommand(command: string): { file: string; args: string[] } {
   return { file: argv[0]!, args: argv.slice(1) };
 }
 
+function executorEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of EXECUTOR_ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
 function runLocal(command: string, input: string, timeoutMs: number): Promise<ExecutorRun> {
   return new Promise(resolve => {
     let parsed: { file: string; args: string[] };
@@ -220,6 +235,7 @@ function runLocal(command: string, input: string, timeoutMs: number): Promise<Ex
       maxBuffer: 1024 * 1024,
       windowsHide: true,
       encoding: 'utf8',
+      env: executorEnvironment(),
     }, (error, stdout, stderr) => {
       if (settled) return;
       settled = true;
@@ -447,9 +463,17 @@ export class ConfirmedReplyService {
         return { status: 'uncertain', code: 'timeout' };
       }
       if (run.spawnError) {
-        const failure: ConfirmedReplyFailureCode = run.spawnError === 'invalid_target' ? 'invalid_target' : 'offline';
-        this.markFailed(row.draft_id, row.app_id, failure);
-        return { status: 'failed', code: failure };
+        const definitelyNotStarted = run.spawnError === 'invalid_target'
+          || (SPAWN_NOT_STARTED_CODES.has(run.spawnError) && run.stdout.length === 0 && run.stderr.length === 0);
+        if (definitelyNotStarted) {
+          const failure: ConfirmedReplyFailureCode = run.spawnError === 'invalid_target' ? 'invalid_target' : 'offline';
+          this.markFailed(row.draft_id, row.app_id, failure);
+          return { status: 'failed', code: failure };
+        }
+        // MAXBUFFER, IPC/socket errors and unknown process errors can happen after the sender
+        // acted. Only a whitelisted exec failure with no output proves that nothing was sent.
+        this.markUncertain(row.draft_id, row.app_id, 'process_error');
+        return { status: 'uncertain', code: 'process_error' };
       }
       let output: unknown;
       try { output = JSON.parse(run.stdout.toString('utf8').trim()); }
@@ -458,7 +482,7 @@ export class ConfirmedReplyService {
         return { status: 'uncertain', code: 'non_json' };
       }
       const result = object(output);
-      if (run.code === 0 && result.ok === true) {
+      if (run.code === 0 && result.ok === true && result.sent !== false) {
         const messageId = typeof result.messageId === 'string' && VALID_ID.test(result.messageId) ? result.messageId : null;
         this.markSent(row.draft_id, row.app_id, messageId);
         return { status: 'sent', messageId };
