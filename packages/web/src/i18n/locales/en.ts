@@ -1206,6 +1206,10 @@ export const en: Messages = {
   'quota.board.used': (percent: number) => `${percent}% used`,
   'quota.board.busy': 'Model busy',
   'quota.board.failed': 'Refresh failed',
+  'quota.pace.over': 'Fast',
+  'quota.pace.on': 'On pace',
+  'quota.pace.under': 'Room',
+  'quota.pace.value': (state: string) => `Usage pace: ${state}`,
 
   // Conversation timeline
   'timeline.error.failedTitle': 'Turn failed',
@@ -2414,6 +2418,11 @@ export const en: Messages = {
   'sidebar.noMatch': 'No thread title or directory matches.',
   'sidebar.emptyPhone': 'No threads yet. Tap “New thread” to start one.',
   'sidebar.empty': 'No threads yet. Type a first message on the right to create one.',
+  'sidebar.focus': 'Focus',
+  'sidebar.focusOn': 'Show only conversations that need me',
+  'sidebar.focusOff': 'Leave focus and show all conversations',
+  'sidebar.focusEmpty': 'All caught up',
+  'sidebar.focusShowAll': 'Show all',
   'sidebar.loading': 'Reading threads…',
   'sidebar.merged.label': 'Threads on every machine',
   'sidebar.merged.loading': (host: string) => `Reading ${host}…`,

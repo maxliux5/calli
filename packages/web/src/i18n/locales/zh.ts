@@ -1207,6 +1207,10 @@ export const zh = {
   'quota.board.used': (percent: number) => `已用 ${percent}%`,
   'quota.board.busy': '模型繁忙',
   'quota.board.failed': '刷新失败',
+  'quota.pace.over': '偏快',
+  'quota.pace.on': '正常',
+  'quota.pace.under': '富余',
+  'quota.pace.value': (state: string) => `消耗速率：${state}`,
 
   // Conversation timeline
   'timeline.error.failedTitle': '本轮出错',
@@ -2413,6 +2417,11 @@ export const zh = {
   'sidebar.noMatch': '没有标题或目录匹配的线程。',
   'sidebar.emptyPhone': '还没有线程。点“新线程”开始第一个。',
   'sidebar.empty': '还没有线程。在右边输入第一条消息就会创建。',
+  'sidebar.focus': '专注',
+  'sidebar.focusOn': '只看需我处理的会话',
+  'sidebar.focusOff': '退出专注，显示全部会话',
+  'sidebar.focusEmpty': '都处理完了',
+  'sidebar.focusShowAll': '返回全部',
   'sidebar.loading': '正在读取线程…',
   'sidebar.merged.label': '所有机器的线程',
   'sidebar.merged.loading': (host: string) => `正在读取 ${host}…`,

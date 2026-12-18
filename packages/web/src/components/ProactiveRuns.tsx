@@ -6,7 +6,6 @@ import { diffTotals, fileName, proactiveMatters, replaceRun, runControls } from 
 import { signalSourceUrl } from '../signals';
 import { Dialog, DialogSurface } from './Dialog';
 import { IconChevron, IconFile, IconSparkle } from './icons';
-import './decision-brief.css';
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 

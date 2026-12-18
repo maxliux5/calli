@@ -1,0 +1,23 @@
+/* Routine approval/question waits are work, not failures: neutral typography and a small amber
+   mark. Red stays with real errors and the queue's explicit redline requests. */
+.sidebar .thread-note.waiting {
+  color: var(--muted);
+}
+
+.chat-ask .chat-ask-kind.personal-warning {
+  color: var(--muted);
+}
+
+.chat-ask .chat-ask-kind.personal-warning::before {
+  content: '';
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--warn);
+}
+
+/* Load/action failures in an ask tray are actual errors. */
+.chat-ask .chat-ask-error {
+  color: var(--danger);
+}

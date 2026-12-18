@@ -131,14 +131,15 @@ export function PendingDecisionBar({ api, excludeThreadId, onOpenThread, onChang
       return <>
         {allow.map((option, index) => <button key={option.optionId} type="button" className={`pdecision-act${index === 0 ? ' primary' : ''}`} disabled={disabled}
           onClick={() => void act(item, () => api.decide(item.requestId, { optionId: option.optionId }))}>{option.name}</button>)}
-        {reject && <button type="button" className="pdecision-act" disabled={disabled}
+        {reject && <button type="button" className="pdecision-act quiet" disabled={disabled}
           onClick={() => void act(item, () => api.decide(item.requestId, { optionId: reject.optionId }))}>{reject.name}</button>}
       </>;
     }
     const question = questionOptions(item);
     if (question) {
-      return question.options.slice(0, 3).map((option, index) => <button key={option.value} type="button"
-        className={`pdecision-act${option.recommended || index === 0 ? ' primary' : ''}`} disabled={disabled}
+      const primaryValue = question.options.find(option => option.recommended)?.value ?? question.options[0]?.value;
+      return question.options.slice(0, 3).map(option => <button key={option.value} type="button"
+        className={`pdecision-act${option.value === primaryValue ? ' primary' : ''}`} disabled={disabled}
         onClick={() => void act(item, () => api.answerInput(item.requestId, { answers: { [question.id]: [option.value] } }))}>
         {option.label}
       </button>);

@@ -87,15 +87,16 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 7px 10px;
-  border: 1px solid var(--border);
+  padding: 6px 9px;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  background: var(--surface-2);
+  background: transparent;
 }
 
 .decision-brief-option.recommended {
-  border-color: var(--border-strong);
-  background: var(--surface);
+  border-color: var(--border);
+  background: var(--surface-2);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--warn) 48%, var(--border-strong));
 }
 
 .decision-brief-option-head {
@@ -110,6 +111,18 @@
   min-height: 30px;
   padding: 0 12px;
   font-size: 12px;
+}
+
+/* One solid action per brief: the recommendation. Other choices read as text buttons. */
+.decision-brief-option-head button.ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.decision-brief-option-head button.ghost:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
 }
 
 .decision-brief-option-detail {

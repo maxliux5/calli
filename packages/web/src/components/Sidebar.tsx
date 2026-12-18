@@ -6,7 +6,7 @@ import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, partitionWorkspaceStrip, projectDir, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, withExternalSessions, type ForkSubchatItem, type HostSource, type WorkspaceFilterItem } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, focusChildThreads, focusRootIds, focusThreadTree, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, partitionWorkspaceStrip, projectDir, resolveWorkspaceRows, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadNeedsFocus, withExternalSessions, type ForkSubchatItem, type HostSource, type WorkspaceFilterItem } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
@@ -15,7 +15,7 @@ import { Popover } from './Popover';
 import { PetBustImage, type PetBust } from './Pet';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
-import { AgentMark, IconAgents, IconBell, IconCheck, IconCheckCircle, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer } from './icons';
+import { AgentMark, IconAgents, IconBell, IconCheck, IconCheckCircle, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, IconTarget } from './icons';
 import { t } from '../i18n';
 import './fork-subchat.css';
 import './done-fold.css';
@@ -160,8 +160,8 @@ export function Sidebar({
   storagePrefix = 'calli.sidebar',
   showEmptySections = true,
   threads,
-  members,
-  forks,
+  members: allMembers,
+  forks: allForks,
   onForkSubchat,
   onToggleDone,
   sections,
@@ -326,6 +326,8 @@ export function Sidebar({
   const [collapsed, toggle] = useStoredSet(`${storagePrefix}.collapsed`);
   // The other way to read the list: by what is going on, not by where a thread is filed. Like Codex's activity view.
   const [byActivity, setByActivity] = useStoredFlag(`${storagePrefix}.activity`);
+  // Focus hides quiet threads; searching always searches the whole list, whatever the saved switch says.
+  const [focusOnly, setFocusOnly] = useStoredFlag(`${storagePrefix}.focus`);
   // Finished work opens as a floating glass drawer anchored above the bottom pill — starts closed
   // on arrival so it never obscures the list, and closes on Escape or outside click.
   const [doneOpen, setDoneOpen] = useState(false);
@@ -359,11 +361,37 @@ export function Sidebar({
   // This machine's sessions that are not threads yet mix into the list by their time; every
   // machine's own list (the merged view) shows threads only.
   const [workspace, setWorkspace] = useState<string | null>(null);
-  const withExternal = merged ? threads : withExternalSessions(threads, external);
+  const focusing = focusOnly && !query;
+  const focusNow = Date.now();
+  const focusIds = focusing ? focusRootIds(threads, { members: allMembers, forks: allForks }, focusNow) : null;
+  const focusedThreads = focusIds ? threads.filter((thread) => focusIds.has(thread.id)) : threads;
+  // Drawers inherit the same filter, so a kept parent never reveals a list of quiet children.
+  const members = (() => {
+    if (!focusing) return allMembers;
+    const next = new Map<string, Thread[]>();
+    for (const [id, list] of allMembers ?? []) {
+      const kept = focusChildThreads(list, focusNow);
+      if (kept.length) next.set(id, kept);
+    }
+    return next;
+  })();
+  const forks = (() => {
+    if (!focusing) return allForks;
+    const next = new Map<string, ForkSubchatItem[]>();
+    for (const [id, list] of allForks ?? []) {
+      const kept = list.filter((item) => threadNeedsFocus(item.thread, focusNow));
+      if (kept.length) next.set(id, kept);
+    }
+    return next;
+  })();
+  const allWithExternal = merged ? threads : withExternalSessions(threads, external);
+  const withExternal = merged ? focusedThreads : withExternalSessions(focusedThreads, focusing ? [] : external);
   // Extract distinct project workspaces for single-row quick filtering with a "+N" overflow menu.
+  // This list always starts from the full set: focus filters rows inside the picked project, never
+  // removes the project itself and silently jumps back to All.
   const workspaces: WorkspaceFilterItem[] = (() => {
     const map = new Map<string, WorkspaceFilterItem>();
-    for (const thread of withExternal) {
+    for (const thread of allWithExternal) {
       if (thread.doneAt || thread.scratch || thread.archivedAt) continue;
       const dir = projectDir(thread);
       const key = dir.real;
@@ -379,7 +407,8 @@ export function Sidebar({
     }
     return [...map.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
   })();
-  const activeWorkspace = workspace && workspaces.some((w) => w.key === workspace) ? workspace : null;
+  const workspaceView = resolveWorkspaceRows(allWithExternal, withExternal, workspace, search);
+  const activeWorkspace = workspaceView.active;
   const wsStripRef = useRef<HTMLDivElement>(null);
   const wsMeasureRef = useRef<HTMLDivElement>(null);
   const [wsQuery, setWsQuery] = useState('');
@@ -426,19 +455,24 @@ export function Sidebar({
     gap: 2,
     fallbackSlots: compact ? 3 : 2,
   });
-  const visibleExternal = activeWorkspace && !search.trim()
-    ? withExternal.filter((t) => t.doneAt || (!t.scratch && projectDir(t).real === activeWorkspace))
-    : withExternal;
+  const visibleExternal = workspaceView.rows;
   const model = buildSidebar(visibleExternal, sections, search);
-  const mergedModel = merged ? buildMerged(merged, search, new Date(), selectedId) : null;
+  const focusedMerged = focusing && merged ? merged.map((source) => ({ ...source, threads: focusThreadTree(source.threads, focusNow) })) : merged;
+  const mergedModel = focusedMerged ? buildMerged(focusedMerged, search, new Date(), selectedId) : null;
   const activity = byActivity && !mergedModel ? buildActivity(visibleExternal, search, new Date(), selectedId, { forks, members }) : null;
   // Out of their project groups, rows say where they are and what was asked last.
   const flat = byActivity || Boolean(mergedModel);
   // The machine on screen being down hides its list, unless every machine is listed.
   const down = hostDown && !mergedModel;
-  const wanted = sidebarAttentionCount(threads, selectedId, { forks, members });
-  const mergedForksByHost = merged ? new Map(merged.map((s) => [s.hostId, forkGroupsByRoot(s.threads)])) : null;
-  const mergedMembersByHost = merged ? new Map(merged.map((s) => [s.hostId, teamMembersByRoot(s.threads)])) : null;
+  const wanted = sidebarAttentionCount(threads, selectedId, { members: allMembers, forks: allForks });
+  const mergedForksByHost = focusedMerged ? new Map(focusedMerged.map((s) => [s.hostId, forkGroupsByRoot(s.threads)])) : null;
+  const mergedMembersByHost = focusedMerged ? new Map(focusedMerged.map((s) => [s.hostId, teamMembersByRoot(s.threads)])) : null;
+  const focusHasRows = mergedModel ? (merged ?? []).some((source) => source.threads.length > 0) : allWithExternal.length > 0;
+  const focusEmpty = focusing
+    && focusHasRows
+    && !loading
+    && !(merged ?? []).some((source) => source.state === 'loading')
+    && (mergedModel ? mergedModel.groups.length === 0 : visibleExternal.length === 0);
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
 
@@ -837,6 +871,19 @@ export function Sidebar({
     </p>
   );
 
+  const showAllThreads = () => {
+    setFocusOnly(false);
+    setWorkspace(null);
+  };
+  const focusEmptyState = (
+    <div className="sidebar-focus-empty">
+      <span className="sidebar-focus-empty-title"><IconCheckCircle size={16} />{t('sidebar.focusEmpty')}</span>
+      <button type="button" className="ghost sidebar-focus-reset" onClick={showAllThreads}>
+        {t('sidebar.focusShowAll')}
+      </button>
+    </div>
+  );
+
   const clock = (at: string | null) => {
     if (!at) return null;
     const d = new Date(at);
@@ -855,7 +902,8 @@ export function Sidebar({
           {t('sidebar.merged.loading', n.label)}
         </p>
       ))}
-      {mergedModel.count === 0 && !mergedModel.notes.some((n) => n.state === 'loading') && (unavailableOf.size ? [...unavailableOf].map(([id, message]) => <p key={id ?? ''} className="group-empty">{message}</p>) : empty)}
+      {focusEmpty && focusEmptyState}
+      {!focusEmpty && mergedModel.count === 0 && !mergedModel.notes.some((n) => n.state === 'loading') && (unavailableOf.size ? [...unavailableOf].map(([id, message]) => <p key={id ?? ''} className="group-empty">{message}</p>) : empty)}
       {mergedModel.groups.map((g) => (
         <section key={g.key} className="thread-group" aria-label={g.label}>
           <div className="group-label">{g.label}</div>
@@ -873,6 +921,10 @@ export function Sidebar({
           ))}
         </section>
       ))}
+    </nav>
+  ) : focusEmpty ? (
+    <nav className="thread-groups" aria-label={t('sidebar.threads')}>
+      {focusEmptyState}
     </nav>
   ) : activity ? (
     <nav className="thread-groups activity" aria-label={t('sidebar.threadsByActivity')}>
@@ -1037,6 +1089,16 @@ export function Sidebar({
             <span className="brand"><img className="brand-icon" src={brandIcon} alt="" width="32" height="32" /><span>{t('app.name')}</span></span>
             <span className="sidebar-top-actions">
               {!inTitlebar && hideButton}
+              <button
+                type="button"
+                className={`round-btn activity-btn sidebar-focus-btn${focusOnly ? ' on' : ''}`}
+                aria-label={t('sidebar.focus')}
+                aria-pressed={focusOnly}
+                title={focusOnly ? t('sidebar.focusOff') : t('sidebar.focusOn')}
+                onClick={() => setFocusOnly(!focusOnly)}
+              >
+                <IconTarget size={compact ? 19 : 15} />
+              </button>
               <button
                 className={`round-btn activity-btn${byActivity ? ' on' : ''}`}
                 aria-label={t('sidebar.byActivity')}

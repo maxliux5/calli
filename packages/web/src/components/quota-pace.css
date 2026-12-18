@@ -1,0 +1,35 @@
+/* Detail-only usage pace. The small label sits beside the used percentage; the warn dot and
+   derived ink keep "over" readable without painting the whole meter amber. */
+.quota-pace {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 18px;
+  margin-left: 6px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.quota-pace::before {
+  content: '';
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--muted);
+}
+
+.quota-pace.over {
+  border-color: color-mix(in srgb, var(--warn) 28%, var(--border));
+  /* --warn alone is below 4.5:1 on a light surface; mixing toward the theme text keeps AA. */
+  color: color-mix(in srgb, var(--warn) 72%, var(--text));
+}
+
+.quota-pace.over::before {
+  background: var(--warn);
+}

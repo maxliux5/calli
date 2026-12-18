@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, partitionWorkspaceStrip, defaultSidebarWidth, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, withExternalSessions, type HostSource, type WorkspaceFilterItem } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, focusChildThreads, focusRootIds, focusThreadTree, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, partitionWorkspaceStrip, defaultSidebarWidth, resolveWorkspaceRows, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadNeedsFocus, withExternalSessions, type HostSource, type WorkspaceFilterItem } from '../src/sidebar.js';
 import { threadMark } from '../src/notices.js';
 
 let clock = 0;
@@ -590,4 +590,61 @@ test('supervised child branches stay muted in sidebarAttentionCount and activity
   const peeked = sliceParallelBranches(forks.get(quietRoot.id)!, [], null, true);
   assert.deepEqual(peeked.forks.map((f) => f.thread.id), ['sup-waiting']);
   assert.equal(peeked.hiddenCount, 1);
+});
+
+test('focus keeps waiting, error, unread and pinned threads, and hides quiet, snoozed and done ones', () => {
+  const now = Date.parse('2026-12-17T12:00:00Z');
+  const future = new Date(now + 3_600_000).toISOString();
+  const rows = [
+    thread('quiet'),
+    thread('waiting', { waiting: true, waitingReason: 'approval' }),
+    thread('question', { waiting: true, waitingReason: 'question' }),
+    thread('plan', { waiting: true, waitingReason: 'plan' }),
+    thread('error', { status: 'error' }),
+    thread('unread', { unread: true }),
+    thread('pinned', { pinned: true }),
+    thread('snoozed-wait', { waiting: true, snoozedUntil: future }),
+    thread('done-unread', { doneAt: '2026-12-17T11:00:00Z', unread: true, pinned: true }),
+    thread('archived-error', { status: 'error', archivedAt: '2026-12-17T11:00:00Z' }),
+  ];
+  assert.deepEqual(ids(rows.filter((row) => threadNeedsFocus(row, now))), ['waiting', 'question', 'plan', 'error', 'unread', 'pinned']);
+  const kept = focusRootIds(rows, {}, now);
+  assert.deepEqual([...kept], ['waiting', 'question', 'plan', 'error', 'unread', 'pinned']);
+});
+
+test('focus keeps a quiet parent for an attention-worthy branch and filters the drawer to that branch', () => {
+  const now = Date.parse('2026-12-17T12:00:00Z');
+  const parent = thread('parent');
+  const quietChild = thread('child-quiet', { forkGroup: parent.id, forkedFrom: parent.id });
+  const waitingChild = thread('child-waiting', { forkGroup: parent.id, forkedFrom: parent.id, waiting: true });
+  const members = new Map([[parent.id, [quietChild, waitingChild]]]);
+  const roots = [parent];
+  assert.deepEqual([...focusRootIds(roots, { members }, now)], ['parent']);
+  assert.deepEqual(ids(focusChildThreads(members.get(parent.id), now)), ['child-waiting']);
+
+  // The merged view starts from every host row, so it must retain the same parent/child tree.
+  const tree = focusThreadTree([parent, quietChild, waitingChild], now);
+  assert.deepEqual(ids(tree), ['parent', 'child-waiting']);
+  const quietOnly = focusThreadTree([parent, quietChild], now);
+  assert.deepEqual(quietOnly, []);
+});
+
+test('focus stays inside the selected workspace when that project has no attention rows', () => {
+  const alpha = thread('alpha-quiet', { cwd: '/work/alpha-probe', cwdReal: '/work/alpha-probe' });
+  const beta = thread('beta-pinned', { cwd: '/work/beta-probe', cwdReal: '/work/beta-probe', pinned: true });
+  const all = [alpha, beta];
+  const focused = all.filter((row) => focusRootIds(all).has(row.id));
+  assert.deepEqual(ids(focused), ['beta-pinned']);
+
+  // The project strip resolves against `all`, while the rows come from `focused`.
+  const insideAlpha = resolveWorkspaceRows(all, focused, '/work/alpha-probe', '');
+  assert.equal(insideAlpha.active, '/work/alpha-probe', 'alpha remains selected instead of resetting to All');
+  assert.deepEqual(ids(insideAlpha.rows), [], 'no beta row leaks into alpha focus empty state');
+
+  const exitFocus = resolveWorkspaceRows(all, all, '/work/alpha-probe', '');
+  assert.equal(exitFocus.active, '/work/alpha-probe');
+  assert.deepEqual(ids(exitFocus.rows), ['alpha-quiet'], 'leaving focus restores alpha without switching projects');
+
+  const allProjects = resolveWorkspaceRows(all, focused, null, '');
+  assert.deepEqual(ids(allProjects.rows), ['beta-pinned'], 'beta appears only when All projects is explicitly selected');
 });

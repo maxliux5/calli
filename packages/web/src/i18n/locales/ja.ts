@@ -1204,6 +1204,10 @@ export const ja: Messages = {
   'quota.board.used': (percent: number) => `${percent}% 使用済み`,
   'quota.board.busy': 'モデル混雑',
   'quota.board.failed': '更新に失敗',
+  'quota.pace.over': '速い',
+  'quota.pace.on': '通常',
+  'quota.pace.under': '余裕',
+  'quota.pace.value': (state: string) => `消費ペース：${state}`,
 
   // Conversation timeline
   'timeline.error.failedTitle': 'ターンエラー',
@@ -2410,6 +2414,11 @@ export const ja: Messages = {
   'sidebar.noMatch': 'タイトルまたはディレクトリが一致するスレッドはありません。',
   'sidebar.emptyPhone': 'スレッドはまだありません。「新しいスレッド」をタップして始めましょう。',
   'sidebar.empty': 'スレッドはまだありません。右側で最初のメッセージを入力すると作成されます。',
+  'sidebar.focus': '集中',
+  'sidebar.focusOn': '対応が必要なスレッドだけ表示',
+  'sidebar.focusOff': '集中表示をやめてすべて表示',
+  'sidebar.focusEmpty': 'すべて対応済みです',
+  'sidebar.focusShowAll': 'すべて表示',
   'sidebar.loading': 'スレッドを読み込み中…',
   'sidebar.merged.label': 'すべてのマシンのスレッド',
   'sidebar.merged.loading': (host: string) => `${host} を読み込み中…`,

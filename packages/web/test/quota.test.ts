@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { PlanQuota, QuotaWindow } from '../src/api.js';
-import { balanceEmpty, formatReset, periodName, quotaColumns, quotaGroups, quotaLeft, quotaLevel, quotaRows, quotaSlots, shortReset } from '../src/quota.js';
+import { balanceEmpty, formatReset, periodName, quotaColumns, quotaGroups, quotaLeft, quotaLevel, quotaPace, quotaRows, quotaSlots, quotaWindowMs, shortReset } from '../src/quota.js';
 
 const win = (over: Partial<QuotaWindow> = {}): QuotaWindow => ({ label: '5H', usedPercent: 0, ...over });
 
@@ -30,6 +30,39 @@ test('quota previews retain both periods and distinguish missing windows from ze
 
 test('quotaLevel splits at half and at nearly full', () => {
   assert.deepEqual([0, 49, 50, 79, 80, 100].map(quotaLevel), ['ok', 'ok', 'warn', 'warn', 'danger', 'danger']);
+});
+
+test('quotaPace infers only known window lengths and compares use with elapsed time', () => {
+  assert.equal(quotaWindowMs('5H'), 5 * 3_600_000);
+  assert.equal(quotaWindowMs('7d'), 7 * 86_400_000);
+  assert.equal(quotaWindowMs('45m'), 45 * 60_000);
+  assert.equal(quotaWindowMs('1w'), 7 * 86_400_000);
+  assert.equal(quotaWindowMs('Pro'), null);
+  assert.equal(quotaWindowMs('0H'), null);
+
+  const now = Date.parse('2026-12-17T12:00:00Z');
+  const resetsAt = new Date(now + 2.5 * 3_600_000).toISOString();
+  const pace = (usedPercent: number, over: Partial<QuotaWindow> = {}) => quotaPace(win({ usedPercent, resetsAt, ...over }), now);
+  assert.equal(pace(60)?.state, 'over', '10 points ahead of even progress');
+  assert.equal(pace(40)?.state, 'under', '10 points behind');
+  assert.equal(pace(55)?.state, 'on', 'exactly five points ahead is still normal');
+  assert.equal(pace(45)?.state, 'on', 'exactly five points behind is still normal');
+  assert.equal(pace(56)?.state, 'over');
+  assert.equal(pace(44)?.state, 'under');
+});
+
+test('quotaPace hides in the first 5%, without reset or known length, and outside the window', () => {
+  const now = Date.parse('2026-12-17T12:00:00Z');
+  const resetsAt = (msFromNow: number) => new Date(now + msFromNow).toISOString();
+  const atElapsed = (elapsedMs: number, usedPercent = 80, label = '5H') =>
+    quotaPace(win({ label, usedPercent, resetsAt: resetsAt(5 * 3_600_000 - elapsedMs) }), now);
+  assert.equal(atElapsed(5 * 60_000 - 1), null, 'before the first 5%');
+  assert.equal(atElapsed(15 * 60_000)?.state, 'over', 'at the 5% boundary');
+  assert.equal(quotaPace(win({ usedPercent: 80 }), now), null);
+  assert.equal(quotaPace(win({ usedPercent: 80, resetsAt: 'not a date' }), now), null);
+  assert.equal(atElapsed(2 * 3_600_000, 80, 'Pro'), null);
+  assert.equal(atElapsed(-1, 80), null, 'reset is already due');
+  assert.equal(atElapsed(5 * 3_600_000 + 1, 80), null, 'reset is farther away than the window length');
 });
 
 test('formatReset is short today and names the day later', () => {

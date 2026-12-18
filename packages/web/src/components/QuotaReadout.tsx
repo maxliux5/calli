@@ -1,21 +1,29 @@
 import type { QuotaBalance, QuotaWindow } from '../api';
 import { formatDateTime, t } from '../i18n';
-import { balanceEmpty, formatReset, periodName, quotaGroups, quotaLeft, quotaSlots } from '../quota';
+import { balanceEmpty, formatReset, periodName, quotaGroups, quotaLeft, quotaPace, quotaSlots } from '../quota';
 import type { QuotaReading } from '../quota-reading';
 import { IconChevron } from './icons';
+
+const PACE_LABEL_KEYS = { over: 'quota.pace.over', on: 'quota.pace.on', under: 'quota.pace.under' } as const;
 
 export const quotaWindowName = (window: QuotaWindow) => [window.scope, periodName(window.label)].filter(Boolean).join(' · ');
 export const quotaStale = (reading: QuotaReading) => Boolean(reading.failedAt || reading.quota && Date.now() - Date.parse(reading.quota.checkedAt) > 60_000);
 
 export function QuotaMeter({ window, stale = false, detail = false, compact = false, summary = false }: { window: QuotaWindow; stale?: boolean; detail?: boolean; compact?: boolean; summary?: boolean }) {
   const remaining = quotaLeft(window);
+  // Pace is a detail-only reading: a stale percentage says nothing about the current rate.
+  const pace = detail && !stale ? quotaPace(window) : null;
+  const paceLabel = pace ? t(PACE_LABEL_KEYS[pace.state]) : '';
   return <div className={`quota-meter${stale ? ' stale' : remaining === 0 ? ' exhausted' : remaining <= 20 ? ' low' : ''}`}
     role="meter" aria-label={quotaWindowName(window)} aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining}
     aria-valuetext={`${stale ? `${t('quota.cachedReading')} · ` : ''}${t('quota.remaining', remaining)}`}>
     <div className="quota-meter-label"><span>{compact ? periodName(window.label) : quotaWindowName(window)}</span><strong className="quota-percent">{stale && !compact && <small>{t('quota.cachedReading')} · </small>}{compact ? t('quota.percent', remaining) : t('quota.remaining', remaining)}</strong></div>
     <div className="quota-meter-track" aria-hidden="true"><div style={{ width: `${remaining}%` }} /></div>
     {!summary && <span className="quota-meter-reset">{formatReset(window) || t('quota.resetUnknown')}</span>}
-    {detail && <span className="quota-meter-used">{t('quota.board.used', window.usedPercent)}</span>}
+    {detail && <span className="quota-meter-used">
+      <span>{t('quota.board.used', window.usedPercent)}</span>
+      {pace && <span className={`quota-pace ${pace.state}`} aria-label={t('quota.pace.value', paceLabel)}>{paceLabel}</span>}
+    </span>}
     {!summary && window.loadPercent !== undefined && (detail || window.loadPercent >= 100) && <span className={`quota-load${window.loadPercent >= 100 ? ' high' : ''}`}>{t('quota.load', window.loadPercent)}</span>}
   </div>;
 }

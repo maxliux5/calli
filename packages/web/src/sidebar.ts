@@ -237,6 +237,18 @@ const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDat
  * nothing. The sidebar, its dots and the summaries extensions read all go by this, so a thread is
  * in the same state everywhere. The thread on screen is being read right now: it is never unread.
  */
+/** Whether focus mode should show a row: a pin stays, otherwise only a current error, unread
+ *  result or live wait. Snoozed and finished conversations stay quiet until their time comes. */
+export function threadNeedsFocus(
+  t: Pick<Thread, 'waiting' | 'status' | 'unread' | 'pinned' | 'snoozedUntil' | 'doneAt' | 'archivedAt'>,
+  now = Date.now(),
+): boolean {
+  if (t.doneAt || t.archivedAt) return false;
+  if (t.pinned) return true;
+  if (t.snoozedUntil && Date.parse(t.snoozedUntil) > now) return false;
+  return t.waiting || t.status === 'error' || t.unread;
+}
+
 export function threadAttention(t: Pick<Thread, 'id' | 'waiting' | 'waitingReason' | 'unread' | 'status' | 'snoozedUntil'>, selectedId: string | null, now = Date.now()): Attention | null {
   // Snoozed, the thread asked not to be heard from until its time comes: no dot, no count, no board block.
   if (t.snoozedUntil && Date.parse(t.snoozedUntil) > now) return null;
@@ -536,6 +548,43 @@ export function ownRows(threads: Thread[]): Thread[] {
   });
 }
 
+/** Nested branches belong to their topic: a quiet parent stays while a member or fork needs a word. */
+export interface FocusChildren {
+  members?: ReadonlyMap<string, readonly Thread[]>;
+  forks?: ReadonlyMap<string, readonly ForkSubchatItem[]>;
+}
+
+/** Root rows to keep in focus mode, including a parent kept solely by an attention-worthy child. */
+export function focusRootIds(roots: readonly Thread[], children: FocusChildren = {}, now = Date.now()): Set<string> {
+  const ids = new Set<string>();
+  for (const root of roots) {
+    if (threadNeedsFocus(root, now)
+      || (children.members?.get(root.id) ?? []).some((child) => threadNeedsFocus(child, now))
+      || (children.forks?.get(root.id) ?? []).some((item) => threadNeedsFocus(item.thread, now))) {
+      ids.add(root.id);
+    }
+  }
+  return ids;
+}
+
+/** A member/fork drawer in focus mode lists only the branches that earned the parent a place. */
+export function focusChildThreads<T extends Thread>(list: readonly T[] | undefined, now = Date.now()): T[] {
+  return (list ?? []).filter((thread) => threadNeedsFocus(thread, now));
+}
+
+/** Filter one host's full thread set for the merged view: kept roots plus their visible children. */
+export function focusThreadTree(threads: Thread[], now = Date.now()): Thread[] {
+  const members = teamMembersByRoot(threads);
+  const forks = forkGroupsByRoot(threads);
+  const ids = focusRootIds(ownRows(threads), { members, forks }, now);
+  const childIds = new Set<string>();
+  for (const id of ids) {
+    for (const child of members.get(id) ?? []) if (threadNeedsFocus(child, now)) childIds.add(child.id);
+    for (const item of forks.get(id) ?? []) if (threadNeedsFocus(item.thread, now)) childIds.add(item.thread.id);
+  }
+  return threads.filter((thread) => ids.has(thread.id) || childIds.has(thread.id));
+}
+
 /** A search needs this much typed before conversations are looked through; a single letter is in all of them. */
 export const SEARCH_MIN = 2;
 
@@ -631,6 +680,30 @@ export interface WorkspaceFilterItem {
   attention: boolean;
   updatedAt: string;
   count: number;
+}
+
+/**
+ * Keep the picked project valid against the full list before focus filtering. Otherwise a project
+ * whose rows are all quiet disappears from the strip, the selection resets to All, and another
+ * project's attention rows leak into the empty focus view.
+ */
+export function resolveWorkspaceRows(
+  allThreads: readonly Thread[],
+  rows: readonly Thread[],
+  selected: string | null,
+  search: string,
+): { active: string | null; rows: Thread[] } {
+  const projectKeys = new Set<string>();
+  for (const thread of allThreads) {
+    if (thread.doneAt || thread.scratch || thread.archivedAt) continue;
+    projectKeys.add(projectDir(thread).real);
+  }
+  const active = selected && projectKeys.has(selected) ? selected : null;
+  if (!active || search.trim()) return { active, rows: [...rows] };
+  return {
+    active,
+    rows: rows.filter((thread) => thread.doneAt || (!thread.scratch && projectDir(thread).real === active)),
+  };
 }
 
 /** Measured pixel widths used to decide how many workspace chips fit beside "All" and "+N". */

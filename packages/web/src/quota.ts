@@ -33,6 +33,42 @@ export function quotaLeft(window: QuotaWindow): number {
   return Math.round(Math.max(0, Math.min(100, 100 - window.usedPercent)) * 10) / 10;
 }
 
+/** How much of a window has elapsed, compared with how much is used. Only meaningful in the
+ *  account detail, where the reset time and period are shown together. */
+export type QuotaPaceState = 'over' | 'on' | 'under';
+
+export interface QuotaPace {
+  state: QuotaPaceState;
+}
+
+const PACE_QUIET_FRACTION = 0.05;
+const PACE_TOLERANCE_POINTS = 5;
+const WINDOW_UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+
+/** A period written as "5H", "7d" or "45m"; anything else (a plan name, "Pro") stays unknown. */
+export function quotaWindowMs(label: string): number | null {
+  const match = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i.exec(label.trim());
+  if (!match) return null;
+  const amount = Number(match[1]);
+  const unit = WINDOW_UNIT_MS[match[2].toLowerCase()];
+  return Number.isFinite(amount) && amount > 0 ? amount * unit : null;
+}
+
+/** Null without a known period and valid reset, in the first 5% of a window, or once the reset is
+ *  due. A five-point band either side of even progress reads as normal. */
+export function quotaPace(window: QuotaWindow, now = Date.now()): QuotaPace | null {
+  const total = quotaWindowMs(window.label);
+  const resets = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+  if (total === null || !Number.isFinite(resets) || !Number.isFinite(window.usedPercent)) return null;
+  const elapsed = total - (resets - now);
+  if (elapsed < 0 || elapsed > total) return null;
+  const fraction = elapsed / total;
+  if (fraction < PACE_QUIET_FRACTION) return null;
+  const expected = fraction * 100;
+  const diff = window.usedPercent - expected;
+  return { state: diff > PACE_TOLERANCE_POINTS ? 'over' : diff < -PACE_TOLERANCE_POINTS ? 'under' : 'on' };
+}
+
 /** Hours, then days; a label of another shape keeps the order it was met in, after them. */
 function periodLength(label: string): number {
   const m = /^(\d+)(H|D)$/.exec(label);
