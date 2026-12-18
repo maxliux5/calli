@@ -722,6 +722,9 @@ export class TopicSupervision {
   /** Replaces the task-dispatch defaults (used by PUT /api/dispatch-settings). */
   async saveDispatchSettings(raw: unknown): Promise<DispatchDefaultsSettings> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, 'invalid dispatch settings');
+    if ((raw as Record<string, unknown>).defaultDelegate !== undefined && typeof (raw as Record<string, unknown>).defaultDelegate !== 'boolean') {
+      throw new HttpError(400, 'defaultDelegate must be a boolean');
+    }
     const parsed = readDispatchDefaults(raw);
     const agents = await this.manager.listAgents();
     const global = parsed.global ? await this.normalizeDispatchChoice(parsed.global, agents) : null;
@@ -736,6 +739,8 @@ export class TopicSupervision {
       global,
       autoDispatch: parsed.autoDispatch,
       autoApprove: parsed.autoApprove,
+      defaultDelegate: parsed.defaultDelegate,
+      threadDelegateOverrides: parsed.threadDelegateOverrides,
     };
     this.store.saveHubSetting(DISPATCH_DEFAULTS_KEY, next);
     return next;
@@ -744,6 +749,17 @@ export class TopicSupervision {
   /** Incrementally updates task-dispatch defaults (used by PATCH /api/dispatch-settings). */
   async patchDispatchSettings(raw: unknown): Promise<DispatchDefaultsSettings> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, 'invalid dispatch settings patch');
+    if ((raw as Record<string, unknown>).defaultDelegate !== undefined && typeof (raw as Record<string, unknown>).defaultDelegate !== 'boolean') {
+      throw new HttpError(400, 'defaultDelegate must be a boolean');
+    }
+    const override = (raw as Record<string, unknown>).threadDefaultDelegate;
+    if (override !== undefined) {
+      if (!override || typeof override !== 'object' || Array.isArray(override)) throw new HttpError(400, 'threadDefaultDelegate must be an object');
+      const value = override as Record<string, unknown>;
+      if (typeof value.threadId !== 'string' || (value.enabled !== null && typeof value.enabled !== 'boolean')) {
+        throw new HttpError(400, 'threadDefaultDelegate requires a threadId and boolean or null enabled');
+      }
+    }
     const patch = raw as DispatchDefaultsPatch;
     const current = this.dispatchSettings();
     const next = patchDispatchDefaults(current, patch);

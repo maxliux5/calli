@@ -1386,6 +1386,143 @@ test('delegate switch and explicit speech force fresh fork instructions without 
   }
 });
 
+test('defaultDelegate persists through the settings API and is injected only into root conversations', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const initial = await (await h.req('GET', '/api/dispatch-settings')).json();
+    assert.equal(initial.defaultDelegate, false);
+
+    const invalid = await h.req('PATCH', '/api/dispatch-settings', { defaultDelegate: 'yes' });
+    assert.equal(invalid.status, 400);
+    const invalidOverride = await h.req('PATCH', '/api/dispatch-settings', { threadDefaultDelegate: { threadId: 'root', enabled: 'yes' } });
+    assert.equal(invalidOverride.status, 400);
+
+    const enabledResponse = await h.req('PATCH', '/api/dispatch-settings', { defaultDelegate: true });
+    assert.equal(enabledResponse.status, 200);
+    const enabled = await enabledResponse.json();
+    assert.equal(enabled.defaultDelegate, true);
+    assert.equal(h.store.hubSetting<any>('topicDispatch.defaults', null).defaultDelegate, true);
+
+    const replacedResponse = await h.req('PUT', '/api/dispatch-settings', {
+      threads: {}, global: null, autoDispatch: false, autoApprove: true, defaultDelegate: true,
+    });
+    assert.equal(replacedResponse.status, 200);
+    assert.equal((await replacedResponse.json()).defaultDelegate, true);
+    assert.equal((await (await h.req('GET', '/api/dispatch-settings')).json()).defaultDelegate, true);
+
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '默认派发根对话' });
+    const send = async (id: string, text: string, options: {
+      delegate?: boolean;
+      fromUser?: boolean;
+      human?: boolean;
+      scheduled?: boolean;
+      proactive?: boolean;
+      channel?: import('../src/events.js').TurnChannel;
+    } = {}) => {
+      await h.manager.startTurn(id, {
+        text,
+        fromUser: options.fromUser ?? true,
+        ...(options.delegate === undefined ? {} : { delegate: options.delegate }),
+        ...(options.human === undefined ? {} : { human: options.human }),
+        ...(options.scheduled === undefined ? {} : { scheduled: options.scheduled }),
+        ...(options.proactive === undefined ? {} : { proactive: options.proactive }),
+        ...(options.channel ? { channel: options.channel } : {}),
+      });
+      await waitFor(() => h.manager.getThread(id).status !== 'running');
+      const started = h.store.listEventsOfType(id, 'turn.started').at(-1)!;
+      return { prompt: String(started.data.text), display: String(started.data.displayText ?? '') };
+    };
+
+    const root = await send(main.id, '修复一个非极简问题');
+    assert.match(root.prompt, /<calli-dispatch-default>[\s\S]*calli related spawn[\s\S]*<\/calli-dispatch-default>/);
+    assert.doesNotMatch(root.prompt, /<calli-dispatch>/);
+    assert.equal(askedText(root.prompt), '修复一个非极简问题');
+    assert.equal(root.display, '修复一个非极简问题');
+    assert.doesNotMatch(root.display, /<calli-dispatch-default>/);
+
+    const nextRoot = await send(main.id, '继续处理另一个任务');
+    assert.match(nextRoot.prompt, /<calli-dispatch-default>/, 'the short reminder is present on every eligible root turn');
+
+    const spoken = await send(main.id, '派agent修复');
+    assert.match(spoken.prompt, /<calli-dispatch>[\s\S]*检测到用户明确要求派给子 Agent/);
+    assert.doesNotMatch(spoken.prompt, /<calli-dispatch-default>/);
+
+    const switched = await send(main.id, '修复这个问题', { delegate: true });
+    assert.match(switched.prompt, /<calli-dispatch>[\s\S]*用户已开启本轮「派给子 Agent」开关/);
+    assert.doesNotMatch(switched.prompt, /<calli-dispatch-default>/);
+
+    const slash = await send(main.id, '/compact');
+    assert.doesNotMatch(slash.prompt, /<calli-dispatch-default>|<calli-dispatch>/);
+
+    const wake = await send(main.id, '<calli-supervision-wake>\n请验收已完成的工作。\n</calli-supervision-wake>', { fromUser: false });
+    assert.doesNotMatch(wake.prompt, /<calli-dispatch-default>/);
+
+    const scheduled = await send(main.id, '执行定时任务', { fromUser: true, scheduled: true });
+    const proactive = await send(main.id, '执行主动跟进', { fromUser: true, proactive: true });
+    const workerReport = await send(main.id, '处理工作线程汇报', { fromUser: false, channel: { kind: 'worker', count: 1 } });
+    const larkSignals = await send(main.id, '处理飞书系统信号', { fromUser: false, channel: { kind: 'lark', count: 1 } });
+    const mixedBatch = await send(main.id, '处理合并批次', {
+      fromUser: true,
+      channel: { kind: 'mixed', count: 2, parts: [{ kind: 'person', text: '处理合并批次' }, { kind: 'worker', count: 1 }] },
+    });
+    for (const [label, result] of Object.entries({ scheduled, proactive, workerReport, larkSignals, mixedBatch })) {
+      assert.doesNotMatch(result.prompt, /<calli-dispatch-default>/, `${label} is not an ordinary human turn`);
+    }
+    const externalHuman = await send(main.id, '处理来自飞书的人工消息', { fromUser: false, human: true });
+    assert.match(externalHuman.prompt, /<calli-dispatch-default>/, 'authenticated external human messages remain eligible');
+
+    const childInputs = [
+      { title: '受督办执行分支', forkGroup: main.id, forkKind: 'fork' as const, supervised: true },
+      { title: '手动分叉分支', forkGroup: main.id, forkKind: 'fork' as const, supervised: false },
+      { title: '划词追问分支', forkGroup: main.id, forkKind: 'ask' as const, supervised: false },
+      { title: '无话题组的旧执行分支', forkKind: 'fork' as const },
+      { title: '仅含 forkedFrom 的历史 fork', forkedFrom: main.id },
+    ];
+    for (const input of childInputs) {
+      const child = await h.manager.createThread({ agent: 'fake', cwd: h.dir, ...input });
+      if (input.title === '无话题组的旧执行分支') h.store.updateThread(child.id, { supervised: true });
+      const forced = await h.req('PATCH', '/api/dispatch-settings', { threadDefaultDelegate: { threadId: child.id, enabled: true } });
+      assert.equal(forced.status, 200);
+      const result = await send(child.id, '修复一个非极简问题');
+      assert.doesNotMatch(result.prompt, /<calli-dispatch-default>/, `${input.title} must never receive the default spawn instruction`);
+    }
+
+    await h.req('PATCH', '/api/dispatch-settings', { defaultDelegate: false });
+    const enabledForThread = await h.req('PATCH', '/api/dispatch-settings', { threadDefaultDelegate: { threadId: main.id, enabled: true } });
+    assert.equal(enabledForThread.status, 200);
+    assert.equal((await enabledForThread.json()).threadDelegateOverrides[main.id], true);
+    const threadEnabled = await send(main.id, '处理这个会话的新需求');
+    assert.match(threadEnabled.prompt, /<calli-dispatch-default>/);
+
+    await h.req('PATCH', '/api/dispatch-settings', { defaultDelegate: true });
+    const hiddenForThread = await h.req('PATCH', '/api/dispatch-settings', { threadDefaultDelegate: { threadId: main.id, enabled: false } });
+    assert.equal((await hiddenForThread.json()).threadDelegateOverrides[main.id], false);
+    const threadDisabled = await send(main.id, '这个会话单独关闭');
+    assert.doesNotMatch(threadDisabled.prompt, /<calli-dispatch-default>/);
+
+    const otherRoot = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '跟随全局的根对话' });
+    const globalEnabled = await send(otherRoot.id, '另一个根对话跟随全局');
+    assert.match(globalEnabled.prompt, /<calli-dispatch-default>/);
+
+    await h.req('PATCH', '/api/dispatch-settings', { threadDefaultDelegate: { threadId: main.id, enabled: null } });
+    const inherited = await send(main.id, '清除覆写后跟随全局');
+    assert.match(inherited.prompt, /<calli-dispatch-default>/);
+
+    const disabledResponse = await h.req('PATCH', '/api/dispatch-settings', { defaultDelegate: false });
+    assert.equal((await disabledResponse.json()).defaultDelegate, false);
+    const disabled = await send(main.id, '再处理一个任务');
+    assert.doesNotMatch(disabled.prompt, /<calli-dispatch-default>/);
+  } finally {
+    await h.close();
+  }
+});
+
 test('queued turns preserve the delegate flag through HTTP enqueue and queue replay', async () => {
   let releaseFirst: (() => void) | null = null;
   let markEntered: (() => void) | null = null;

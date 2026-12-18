@@ -75,6 +75,7 @@ import {
   type CompactionSettings,
   type CompactionRunResult,
 } from './auto-compact.js';
+import { isDefaultDelegateRoot, resolveDefaultDelegate } from './dispatch-defaults.js';
 
 /** The subset of turn-start metadata that says whether a person authored the message. */
 export interface TurnOriginInput {
@@ -306,6 +307,7 @@ export function detectDelegationIntent(rawText: string): boolean {
 
 const SWITCH_DISPATCH_PROMPT = '<calli-dispatch>\n用户已开启本轮「派给子 Agent」开关，要求把本轮任务委派给受督办子分支执行。禁止在主线程直接修改业务代码、提交代码或执行长耗时测试；只做必要的快速定位后，第一时间调用 `calli related spawn --worktree --tag <短标签> --done <验收要点> --text-file -` 派发子分支（自动纳入督办），并简短回报已派出的分支。若主线程已有未完成的半成品改动，先停手说明或交由子分支处理，不得顺手代做完。\n</calli-dispatch>';
 const SPOKEN_DISPATCH_PROMPT = '<calli-dispatch>\n检测到用户明确要求派给子 Agent / 子分支处理。除纯问答或需用户拍板的红线决策外，请勿因为改动看似不大或主线程已改到一半而顺手在主线程修改代码，优先快速定位后直接调用 `calli related spawn` 派发受督办子分支并回报。\n</calli-dispatch>';
+const DEFAULT_DELEGATE_PROMPT = '<calli-dispatch-default>\n当前主对话已开启默认执行模式：除纯问答、单次只读核查或极简小改动外，先快速定位，再调用 `calli related spawn` 交由子分支执行并督办验收，不要在主对话顺手揽重活。\n</calli-dispatch-default>';
 
 /** The largest image file the hub will serve from a thread's directory. */
 const MAX_SERVED_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -3849,6 +3851,19 @@ export class ThreadManager {
     const dispatchBlock = explicitDispatch && !rawText.includes('<calli-dispatch>')
       ? (input.delegate === true ? SWITCH_DISPATCH_PROMPT : SPOKEN_DISPATCH_PROMPT)
       : null;
+    const isRootConversation = isDefaultDelegateRoot(thread);
+    const dispatchSettings = this.topicSupervision.dispatchSettings();
+    const channelParts = input.channel?.parts;
+    const onlyPersonChannel = !input.channel
+      || (input.channel.kind === 'mixed' && Boolean(channelParts?.length) && channelParts!.every(part => part.kind === 'person'));
+    const ordinaryHumanTurn = humanOrigin && onlyPersonChannel;
+    const useDefaultDelegate = canDelegate && isRootConversation && !explicitDispatch
+      && ordinaryHumanTurn
+      && !rawText.includes('<calli-supervision-wake>')
+      && resolveDefaultDelegate(dispatchSettings, threadId);
+    const defaultDispatchBlock = useDefaultDelegate && !rawText.includes('<calli-dispatch-default>')
+      ? DEFAULT_DELEGATE_PROMPT
+      : null;
     const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread, rawText, delegationIntent) : null;
     const forksAlreadyPresent = rawText.includes('<calli-forks>');
     const withForks = forkBlock && !forksAlreadyPresent && (delegationIntent || gate('forks', forkBlock)) ? (written ? `${written}\n\n${forkBlock}` : forkBlock) : written;
@@ -3906,7 +3921,7 @@ export class ThreadManager {
       : null;
     const suffix = context?.suffix && !quoted.text.includes('<calli-personal-router>') ? context.suffix : '';
     const promptText = (context?.text ?? '') + quoted.text + suffix + this.attachments.videoNote(threadId, storedVideos)
-      + (dispatchBlock ? `\n\n${dispatchBlock}` : '');
+      + ((dispatchBlock ?? defaultDispatchBlock) ? `\n\n${dispatchBlock ?? defaultDispatchBlock}` : '');
     const modelImages = quoted.images.length ? [...images, ...quoted.images] : images;
     // Internal callers may attach protocol context. Only the person's words (or a channel
     // summary) belong in the conversation, its queue, and later replay/continuation views.

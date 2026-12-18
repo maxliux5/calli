@@ -16,6 +16,7 @@ import { pastedQuote } from '../clipboard';
 import { usePendingReferences, useReferencePaste } from '../reference-input';
 import { Popover } from './Popover';
 import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
+import { useThreadDefaultDelegate, type PersistentDelegateTarget } from './useThreadDefaultDelegate';
 import { GoalCard } from './GoalCard';
 import { Lightbox } from './Lightbox';
 import { NoteImageThumb, type NoteImageLoaders } from './NoteImageThumb';
@@ -292,6 +293,8 @@ interface Props {
   goalState?: import('../api').GoalView | null;
   /** Topic supervision entry in the '+' menu (invoke only: pre-fills a supervision prompt). */
   supervise?: { hasBranches: boolean };
+  /** Current root thread for the persistent default-delegate override; absent on child/new chats. */
+  persistentDelegate?: PersistentDelegateTarget;
   /** Things the hub does itself, offered in the same menu. */
   actions: HubAction[];
   /** Agent commands left out because a hub action replaces them. */
@@ -412,6 +415,7 @@ export function Composer({
   goal,
   goalState,
   supervise,
+  persistentDelegate: persistentDelegateTarget,
   actions,
   hiddenCommands,
   onAction,
@@ -472,6 +476,7 @@ export function Composer({
   const [dismissed, setDismissed] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [delegateMode, dispatchDelegateMode] = useReducer(delegateModeReducer, false);
+  const persistentDelegate = useThreadDefaultDelegate(persistentDelegateTarget, onError);
   const [collaborationSignal, setCollaborationSignal] = useState(0);
   const [addQuery, setAddQuery] = useState('');
   const [catalog, setCatalog] = useState<'all' | 'actions' | 'skills'>('all');
@@ -601,6 +606,10 @@ export function Composer({
         additions.push({ id: `composer:goal:${action}`, label: t(`goal.${action}`), hint: blocked || t('composer.goalSetHint'), keywords: ['goal', '目标', 'target'], disabled: !!blocked });
       }
     }
+    if (persistentDelegate.supported) {
+      additions.push({ id: 'composer:default-delegate', label: t('composer.defaultDelegateMenu'), hint: t('composer.defaultDelegateHint'), keywords: ['default', 'delegate', 'dispatch', 'subagent', 'spawn', '持续', '默认', '派发', '子分支'], disabled: persistentDelegate.busy || !persistentDelegate.loaded });
+      if (persistentDelegate.overridden) additions.push({ id: 'composer:default-delegate-inherit', label: t('composer.defaultDelegateInherit'), hint: t('composer.defaultDelegateInheritHint'), keywords: ['inherit', 'reset', 'global', '跟随', '全局', '清除'], disabled: persistentDelegate.busy || !persistentDelegate.loaded });
+    }
     if (supervise) {
       additions.push({ id: 'composer:delegate', label: t('composer.delegateMenu'), hint: t('composer.delegateHint'), keywords: ['dispatch', 'delegate', 'subagent', 'spawn', '派发', '派给', '派活', '子分支', 'agent'] });
       additions.push({ id: 'composer:supervise', label: t('supervise.menuLabel'), hint: t('supervise.menuHint'), keywords: ['supervise', 'watch', 'loop', 'takeover', '督办', '督促', '接手', '子分支'] });
@@ -611,7 +620,7 @@ export function Composer({
       ...(!narrow ? group(t('composer.add'), additions) : []),
       ...searchCommands(query, actions, commands, hiddenCommands),
     ];
-  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, supervise, delegateMode, running, collaboration, referenceSource]);
+  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, supervise, delegateMode, running, collaboration, referenceSource, persistentDelegate.supported, persistentDelegate.active, persistentDelegate.loaded, persistentDelegate.busy, persistentDelegate.overridden]);
   const selectable = useMemo(() => rows.filter((r): r is Selectable => r.type !== 'heading' && !(r.type === 'action' && r.action.disabled)), [rows]);
   const menuOpen = addOpen || (rows.length > 0 && !dismissed);
 
@@ -974,6 +983,8 @@ export function Composer({
       else if (id.startsWith('composer:goal:')) chooseGoal(id.slice('composer:goal:'.length) as GoalAction);
       else if (id === 'composer:supervise') chooseSupervise();
       else if (id === 'composer:delegate') dispatchDelegateMode('toggle');
+      else if (id === 'composer:default-delegate') void persistentDelegate.setActive(!persistentDelegate.active);
+      else if (id === 'composer:default-delegate-inherit') void persistentDelegate.setActive(null);
       else onAction(id);
     } else {
       setText(current => addOpen ? commandDraft(row.command.name, current, commands) : `/${row.command.name} `);
@@ -1395,8 +1406,10 @@ export function Composer({
               const plan = isAction && row.action.id === 'composer:plan';
               const writing = isAction && row.action.id === 'composer:writing';
               const delegateAction = isAction && row.action.id === 'composer:delegate';
-              const checked = plan ? planMode?.active : writing ? writingMode?.active : delegateAction ? delegateMode : undefined;
-              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : delegateAction ? IconFork : row.action.id.startsWith('composer:goal:') ? IconTarget : row.action.id === 'composer:supervise' ? IconRefresh : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
+              const persistentAction = isAction && row.action.id === 'composer:default-delegate';
+              const inheritAction = isAction && row.action.id === 'composer:default-delegate-inherit';
+              const checked = plan ? planMode?.active : writing ? writingMode?.active : delegateAction ? delegateMode : persistentAction ? persistentDelegate.active : undefined;
+              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : delegateAction || persistentAction ? IconFork : row.action.id.startsWith('composer:goal:') ? IconTarget : row.action.id === 'composer:supervise' || inheritAction ? IconRefresh : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
               return (
                 <button
                   key={isAction ? `a-${row.action.id}` : `c-${row.command.name}`}
@@ -1405,6 +1418,7 @@ export function Composer({
                   aria-selected={selected}
                   aria-checked={checked}
                   disabled={isAction && row.action.disabled}
+                  data-testid={persistentAction ? 'composer-default-delegate' : inheritAction ? 'composer-default-delegate-inherit' : undefined}
                   data-active={selected}
                   className={`command-item${selected ? ' active' : ''}`}
                   onPointerMove={e => { if (e.pointerType === 'mouse' && index >= 0) { revealSelection.current = false; setActive(index); } }}
@@ -1446,6 +1460,13 @@ export function Composer({
           <button type="button" className="icon-btn" aria-label={t('composer.takeoverOff')} title={t('composer.takeoverOff')} onClick={() => setTakeoverOff(true)}><IconClose size={13} /></button>
         </div>}
         {goalState && goal?.live && <GoalCard goal={goalState} running={running} actions={goal.actions} controls={goal.controls} onAction={chooseGoal} />}
+        {persistentDelegate.supported && persistentDelegate.active && <div className="default-delegate-row">
+          <button type="button" className="plan-pill default-delegate-pill" data-testid="composer-default-delegate-pill"
+            aria-label={t('composer.defaultDelegateExit')} title={t('composer.defaultDelegateExit')}
+            disabled={persistentDelegate.busy} onClick={() => void persistentDelegate.setActive(false)}>
+            <IconFork size={15} /><span>{t('composer.defaultDelegatePill')}</span><IconClose size={13} />
+          </button>
+        </div>}
         <div
           ref={boxRef}
           className={`composer-box${dragOver ? ' drag-over' : ''}${collapsed ? ' collapsed' : ''}`}
@@ -1779,7 +1800,9 @@ export function Composer({
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
                 onReference={referenceSource ? () => openReferences() : undefined}
-                onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} delegateMode={supervise ? { active: delegateMode, onChange: active => dispatchDelegateMode({ type: 'set', active }) } : undefined} onSupervise={supervise ? chooseSupervise : undefined} onBrowse={browse} />}
+                onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} delegateMode={supervise ? { active: delegateMode, onChange: active => dispatchDelegateMode({ type: 'set', active }) } : undefined}
+                defaultDelegateMode={persistentDelegate.supported ? { active: persistentDelegate.active, disabled: persistentDelegate.busy || !persistentDelegate.loaded, onChange: active => void persistentDelegate.setActive(active), overridden: persistentDelegate.overridden, onInherit: () => void persistentDelegate.setActive(null) } : undefined}
+                onSupervise={supervise ? chooseSupervise : undefined} onBrowse={browse} />}
             </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
               onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}><IconPlus size={20} /></button>}

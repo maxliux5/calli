@@ -25,6 +25,7 @@ interface Props {
   onBrowse: (section: 'actions' | 'skills') => void;
   onGoal: (action: GoalAction) => void;
   delegateMode?: { active: boolean; onChange: (active: boolean) => void };
+  defaultDelegateMode?: { active: boolean; disabled?: boolean; onChange: (active: boolean) => void; overridden?: boolean; onInherit?: () => void };
   onSupervise?: () => void;
   collaboration?: { active: boolean; open: () => void };
   close: () => void;
@@ -34,7 +35,7 @@ interface Props {
 export interface WritingMode { active: boolean; disabled: boolean; onChange: (active: boolean) => void }
 
 /** A compact phone menu. Browsing opens the composer's full-width command palette. */
-export function ComposerMenu({ commands, planMode, writingMode, goal, running, attachTitle, attachDisabled, onAttach, onReference, onBrowse, onGoal, delegateMode, onSupervise, collaboration, close }: Props) {
+export function ComposerMenu({ commands, planMode, writingMode, goal, running, attachTitle, attachDisabled, onAttach, onReference, onBrowse, onGoal, delegateMode, defaultDelegateMode, onSupervise, collaboration, close }: Props) {
   const unknownKinds = commands.some(c => !c.kind);
   const skillTitle = unknownKinds ? t('composerMenu.skillsAndCommands') : t('composerMenu.skills');
   const pick = (action: () => void) => { close(); action(); };
@@ -48,7 +49,7 @@ export function ComposerMenu({ commands, planMode, writingMode, goal, running, a
       <span className="pop-item-icon"><IconAgents size={19} /></span><span className="pop-item-label">{t('app.collab')}</span>
       {collaboration.active && <span className="pop-item-check"><IconCheck size={16} /></span>}
     </button>}
-    {(planMode || writingMode || goal || delegateMode || onSupervise) && <div className="pop-divider" />}
+    {(planMode || writingMode || goal || delegateMode || defaultDelegateMode || onSupervise) && <div className="pop-divider" />}
     {planMode && <button type="button" role="menuitemcheckbox" aria-checked={planMode.active} className="pop-item" disabled={planMode.disabled}
       title={planMode.disabled ? t('composerMenu.planAfterTurn') : planMode.active ? t('composerMenu.planOff') : t('composerMenu.planOn')}
       onClick={() => pick(() => planMode.onChange(!planMode.active))}>
@@ -71,6 +72,19 @@ export function ComposerMenu({ commands, planMode, writingMode, goal, running, a
         <span className="pop-item-text"><span className="pop-item-label">{t(`goal.${action}`)}</span>{blocked && <small className="pop-item-hint">{blocked}</small>}</span>
       </button>
     ))}
+    {defaultDelegateMode && <button type="button" role="menuitemcheckbox" aria-checked={defaultDelegateMode.active}
+      className="pop-item" data-testid="composer-default-delegate" disabled={defaultDelegateMode.disabled}
+      onClick={() => pick(() => defaultDelegateMode.onChange(!defaultDelegateMode.active))}>
+      <span className="pop-item-icon"><IconFork size={19} /></span>
+      <span className="pop-item-text"><span className="pop-item-label">{t('composer.defaultDelegateMenu')}</span><small className="pop-item-hint">{t('composer.defaultDelegateHint')}</small></span>
+      {defaultDelegateMode.active && <span className="pop-item-check"><IconCheck size={16} /></span>}
+    </button>}
+    {defaultDelegateMode?.overridden && <button type="button" role="menuitem" className="pop-item"
+      data-testid="composer-default-delegate-inherit" disabled={defaultDelegateMode.disabled}
+      onClick={() => pick(() => defaultDelegateMode.onInherit?.())}>
+      <span className="pop-item-icon"><IconRefresh size={19} /></span>
+      <span className="pop-item-text"><span className="pop-item-label">{t('composer.defaultDelegateInherit')}</span><small className="pop-item-hint">{t('composer.defaultDelegateInheritHint')}</small></span>
+    </button>}
     {delegateMode && <button type="button" role="menuitemcheckbox" aria-checked={delegateMode.active} className="pop-item"
       onClick={() => pick(() => delegateMode.onChange(!delegateMode.active))}>
       <span className="pop-item-icon"><IconFork size={19} /></span>

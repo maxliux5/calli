@@ -655,7 +655,8 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
         const taken = await api.removeQueued(threadId!, id);
         return { ...taken, videos: await restoreVideos(api, threadId!, taken.videos) };
       }}
-      onSendQueuedNow={id => threadId && void api.sendQueuedNow(threadId, id).then(refresh).catch(report)} />
+      onSendQueuedNow={id => threadId && void api.sendQueuedNow(threadId, id).then(refresh).catch(report)}
+      persistentDelegate={thread ? { api, thread } : undefined} />
   </div>;
 
   const sideBySide = Boolean((drawer && wide) || (previewId && !previewOverlay));

@@ -255,6 +255,10 @@ export function DispatchSettingsSection({ api, agents, threads }: DispatchSettin
     void runPatch({ autoApprove: enabled });
   };
 
+  const handleDefaultDelegateToggle = (enabled: boolean) => {
+    void runPatch({ defaultDelegate: enabled });
+  };
+
   const handleResetGlobal = () => {
     void runPatch({ resetGlobal: true });
   };
@@ -423,6 +427,25 @@ export function DispatchSettingsSection({ api, agents, threads }: DispatchSettin
               </Popover>
             </div>
           )}
+
+          <div className="personal-setting-line">
+            <span>
+              {t('dispatchSettings.defaultDelegate')}
+              <small>{t('dispatchSettings.defaultDelegateHint')}</small>
+            </span>
+            <button
+              type="button"
+              className="personal-switch"
+              role="switch"
+              aria-label={t('dispatchSettings.defaultDelegate')}
+              aria-checked={settings.defaultDelegate}
+              data-testid="dispatch-settings-default-delegate"
+              disabled={saving}
+              onClick={() => handleDefaultDelegateToggle(!settings.defaultDelegate)}
+            >
+              <span />
+            </button>
+          </div>
 
           <div className="personal-setting-line">
             <span>

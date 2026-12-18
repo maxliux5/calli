@@ -463,6 +463,7 @@ export function SideChat({
           onNoteConsumed={sideImageQuotes.onNoteConsumed}
           onNotesChange={sideImageQuotes.onNotesChange}
           noteImages={thread ? { loadFile, loadImage } : undefined}
+          persistentDelegate={thread ? { api, thread } : undefined}
         />
       </aside>
     </div>

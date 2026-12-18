@@ -3540,6 +3540,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           goal={activeCaps?.goal}
           goalState={goalView}
           supervise={selected && !selected.archivedAt && !draftTeam && !isPureWorkerBranch(selected) && !selected.coordination ? { hasBranches: topicFamilyBuckets(selected, threads).total > 0 } : undefined}
+          persistentDelegate={!demo && selected ? { api, thread: selected } : undefined}
           actions={hubActions}
           hiddenCommands={hiddenCommands}
           onAction={runHubAction}

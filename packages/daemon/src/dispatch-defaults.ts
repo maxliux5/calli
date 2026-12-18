@@ -21,6 +21,10 @@ export interface DispatchDefaultsSettings {
   autoDispatch: boolean;
   /** Automatically supervise and auto-approve safe child requests on dispatched branches. */
   autoApprove: boolean;
+  /** Prefer delegating non-trivial tasks from topic roots to a child branch. */
+  defaultDelegate: boolean;
+  /** Per-conversation overrides; a missing id follows the global default. */
+  threadDelegateOverrides: Record<string, boolean>;
 }
 
 export interface DispatchChoiceInput {
@@ -35,6 +39,9 @@ export interface DispatchDefaultsPatch {
   global?: DispatchChoiceInput | null;
   autoDispatch?: boolean;
   autoApprove?: boolean;
+  defaultDelegate?: boolean;
+  /** Sets or clears one conversation's persistent default-delegate override. */
+  threadDefaultDelegate?: { threadId: string; enabled: boolean | null };
   thread?: { threadId: string; choice: DispatchChoiceInput | null };
   clearThreadId?: string;
   resetGlobal?: boolean;
@@ -93,7 +100,7 @@ function choice(raw: unknown): DispatchDefault | null {
 
 export function readDispatchDefaults(raw: unknown): DispatchDefaultsSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { threads: {}, global: null, autoDispatch: false, autoApprove: true };
+    return { threads: {}, global: null, autoDispatch: false, autoApprove: true, defaultDelegate: false, threadDelegateOverrides: {} };
   }
   const value = raw as Record<string, unknown>;
   const threads: Record<string, DispatchDefault> = {};
@@ -105,12 +112,48 @@ export function readDispatchDefaults(raw: unknown): DispatchDefaultsSettings {
     }
   }
   const global = choice(value.global);
+  const threadDelegateOverrides: Record<string, boolean> = {};
+  const overrides = value.threadDelegateOverrides;
+  if (overrides && typeof overrides === 'object' && !Array.isArray(overrides)) {
+    for (const [threadId, enabled] of Object.entries(overrides as Record<string, unknown>).slice(-MAX_THREAD_DEFAULTS)) {
+      const id = text(threadId, 200);
+      if (id && !RESERVED_KEYS.has(id) && typeof enabled === 'boolean') threadDelegateOverrides[id] = enabled;
+    }
+  }
   return {
     threads,
     global,
     autoDispatch: typeof value.autoDispatch === 'boolean' ? value.autoDispatch : Boolean(global),
     autoApprove: typeof value.autoApprove === 'boolean' ? value.autoApprove : true,
+    defaultDelegate: value.defaultDelegate === true,
+    threadDelegateOverrides,
   };
+}
+
+export function resolveDefaultDelegate(
+  settings: { defaultDelegate?: boolean; threadDelegateOverrides?: Record<string, boolean> | null } | null | undefined,
+  threadId: string,
+): boolean {
+  const overrides = settings?.threadDelegateOverrides ?? {};
+  const override = overrides[threadId];
+  if (override === true) return true;
+  if (override === false) return false;
+  return settings?.defaultDelegate === true;
+}
+
+/** Only standalone roots and unsupervised handover continuations may receive default delegation. */
+export function isDefaultDelegateRoot(thread: {
+  id: string;
+  forkedFrom?: string | null;
+  forkGroup?: string | null;
+  supervised?: boolean;
+  forkKind?: string | null;
+}): boolean {
+  if (thread.supervised || thread.forkKind === 'fork' || thread.forkKind === 'ask') return false;
+  // A legacy fork may have only forkedFrom, without forkGroup/forkKind. Explicit handoff
+  // continuations are first-class roots; every other derived conversation stays excluded.
+  if (thread.forkedFrom) return thread.forkKind === 'handoff';
+  return !thread.forkGroup || thread.forkGroup === thread.id;
 }
 
 export function resolveDispatchPolicy(
@@ -176,6 +219,8 @@ export function patchDispatchDefaults(
   let global = current.global;
   let autoDispatch = current.autoDispatch;
   let autoApprove = current.autoApprove;
+  let defaultDelegate = current.defaultDelegate === true;
+  let threadDelegateOverrides = { ...current.threadDelegateOverrides };
   let threads = { ...current.threads };
 
   if (patch.resetGlobal === true) {
@@ -207,6 +252,21 @@ export function patchDispatchDefaults(
   if (patch.autoApprove !== undefined) {
     autoApprove = patch.autoApprove === true;
   }
+  if (patch.defaultDelegate !== undefined) {
+    defaultDelegate = patch.defaultDelegate === true;
+  }
+  if (patch.threadDefaultDelegate) {
+    const id = text(patch.threadDefaultDelegate.threadId, 200);
+    const enabled = patch.threadDefaultDelegate.enabled;
+    if (id && !RESERVED_KEYS.has(id) && (enabled === null || typeof enabled === 'boolean')) {
+      delete threadDelegateOverrides[id];
+      if (enabled !== null) threadDelegateOverrides[id] = enabled;
+      const ids = Object.keys(threadDelegateOverrides);
+      if (ids.length > MAX_THREAD_DEFAULTS) {
+        for (const stale of ids.slice(0, ids.length - MAX_THREAD_DEFAULTS)) delete threadDelegateOverrides[stale];
+      }
+    }
+  }
 
   if (patch.clearThreadId) {
     const id = text(patch.clearThreadId, 200);
@@ -234,5 +294,5 @@ export function patchDispatchDefaults(
     }
   }
 
-  return { threads, global, autoDispatch, autoApprove };
+  return { threads, global, autoDispatch, autoApprove, defaultDelegate, threadDelegateOverrides };
 }
