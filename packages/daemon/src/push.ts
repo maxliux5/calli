@@ -503,7 +503,7 @@ export class PushService {
     return Boolean(chatId && this.ownerP2pChats.has(chatId));
   }
 
-  private confirmedStatusCard(row: ConfirmedReplyRecord, settings = this.settings(), ownerP2p = true): BuiltCard {
+  private confirmedStatusCard(row: ConfirmedReplyRecord, settings = this.settings(), ownerP2p = false): BuiltCard {
     const baseUrl = this.effectiveBaseUrl(settings);
     const openUrl = this.signedOwnerUrl(threadWebUrl(baseUrl, row.thread_id), baseUrl, ownerP2p);
     return confirmedReplyStatusCard(row, undefined, openUrl);
@@ -2259,6 +2259,7 @@ export class PushService {
     draftId: string,
   ): Promise<CardCallbackResponse> {
     if (!draftId) return { toast: { type: 'info', content: '确认请求已过期' } };
+    const ownerP2p = this.knownOwnerP2pChat(parsed.chatId);
     const existing = this.confirmedReplies.get(draftId, s.appId);
     if (!existing) return { toast: { type: 'info', content: '草稿已过期，请重新发起调研' } };
     if (existing.card_message_id && parsed.messageId && existing.card_message_id !== parsed.messageId) {
@@ -2269,14 +2270,14 @@ export class PushService {
       if (existing.status === 'pending' || existing.status === 'failed') {
         const cancelled = this.confirmedReplies.cancel(draftId, s.appId);
         if (cancelled) {
-          return { toast: { type: 'success', content: '已取消回发' }, card: { type: 'raw', data: this.confirmedStatusCard(cancelled, s, this.knownOwnerP2pChat(parsed.chatId)).raw } };
+          return { toast: { type: 'success', content: '已取消回发' }, card: { type: 'raw', data: this.confirmedStatusCard(cancelled, s, ownerP2p).raw } };
         }
       }
       const current = this.confirmedReplies.get(draftId, s.appId) ?? existing;
       const already = current.status === 'cancelled';
       return {
         toast: { type: already ? 'info' : 'warning', content: already ? '已经取消回发' : '当前状态不能取消' },
-        card: { type: 'raw', data: this.confirmedStatusCard(current, s, this.knownOwnerP2pChat(parsed.chatId)).raw },
+        card: { type: 'raw', data: this.confirmedStatusCard(current, s, ownerP2p).raw },
       };
     }
 
@@ -2284,12 +2285,12 @@ export class PushService {
       const content = existing.status === 'sent' ? '已经回复过原群，不会重复发送'
         : existing.status === 'uncertain' ? '结果不确定，草稿已锁定，请先核查原群'
           : existing.status === 'cancelled' ? '已取消回发' : '正在处理，请勿重复点击';
-      return { toast: { type: 'info', content }, card: { type: 'raw', data: this.confirmedStatusCard(existing, s, this.knownOwnerP2pChat(parsed.chatId)).raw } };
+      return { toast: { type: 'info', content }, card: { type: 'raw', data: this.confirmedStatusCard(existing, s, ownerP2p).raw } };
     }
     if (parsed.value.rev && parsed.value.rev !== existing.text_hash) {
       return {
         toast: { type: 'warning', content: '正文已更新，请核对新卡片后再确认' },
-        card: { type: 'raw', data: this.confirmedStatusCard(existing, s, this.knownOwnerP2pChat(parsed.chatId)).raw },
+        card: { type: 'raw', data: this.confirmedStatusCard(existing, s, ownerP2p).raw },
       };
     }
 
@@ -2300,23 +2301,23 @@ export class PushService {
       const current = this.confirmedReplies.get(draftId, s.appId) ?? existing;
       return {
         toast: { type: 'info', content: '正文或状态已变化，请核对当前卡片' },
-        card: { type: 'raw', data: this.confirmedStatusCard(current, s, this.knownOwnerP2pChat(parsed.chatId)).raw },
+        card: { type: 'raw', data: this.confirmedStatusCard(current, s, ownerP2p).raw },
       };
     }
     if (parsed.messageId) this.confirmedReplies.attachCardMessage(draftId, s.appId, parsed.messageId);
     const cardMessageId = claimed.card_message_id || parsed.messageId;
-    const task = this.runConfirmedReply(claimed, s, cardMessageId);
+    const task = this.runConfirmedReply(claimed, s, cardMessageId, ownerP2p);
     const tracked = task.finally(() => {
       if (this.confirmedReplyTasks.get(draftId) === tracked) this.confirmedReplyTasks.delete(draftId);
     });
     this.confirmedReplyTasks.set(draftId, tracked);
     return {
       toast: { type: 'success', content: '已确认，正在以你的身份回发' },
-      card: { type: 'raw', data: this.confirmedStatusCard(claimed, s, this.knownOwnerP2pChat(parsed.chatId)).raw },
+      card: { type: 'raw', data: this.confirmedStatusCard(claimed, s, ownerP2p).raw },
     };
   }
 
-  private async runConfirmedReply(row: ConfirmedReplyRecord, s: PushSettings, messageId: string): Promise<void> {
+  private async runConfirmedReply(row: ConfirmedReplyRecord, s: PushSettings, messageId: string, ownerP2p: boolean): Promise<void> {
     try {
       await this.confirmedReplies.execute(row);
     } catch {
@@ -2327,7 +2328,7 @@ export class PushService {
     const client = this.ensureNativeClient(s);
     if (!client) return;
     try {
-      await client.updateCard(messageId, this.confirmedStatusCard(current, s).json, this.abort.signal);
+      await client.updateCard(messageId, this.confirmedStatusCard(current, s, ownerP2p).json, this.abort.signal);
     } catch {
       // The durable status and audit API remain correct even when Feishu card refresh fails.
     }

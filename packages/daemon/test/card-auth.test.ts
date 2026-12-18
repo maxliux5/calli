@@ -16,7 +16,7 @@ import {
   verifyCardLinkTicket,
   verifyShortSessionToken,
 } from '../src/card-auth.js';
-import { createHttpServer } from '../src/http.js';
+import { createHttpServer, createTicketRateLimiter, TICKET_RATE_LIMIT_MAX_KEYS } from '../src/http.js';
 import { PushService } from '../src/push.js';
 import { Store } from '../src/store.js';
 import type { ThreadManager } from '../src/threads.js';
@@ -181,6 +181,19 @@ test('POST /api/auth/ticket rate limits an address after 30 attempts per minute'
   }
 });
 
+test('ticket rate limiter sweeps expired keys and evicts oldest entries at its hard cap', () => {
+  const limiter = createTicketRateLimiter();
+  for (let i = 0; i < TICKET_RATE_LIMIT_MAX_KEYS + 100; i++) limiter.hit(`address-${i}`, NOW);
+  assert.equal(limiter.size, TICKET_RATE_LIMIT_MAX_KEYS);
+
+  const expiring = createTicketRateLimiter(8);
+  expiring.hit('a', NOW);
+  expiring.hit('b', NOW + 1000);
+  assert.equal(expiring.size, 2);
+  expiring.hit('c', NOW + 61_000);
+  assert.equal(expiring.size, 1, 'both expired windows are swept before inserting c');
+});
+
 test('ticket exchange is unavailable on trusted local or tokenless servers', async () => {
   const trusted = await authServer(SECRET, true);
   const tokenless = await authServer('');
@@ -209,10 +222,11 @@ test('PushService signs owner private cards but never group-topic cards', async 
   } as unknown as ThreadManager;
   const signer = createOwnerCardUrlSigner(SECRET, () => NOW);
   const push = new PushService(store, manager, { signOwnerUrl: signer });
-  store.saveHubSetting('push', { baseUrl: BASE, recipient: 'ou_owner', enabled: true });
+  store.saveHubSetting('push', { baseUrl: BASE, recipient: 'ou_owner', enabled: true, appId: 'app_test' });
 
   const replies: Array<{ card: string; inThread: boolean }> = [];
   const directCards: string[] = [];
+  const updatedCards: string[] = [];
   const client = {
     replyMessage: async (_messageId: string, _type: string, content: string, _key: string, inThread: boolean) => {
       replies.push({ card: content, inThread });
@@ -222,7 +236,7 @@ test('PushService signs owner private cards but never group-topic cards', async 
       directCards.push(content);
       return { messageId: 'om_direct', chatId: 'oc_owner' };
     },
-    updateCard: async () => undefined,
+    updateCard: async (_messageId: string, content: string) => { updatedCards.push(content); },
   };
   (push as unknown as { ensureNativeClient: () => unknown }).ensureNativeClient = () => client;
   (push as unknown as { isNativeMode: () => boolean }).isNativeMode = () => true;
@@ -263,6 +277,39 @@ test('PushService signs owner private cards but never group-topic cards', async 
     assert.equal(groupCard.includes('auth=ct1.'), false);
     assert.equal(groupCard.includes('auth%3Dct1.'), false);
     assert.equal(replies[1]!.inThread, true);
+
+    // A confirmation card with no stored message id can still be clicked in a group. Both the
+    // inline callback response and the asynchronous update must fail closed without a ticket.
+    const draft = push.confirmedReplies.create({
+      appId: 'app_test',
+      chatId: 'oc_source_group',
+      chatName: '群聊',
+      replyToMessageId: 'om_source_message',
+      threadId: 'thread-1',
+      sourceThreadId: 'thread-source',
+      text: '确认回发正文',
+    });
+    assert.ok(draft);
+    assert.equal(draft!.card_message_id, '');
+    (push.confirmedReplies as unknown as { execute: () => Promise<void> }).execute = async () => undefined;
+    const settings = (push as unknown as { settings: () => Record<string, unknown> }).settings();
+    const action = await (push as unknown as { handleConfirmedReplyAction: Function }).handleConfirmedReplyAction(
+      {
+        operatorOpenId: 'ou_owner', messageId: 'om_group_card', chatId: 'oc_group',
+        value: { a: 'cr_confirm', id: draft!.draft_id }, formValue: {}, option: '',
+      },
+      settings,
+      'cr_confirm',
+      draft!.draft_id,
+    ) as { card?: { data: unknown } };
+    await push.flushConfirmedReplies();
+    for (let i = 0; i < 100 && updatedCards.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    const inlineCard = JSON.stringify(action.card?.data ?? {});
+    assert.equal(inlineCard.includes('auth=ct1.'), false);
+    assert.equal(inlineCard.includes('auth%3Dct1.'), false);
+    assert.equal(updatedCards.length, 1);
+    assert.equal(updatedCards[0]!.includes('auth=ct1.'), false);
+    assert.equal(updatedCards[0]!.includes('auth%3Dct1.'), false);
 
     const reloaded = new PushService(store, manager, { signOwnerUrl: signer });
     assert.equal((reloaded as unknown as { knownOwnerP2pChat: (chatId: string) => boolean })

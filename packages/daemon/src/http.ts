@@ -91,6 +91,7 @@ const MAX_BODY = 1024 * 1024;
 // Ticket exchange is unauthenticated by design; a small per-address window makes guessing impractical.
 const TICKET_WINDOW_MS = 60_000;
 const TICKET_MAX_REQUESTS = 30;
+export const TICKET_RATE_LIMIT_MAX_KEYS = 2048;
 /** Turns can carry images as base64, so they get a larger limit than other requests. */
 const MAX_TURN_BODY = 45 * 1024 * 1024;
 // Everything that changes what the thread list shows: a thread's state and pending user requests.
@@ -179,6 +180,33 @@ async function readJson(req: IncomingMessage, limit = MAX_BODY): Promise<any> {
   } catch {
     throw new HttpError(400, 'invalid JSON body');
   }
+}
+
+/** Per-address ticket exchange windows. Request-time sweeping and key eviction keep this bounded. */
+export function createTicketRateLimiter(maxKeys = TICKET_RATE_LIMIT_MAX_KEYS) {
+  const requests = new Map<string, number[]>();
+  return {
+    get size(): number { return requests.size; },
+    hit(key: string, now = Date.now()): boolean {
+      for (const [address, hits] of requests) {
+        const recent = hits.filter(at => now - at < TICKET_WINDOW_MS);
+        if (recent.length) requests.set(address, recent);
+        else requests.delete(address);
+      }
+      const recent = requests.get(key) ?? [];
+      if (recent.length >= TICKET_MAX_REQUESTS) {
+        requests.set(key, recent);
+        return true;
+      }
+      if (!requests.has(key) && requests.size >= maxKeys) {
+        const oldest = requests.keys().next().value;
+        if (oldest !== undefined) requests.delete(oldest);
+      }
+      recent.push(now);
+      requests.set(key, recent);
+      return false;
+    },
+  };
 }
 
 function openSse(res: ServerResponse, privateStream = false): void {
@@ -304,24 +332,7 @@ function serveDownload(
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, push, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
-  const ticketRequests = new Map<string, number[]>();
-
-  const ticketRateLimited = (key: string): boolean => {
-    const now = Date.now();
-    const recent = (ticketRequests.get(key) ?? []).filter(at => now - at < TICKET_WINDOW_MS);
-    if (recent.length >= TICKET_MAX_REQUESTS) {
-      ticketRequests.set(key, recent);
-      return true;
-    }
-    recent.push(now);
-    ticketRequests.set(key, recent);
-    if (ticketRequests.size > 1000) {
-      for (const [address, hits] of ticketRequests) {
-        if (!hits.some(at => now - at < TICKET_WINDOW_MS)) ticketRequests.delete(address);
-      }
-    }
-    return false;
-  };
+  const ticketRateLimiter = createTicketRateLimiter();
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -348,7 +359,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       // Trusted local sockets need no session, and a tokenless hub has no secret with which to sign.
       if (trusted || !token) return sendJson(res, 404, { error: 'ticket_unavailable' });
       const address = req.socket.remoteAddress ?? 'unknown';
-      if (ticketRateLimited(address)) return sendJson(res, 429, { error: 'rate_limited' });
+      if (ticketRateLimiter.hit(address)) return sendJson(res, 429, { error: 'rate_limited' });
       const body = await readJson(req);
       const ticket = typeof body?.ticket === 'string' ? body.ticket : '';
       const checked = verifyCardLinkTicket(token, ticket);
