@@ -1058,6 +1058,8 @@ export const ja: Messages = {
   "push.address": "Calli のアドレス",
   "push.addressHint": "カード下部のリンクに使用（PC 版 Lark サイドバー対応・任意）",
   "push.optional": "任意",
+  "push.addressAuto": (url: string) => `自動: ${url}`,
+  "push.useCurrentAddress": "現在のアドレスを使用",
   "push.recent": "最近：",
   "push.none": "履歴なし",
   "push.test": "テストを送信",

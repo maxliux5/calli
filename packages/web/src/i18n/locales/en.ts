@@ -1060,6 +1060,8 @@ export const en: Messages = {
   "push.address": "Calli address",
   "push.addressHint": "Used for card open buttons (desktop Lark sidebar); optional",
   "push.optional": "Optional",
+  "push.addressAuto": (url: string) => `Auto: ${url}`,
+  "push.useCurrentAddress": "Use current address",
   "push.recent": "Recent:",
   "push.none": "No records yet",
   "push.test": "Send a test",

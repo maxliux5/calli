@@ -295,6 +295,29 @@ export function sidebarUrl(webUrl: string): string {
   return `https://applink.feishu.cn/client/web_url/open?mode=sidebar-semi&url=${encodeURIComponent(webUrl)}`;
 }
 
+/**
+ * Address used in card links. An explicit setting or public URL wins; a directly reachable
+ * non-loopback bind address works without configuration. Loopback/wildcard binds produce no URL
+ * rather than a link that can only open on the hub machine.
+ */
+export function resolveEffectiveBaseUrl(
+  configured: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const explicit = configured?.trim() || env.CALLI_PUBLIC_URL?.trim();
+  if (explicit) return explicit.replace(/\/+$/, '');
+  const host = env.CALLI_HOST?.trim();
+  if (!host) return '';
+  const normalized = host.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!normalized || normalized === '0.0.0.0' || normalized === '::' || normalized === '0:0:0:0:0:0:0:0'
+    || normalized === '::1' || normalized === '0:0:0:0:0:0:0:1'
+    || normalized === 'localhost' || normalized.endsWith('.localhost')
+    || normalized.startsWith('127.')) return '';
+  const port = env.CALLI_PORT?.trim() || '8787';
+  const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `http://${urlHost}:${port}`;
+}
+
 export function threadWebUrl(baseUrl: string, threadId: string | null, hostId?: string | null): string {
   const clean = baseUrl.trim().replace(/\/+$/, '');
   if (!clean || !isSafeHttpUrl(clean)) return '';
@@ -737,7 +760,7 @@ function fallbackCard(raw: Record<string, unknown>, openUrl?: string): Record<st
   const header = elementRecord(raw.header);
   const title = header?.title ? plainText(String(elementRecord(header.title)?.content ?? 'Calli')) : plainText('Calli');
   const template = typeof header?.template === 'string' ? header.template : 'blue';
-  const button = pageButton('打开会话', openUrl ?? '', 'primary');
+  const button = pageButton('打开会话', openUrl ?? '', 'default');
   return {
     schema: '2.0',
     config: { update_multi: true },
@@ -1025,7 +1048,7 @@ export function buildApprovalCard(opts: {
 
   if (opts.privacyMode) {
     card.note('已开启隐私模式：命令与工具详情不外发至飞书，请在 Calli 中查看并批准。');
-    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'primary'));
+    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'default'));
   } else {
     const toolName = opts.toolTitle || '需要你的批准';
     card.markdown(`**${escapeMarkdown(clipRunes(redactSensitive(toolName), 200))}**`);
@@ -1070,7 +1093,7 @@ export function buildApprovalCard(opts: {
       ) as CardButton);
     }
     if (buttons.length) card.buttons(...buttons);
-    const open = pageButton('打开会话', opts.openUrl, buttons.length ? 'default' : 'primary');
+    const open = pageButton('打开会话', opts.openUrl, 'default');
     card.appendToLinks(open);
   }
 
@@ -1133,20 +1156,20 @@ export function buildInputCard(opts: {
 
   if (opts.privacyMode) {
     card.note('已开启隐私模式：问题与计划正文不外发至飞书，请在 Calli 中查看并处理。');
-    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'primary'));
+    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'default'));
     return card.build(fallback, opts.openUrl);
   }
 
   if (opts.request.dispatch) {
     card.markdown(`**任务派发确认**\n${cardMarkdown(clipRunes(redactSensitive(opts.request.dispatch.task), 600))}`);
     card.note('派发参数（模型、权限、工作树）请在 Calli 网页版确认。');
-    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'primary'));
+    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'default'));
     return card.build(fallback, opts.openUrl);
   }
 
   if (hasSensitiveQuestion(opts.request.questions)) {
     card.note('此问题涉及敏感凭据或密码输入，禁止在飞书填写，请回到 Calli 处理。');
-    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'primary'));
+    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'default'));
     return card.build(fallback, opts.openUrl);
   }
 
@@ -1227,7 +1250,7 @@ export function buildInputCard(opts: {
 
   if (questions.length > MAX_FORM_QUESTIONS) {
     card.note(`共有 ${questions.length} 个问题，飞书卡片放不下，请回到 Calli 回答。`);
-    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'primary'));
+    card.appendToLinks(pageButton('打开会话', opts.openUrl, 'default'));
     return card.build(fallback, opts.openUrl);
   }
 
@@ -1342,6 +1365,8 @@ export function buildAgentDoneCard(opts: {
   nowMs?: number;
   answer: string;
   openUrl: string;
+  /** Number of tool starts in this turn; zero keeps the meta line compact. */
+  toolCount?: number;
   privacyMode: boolean;
   canReply: boolean;
   needsDecision?: boolean;
@@ -1378,11 +1403,12 @@ export function buildAgentDoneCard(opts: {
     }
     card.meta(
       when,
+      opts.toolCount && opts.toolCount > 0 ? `调用了 ${opts.toolCount} 次工具` : '',
       clipped ? '只展示开头，全文请到 Calli 查看' : '',
       opts.canReply ? '直接回复这张卡，即可继续给该线程发消息' : '',
     );
     appendDecisionControls(card, opts.decision);
-    card.buttons(pageButton('打开会话', opts.openUrl, 'primary'));
+    card.buttons(pageButton('打开会话', opts.openUrl, 'default'));
     if (cardFits(card.raw()) || limit <= AGENT_DONE_CLIP / 8 || opts.privacyMode) break;
     limit = Math.floor(limit / 2);
   }
@@ -1403,6 +1429,7 @@ export interface DigestEntry {
   durationMs: number;
   answer: string;
   openUrl: string;
+  toolCount?: number;
   atMs?: number;
   status?: 'done' | 'action' | 'error';
 }
@@ -1695,6 +1722,7 @@ function buildAssistantSummaryCard(opts: {
   title: string;
   body: string;
   openUrl: string;
+  openLabel?: string;
   nowMs?: number;
   decisionControls?: CardDecisionControls;
 }): BuiltCard {
@@ -1739,7 +1767,8 @@ function buildAssistantSummaryCard(opts: {
   }
   card.meta(localTime(nowMs));
   appendDecisionControls(card, opts.decisionControls);
-  card.appendToLinks(pageButton('打开助手', opts.openUrl, 'default'));
+  const openLabel = opts.openLabel ?? (opts.openUrl.includes('#/thread/') ? '打开会话' : '打开助手');
+  card.appendToLinks(pageButton(openLabel, opts.openUrl, 'default'));
   const fallback = [head, clipRunes(oneLine(opts.body), 2000), ...(opts.openUrl ? [`打开：${opts.openUrl}`] : [])]
     .filter(Boolean).join('\n');
   return card.build(fallback, opts.openUrl);
@@ -1749,6 +1778,7 @@ export function buildDecisionBriefCard(opts: {
   title: string;
   body: string;
   openUrl: string;
+  openLabel?: string;
   nowMs?: number;
   decision?: CardDecisionControls;
 }): BuiltCard {
@@ -1759,6 +1789,7 @@ export function buildSuperagentBatchCard(opts: {
   title: string;
   body: string;
   openUrl: string;
+  openLabel?: string;
   nowMs?: number;
   decision?: CardDecisionControls;
 }): BuiltCard {

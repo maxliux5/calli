@@ -917,6 +917,7 @@ export interface PushStatus {
   activeEventConsumer?: 'push-native' | 'feishu-chat' | 'none';
   defaultThreadId?: string | null;
   conflictWarning?: string | null;
+  resolvedBaseUrl?: string;
 }
 export interface LarkCliProfile { name: string; appId: string; brand: string; hasSecret: boolean; isDefault: boolean; userOpenId?: string }
 export interface LarkCliProfiles { profiles: LarkCliProfile[]; defaultProfile: string | null }
@@ -925,6 +926,7 @@ export interface PushConnectionStatus {
   activeEventConsumer: 'push-native' | 'feishu-chat' | 'none';
   defaultThreadId: string | null;
   conflictWarning: string | null;
+  resolvedBaseUrl: string;
   native: NativePushStatus;
   inQuietHours: boolean;
   latestRecord: PushRecord | null;

@@ -10,6 +10,7 @@ import {
   escapeMarkdown,
   escapeMarkdownSafe,
   localTime,
+  pageButton,
   type CardElement,
 } from './card.js';
 
@@ -544,7 +545,16 @@ export function withConfirmedReplyControls(card: BuiltCard, row: ConfirmedReplyR
   return { raw, json: JSON.stringify(raw), fallback: card.fallback };
 }
 
-export function confirmedReplyStatusCard(row: ConfirmedReplyRecord, nowMs = Date.now()): BuiltCard {
+export function confirmedReplyStatusCard(
+  row: ConfirmedReplyRecord,
+  nowMsOrOpenUrl: number | string = Date.now(),
+  openUrlOrNowMs: number | string = '',
+): BuiltCard {
+  // Keep the original (row, nowMs) call shape while allowing (row, openUrl[, nowMs]).
+  const nowMs = typeof nowMsOrOpenUrl === 'number'
+    ? nowMsOrOpenUrl
+    : typeof openUrlOrNowMs === 'number' ? openUrlOrNowMs : Date.now();
+  const openUrl = typeof nowMsOrOpenUrl === 'string' ? nowMsOrOpenUrl : String(openUrlOrNowMs || '');
   const terminal = row.status === 'sent' || row.status === 'cancelled' || row.status === 'uncertain';
   const color = row.status === 'failed' ? 'red' : terminal ? 'grey' : 'blue';
   const heading = row.status === 'sent'
@@ -576,6 +586,8 @@ export function confirmedReplyStatusCard(row: ConfirmedReplyRecord, nowMs = Date
       ],
     });
   }
-  const built = card.build(`[Calli] ${heading}`);
+  card.appendToLinks(pageButton('打开会话', openUrl, 'default'));
+  const fallback = [`[Calli] ${heading}`, ...(openUrl ? [`打开：${openUrl}`] : [])].join('\n');
+  const built = card.build(fallback, openUrl);
   return built;
 }

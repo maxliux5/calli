@@ -28,7 +28,7 @@ const idleSetup = { state: 'idle', url: null, reason: null, kind: null };
 const createUrl = 'https://example.invalid/authorize?fixture=calli';
 const loginUrl = 'https://example.invalid/authorize?fixture=login';
 
-async function setup(config: Record<string, unknown> = {}, options: { executable?: string; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number; native?: any } = {}) {
+async function setup(config: Record<string, unknown> = {}, options: { executable?: string; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number; native?: any; env?: NodeJS.ProcessEnv } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-feishu-'));
   const log = join(dir, 'calls.ndjson'), configFile = join(dir, 'config.json'), script = join(dir, 'events.ndjson');
   writeFileSync(log, ''); writeFileSync(script, ''); writeFileSync(configFile, JSON.stringify(config));
@@ -37,7 +37,7 @@ async function setup(config: Record<string, unknown> = {}, options: { executable
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
   const chat = new FeishuChat(store, manager, { executable: resolve('test/fixtures/fake-lark-feishu.mjs'), timeoutMs: 1000, retryMs: 20, setupTimeoutMs: 3000, ...options,
     env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: configFile, FAKE_LARK_EVENTS: script,
-      CALLI_TOKEN: 'fixture-secret', CALLI_TOOLS_KEY: 'fixture-secret', CALLI_UNKNOWN: 'fixture-secret' } });
+      CALLI_TOKEN: 'fixture-secret', CALLI_TOOLS_KEY: 'fixture-secret', CALLI_UNKNOWN: 'fixture-secret', ...options.env } });
   const calls = (): Call[] => readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
   const replies = () => calls().filter(call => call.args[3] === '+messages-reply');
   const settings = (extra: Record<string, unknown> = {}) => chat.putSettings({ enabled: true, agent: 'claude', cwd: dir, owner: 'ou_owner', ...extra });
@@ -229,6 +229,15 @@ for (const echoWeb of [false, true]) test(`web answers in linked threads obey ec
     if (echoWeb) { await h.sent(2); assert.equal(h.replies()[1].input, 'echo:from web'); } else { await pause(100); assert.equal(h.replies().length, 1); }
     const unrelated = await h.manager.createThread({ agent: 'claude', cwd: h.dir }); await h.manager.startTurn(unrelated.id, { text: 'unrelated' });
     await wait(() => h.store.listEventsOfType(unrelated.id, 'turn.done').length === 1); await pause(100); assert.equal(h.replies().length, echoWeb ? 2 : 1);
+  } finally { await h.close(); }
+});
+
+test('legacy reply links use the same automatic base URL as push cards', async () => {
+  const h = await setup({}, { env: { CALLI_PUBLIC_URL: '', CALLI_HOST: '203.0.113.8', CALLI_PORT: '9124' } });
+  try {
+    assert.equal((h.chat as any).link('thread_auto'), '\n\n打开：http://203.0.113.8:9124/#/thread/thread_auto');
+    h.store.saveHubSetting('push', { baseUrl: 'https://calli.example/' });
+    assert.equal((h.chat as any).link('thread_auto'), '\n\n打开：https://calli.example/#/thread/thread_auto');
   } finally { await h.close(); }
 });
 

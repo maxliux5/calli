@@ -10,6 +10,7 @@ import {
   buildAgentDoneCard,
   buildDecisionBriefCard,
   buildResolvedCard,
+  buildSuperagentBatchCard,
   splitSummaryBlocks,
   toCliCard,
   validateCardNesting,
@@ -249,6 +250,9 @@ test('proactive brief renders recommended/secondary/overflow options and each ch
       assert.equal(optionButtons[0]?.type, 'primary');
       assert.ok(optionButtons.slice(1).every(button => button.type === 'default'));
       assert.ok(card.json.includes('暂不执行'));
+      assert.ok(card.json.includes('"content":"打开会话"},"type":"default"'), 'a concrete assistant thread opens the conversation');
+      assert.ok(card.json.includes('https://calli.example/#/thread/router-1'));
+      assert.ok(!card.json.includes('打开助手'));
 
       const response = await click(h.push, row, choice);
       assert.deepEqual(h.answers.at(-1), { id: runId, answer: choice });
@@ -287,6 +291,8 @@ test('SuperAgent batch confirm restores archived target, starts it, and reports 
     let row = h.store.getLarkCardDecisionByKey('batch_archived', APP_ID)!;
     let card = h.queuedCard('batch_archived');
     assert.ok(callbackValues(card.raw).some(value => value.a === 'cd' && value.choice === 'ok'));
+    assert.ok(card.json.includes('https://calli.example/#/thread/worker_archived'));
+    assert.ok(card.json.includes('"content":"打开会话"},"type":"default"'));
     let response = await click(h.push, row, 'ok');
     assert.equal(h.updates[0]?.threadId, archived);
     assert.equal(h.updates[0]?.patch.archived, false);
@@ -359,6 +365,9 @@ test('AgentDone [进度] 需要你 gets 确定/暂不执行; confirm starts next
     const confirmThread = h.thread('worker_needs_confirm');
     h.store.updateThread(confirmThread, { unread: true, status: 'idle' });
     h.store.appendEvent(confirmThread, 'turn_needs_1', 'turn.started', { text: '修复' });
+    h.store.appendEvent(confirmThread, 'turn_needs_1', 'tool.start', { id: 'tool_1' });
+    h.store.appendEvent(confirmThread, 'turn_needs_1', 'tool.start', { id: 'tool_2' });
+    h.store.appendEvent(confirmThread, 'turn_previous', 'tool.start', { id: 'tool_old' });
     h.store.appendEvent(confirmThread, 'turn_needs_1', 'message.delta', {
       text: '两个方案需要你拍板。\n[进度] 需要你：选 A 还是 B',
     });
@@ -369,6 +378,8 @@ test('AgentDone [进度] 需要你 gets 确定/暂不执行; confirm starts next
     const confirmCard = h.queuedCard(confirmKey);
     assert.equal((confirmCard.raw.header as any).template, 'orange');
     assert.ok(confirmCard.json.includes('需要你'));
+    assert.ok(confirmCard.json.includes('调用了 2 次工具'), 'only tool starts in the finishing turn are counted');
+    assert.ok(confirmCard.json.includes('"content":"打开会话"},"type":"default"'));
     let row = h.store.getLarkCardDecisionByKey(confirmKey, APP_ID)!;
     assert.ok(callbackValues(confirmCard.raw).some(value => value.a === 'cd' && value.choice === 'ok'));
 
@@ -417,7 +428,7 @@ test('needs-you AgentDone stays independent when later ordinary completions upda
     const settings = (h.push as any).settings();
     const entry = (threadId: string, answer: string) => ({
       threadId, threadTitle: threadId, agent: 'claude', durationMs: 1000,
-      answer, openUrl: `https://calli.example/#/thread/${threadId}`, atMs: NOW,
+      answer, openUrl: `https://calli.example/#/thread/${threadId}`, toolCount: 3, atMs: NOW,
     });
 
     await (h.push as any).deliverAgentDoneNative(
@@ -426,6 +437,7 @@ test('needs-you AgentDone stays independent when later ordinary completions upda
     const decisionMessageId = sent[0]!.messageId;
     const decisionRow = h.store.getLarkCardDecisionByKey('digest_decision_1', APP_ID)!;
     assert.ok(JSON.parse(sent[0]!.content).body.elements.some((el: any) => JSON.stringify(el).includes('"a":"cd"')));
+    assert.ok(sent[0]!.content.includes('调用了 3 次工具'));
 
     await (h.push as any).deliverAgentDoneNative(entry(normalThread1, '普通完成 1'), 'digest_normal_1', settings);
     await (h.push as any).deliverAgentDoneNative(entry(normalThread2, '普通完成 2'), 'digest_normal_2', settings);
@@ -647,6 +659,16 @@ test('summary titles lose inline emphasis, informational sections are not 待决
   assert.ok(!cli.json.includes('"tag":"overflow"'));
   assert.ok(cli.json.includes(openUrl));
   assert.deepEqual(validateCardNesting(cli.raw), []);
+
+  const desk = buildDecisionBriefCard({
+    title: '助手汇总', body: '今天完成 3 项', openUrl: 'https://calli.example/#/desk', nowMs: NOW,
+  });
+  assert.ok(desk.json.includes('"content":"打开助手"},"type":"default"'));
+  assert.ok(!desk.json.includes('打开会话'));
+  const overridden = buildSuperagentBatchCard({
+    title: '助手汇总', body: '今天完成 3 项', openUrl, openLabel: '查看任务', nowMs: NOW,
+  });
+  assert.ok(overridden.json.includes('查看任务'));
 
   const resolved = buildResolvedCard({
     threadTitle: '调查决策', kindLabel: '调查决策',

@@ -1061,6 +1061,8 @@ export const zh = {
   "push.address": "Calli 地址",
   "push.addressHint": "用于卡片底部「打开会话」按钮（桌面飞书侧边栏打开），可不填",
   "push.optional": "可不填",
+  "push.addressAuto": (url: string) => `自动：${url}`,
+  "push.useCurrentAddress": "使用当前地址",
   "push.recent": "最近：",
   "push.none": "暂无记录",
   "push.test": "发一条测试",

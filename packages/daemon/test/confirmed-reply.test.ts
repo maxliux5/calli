@@ -380,7 +380,10 @@ test('8. cancel greys the card, HTTP audit is sanitized, and terminal states sur
     const row = h.create('取消这条正文');
     const response = await h.click(row, OWNER, 'cr_cancel');
     assert.equal(response.card.data.header.template, 'grey');
-    assert.ok(JSON.stringify(response.card.data).includes('已取消回发'));
+    const cancelledCard = JSON.stringify(response.card.data);
+    assert.ok(cancelledCard.includes('已取消回发'));
+    assert.ok(cancelledCard.includes('"content":"打开会话"},"type":"default"'), 'terminal status keeps a secondary open-thread button');
+    assert.ok(cancelledCard.includes('"default_url":"https://example.invalid/#/thread/research-thread"'));
     assert.equal(h.row(row.draft_id).status, 'cancelled');
     const audit = await h.api('');
     assert.equal(audit.status, 200);

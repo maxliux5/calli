@@ -31,6 +31,19 @@ function shortAppId(id: string): string {
   return id.length > 14 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
 }
 
+/** A remote browser origin can be pasted into the card-link setting; loopback cannot. */
+function usableWebOrigin(raw: string): string {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+    const host = url.hostname.toLowerCase();
+    if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '[::1]' || host.startsWith('127.')) return '';
+    return url.origin;
+  } catch {
+    return '';
+  }
+}
+
 function reasonText(value: string | null): string {
   switch (value) {
     case 'cli_missing': return t('push.cliMissing');
@@ -156,6 +169,11 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
   const native = connection?.native;
   const registerWaiting = native?.register.state === 'waiting';
   const pairingActive = Boolean(native?.pairing);
+  const currentOrigin = usableWebOrigin(typeof window === 'undefined' ? '' : window.location.origin);
+  const showUseCurrentAddress = Boolean(value && currentOrigin && value.baseUrl.replace(/\/+$/, '') !== currentOrigin);
+  const addressPlaceholder = !value?.baseUrl.trim() && connection?.resolvedBaseUrl
+    ? t('push.addressAuto', connection.resolvedBaseUrl)
+    : t('push.optional');
 
   // Poll the lightweight connection snapshot while registration or pairing is in progress.
   useEffect(() => {
@@ -785,13 +803,25 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
             </button>
           </div>
 
-          <label className="personal-setting-line">
+          <div className="personal-setting-line">
             <span>
               {t('push.address')}
               <small>{t('push.addressHint')}</small>
             </span>
-            <input placeholder={t('push.optional')} value={value.baseUrl} onChange={(e) => setValue({ ...value, baseUrl: e.target.value })} />
-          </label>
+            <span className="push-address-control">
+              <input
+                aria-label={t('push.address')}
+                placeholder={addressPlaceholder}
+                value={value.baseUrl}
+                onChange={(e) => setValue({ ...value, baseUrl: e.target.value })}
+              />
+              {showUseCurrentAddress && <button
+                type="button"
+                className="ghost push-address-use"
+                onClick={() => setValue(current => current ? { ...current, baseUrl: currentOrigin } : current)}
+              >{t('push.useCurrentAddress')}</button>}
+            </span>
+          </div>
 
           {/* Notification triggers */}
           <div className="personal-setting-line">

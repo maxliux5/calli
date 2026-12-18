@@ -15,7 +15,7 @@ import { BorrowingService } from '../src/borrowing.js';
 import { borrowingServer } from '../src/borrowing-server.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
 import { PushService } from '../src/push.js';
-import { threadWebUrl } from '../src/lark/card.js';
+import { resolveEffectiveBaseUrl, threadWebUrl } from '../src/lark/card.js';
 import type { EventType } from '../src/events.js';
 const exec = promisify(execFile);
 const wait = async (fn: () => boolean | Promise<boolean>) => { for (let i = 0; i < 500; i++) { if (await fn()) return; await new Promise(r => setTimeout(r, 10)); } throw new Error('timed out'); };
@@ -25,7 +25,20 @@ test('thread web URLs add the machine query only for a remote host', () => {
   assert.equal(threadWebUrl('https://calli.example', 'thread-1', 'local'), 'https://calli.example/#/thread/thread-1');
   assert.equal(threadWebUrl('https://calli.example', 'thread-1', 'devbox'), 'https://calli.example/#/thread/thread-1?machine=devbox');
 });
-async function setup(options: { executable?: string; timeoutMs?: number } = {}) {
+
+test('effective card addresses prefer explicit/public URLs and never invent loopback links', () => {
+  const env = { CALLI_PUBLIC_URL: 'https://public.example/', CALLI_HOST: '203.0.113.7', CALLI_PORT: '9123' };
+  assert.equal(resolveEffectiveBaseUrl('https://configured.example/', env), 'https://configured.example');
+  assert.equal(resolveEffectiveBaseUrl('  ', env), 'https://public.example');
+  assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: '203.0.113.7', CALLI_PORT: '9123' }), 'http://203.0.113.7:9123');
+  assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: '2001:db8::7', CALLI_PORT: '9123' }), 'http://[2001:db8::7]:9123');
+  assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: 'calli.example' }), 'http://calli.example:8787');
+  for (const host of ['', '0.0.0.0', '::', '127.0.0.1', '127.0.0.9', '::1', 'localhost', 'loopback.localhost']) {
+    assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: host, CALLI_PORT: '9123' }), '', host);
+  }
+  assert.equal(resolveEffectiveBaseUrl('', { CALLI_PUBLIC_URL: 'https://public.example', CALLI_HOST: '127.0.0.1' }), 'https://public.example');
+});
+async function setup(options: { executable?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-push-'));
   const log = join(dir, 'calls'), config = join(dir, 'config'); writeFileSync(log, ''); writeFileSync(config, '{}');
   const store = new Store(dir);
@@ -33,7 +46,7 @@ async function setup(options: { executable?: string; timeoutMs?: number } = {}) 
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
   let now = Date.now();
   const push = new PushService(store, manager, { executable: resolve('test/fixtures/fake-lark-cli.mjs'), timeoutMs: 1000, retryMs: 1, ...options,
-    env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: config, CALLI_TOKEN: 'secret', CALLI_TOKEN: 'secret', CALLI_TOOLS_KEY: 'secret', CALLI_OTHER: 'secret' }, now: () => now });
+    env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: config, CALLI_TOKEN: 'secret', CALLI_TOKEN: 'secret', CALLI_TOOLS_KEY: 'secret', CALLI_OTHER: 'secret', ...options.env }, now: () => now });
   const service = new BorrowingService(store, manager, adapters, dir, join(dir, 'tools.sock'));
   const socket = borrowingServer(service); await listenPrivate(socket, service.socket);
   const server = createHttpServer({ manager, push, token: 'test', version: 'test', webDir: null });
@@ -70,6 +83,23 @@ test('push settings persist, test uses bot argv/stdin, safe links, scrubbed envi
     assert.equal((await (await h.api('status')).json()).records.length, 2);
   } finally { await h.close(); }
 });
+test('status exposes the auto address without persisting it, and cards use it', async () => {
+  const h = await setup({ env: { CALLI_PUBLIC_URL: '', CALLI_HOST: '203.0.113.7', CALLI_PORT: '9123' } });
+  try {
+    const status = await (await h.api('status?summary=true')).json();
+    assert.equal(status.resolvedBaseUrl, 'http://203.0.113.7:9123');
+    const connection = await (await h.api('connection')).json();
+    assert.equal(connection.resolvedBaseUrl, 'http://203.0.113.7:9123');
+    assert.equal((await (await h.api('settings')).json()).baseUrl, '');
+
+    h.push.putSettings({ enabled: true });
+    assert.equal(h.store.hubSetting<any>('push', {}).baseUrl, '', 'saving another setting must not persist the derived URL');
+    h.push.sendDecisionBrief('auto-base', '自动地址', '正文', h.thread.id);
+    await wait(() => h.sent().length === 1);
+    assert.ok(h.sent()[0].input.includes(`http://203.0.113.7:9123/#/thread/${h.thread.id}`));
+  } finally { await h.close(); }
+});
+
 test('cliProfile is validated and prepended to every legacy CLI invocation', async () => {
   const h = await setup(); try {
     assert.equal(h.push.putSettings({ cliProfile: 'calli' }).cliProfile, 'calli');

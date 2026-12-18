@@ -10,6 +10,7 @@ import type { StoredEvent } from './events.js';
 import { turnOrigin, turnOutcome } from './lifecycle.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
+import { resolveEffectiveBaseUrl } from './lark/card.js';
 
 /** Talking to Calli from Feishu: one private chat with a bot of its own, one Calli thread per conversation. */
 export interface FeishuSettings {
@@ -407,7 +408,10 @@ export class FeishuChat {
 
   // --- answering ---
 
-  private baseUrl(): string { return this.store.hubSetting<{ baseUrl?: string }>('push', {}).baseUrl ?? ''; }
+  private baseUrl(): string {
+    const configured = this.store.hubSetting<{ baseUrl?: string }>('push', {}).baseUrl ?? '';
+    return resolveEffectiveBaseUrl(configured, this.options.env ?? process.env);
+  }
   private link(threadId: string): string { const base = this.baseUrl(); return base ? `\n\n打开：${base}/#/thread/${encodeURIComponent(threadId)}` : ''; }
 
   private unawait(threadId: string, id: string): void {

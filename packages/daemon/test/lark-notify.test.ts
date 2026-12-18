@@ -745,7 +745,7 @@ test('Persona card primitives, every notification type and CLI rendering obey Ca
     ['question', buildInputCard({ inputId: 'in1', threadId: 'th1', threadTitle: '数据库', agent: 'claude', time: '10:00', request: { kind: 'question', questions: [question] } as any, openUrl, privacyMode: false })],
     ['plan', buildInputCard({ inputId: 'in2', threadId: 'th1', threadTitle: '部署', agent: 'claude', time: '10:00', request: { kind: 'plan', plan: '1. build\n2. ship', questions: [{ id: 'p', question: '确认', options: [{ value: 'run', label: '批准执行' }, { value: 'revise', label: '修改' }] }] } as any, openUrl, privacyMode: false })],
     ['resolved', buildResolvedCard({ threadTitle: '数据库', kindLabel: '提问', askedSummary: '使用哪个数据库？', outcome: '已回答：PostgreSQL', openUrl })],
-    ['done', buildAgentDoneCard({ threadTitle: '修复认证', agent: 'claude', durationMs: 90_000, time: '10:00', nowMs: now, answer: '完成。\n\n测试通过。', openUrl, privacyMode: false, canReply: true })],
+    ['done', buildAgentDoneCard({ threadTitle: '修复认证', agent: 'claude', durationMs: 90_000, time: '10:00', nowMs: now, answer: '完成。\n\n测试通过。', openUrl, toolCount: 28, privacyMode: false, canReply: true })],
     ['digest', buildAgentDigestCard({ total: 2, nowMs: now, privacyMode: false, entries: [
       { threadId: '1', threadTitle: '修复认证', agent: 'claude', durationMs: 1000, answer: '完成', openUrl, atMs: now, status: 'done' },
       { threadId: '2', threadTitle: '发布', agent: 'claude', durationMs: 1000, answer: 'traceback', openUrl, atMs: now, status: 'error' },
@@ -781,6 +781,11 @@ test('Persona card primitives, every notification type and CLI rendering obey Ca
       assert.ok(!card.json.includes('"tag":"button"'));
       assert.ok(card.json.includes('[打开会话]('));
       assert.ok(card.json.includes('**✓ 已回答：PostgreSQL**'));
+    }
+    if (name === 'done') {
+      assert.ok(card.json.includes('调用了 28 次工具'));
+      assert.ok(card.json.includes('"content":"打开会话"},"type":"default"'));
+      assert.ok(!card.json.includes('"type":"primary"'), 'completion has only a quiet secondary navigation button');
     }
     const cli = toCliCard(card, openUrl);
     assert.ok(!cli.json.includes('"tag":"form"'), `${name}: CLI form`);

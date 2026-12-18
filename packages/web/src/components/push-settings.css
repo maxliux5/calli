@@ -179,6 +179,25 @@
   background: var(--hover);
 }
 
+.push-settings .push-address-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 52%;
+  min-width: 0;
+}
+
+.push-settings .push-address-control input {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.push-settings .push-address-use {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .push-settings .push-quiet-range {
   display: flex;
   align-items: center;
@@ -251,6 +270,20 @@
 
   .push-settings .personal-setting-line input {
     width: 100%;
+  }
+
+  .push-settings .push-address-control {
+    flex-basis: 100%;
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .push-settings .push-address-control input {
+    flex-basis: 100%;
+  }
+
+  .push-settings .push-address-use {
+    margin-left: auto;
   }
 
   .push-settings .push-quiet-range {

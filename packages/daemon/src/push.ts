@@ -29,6 +29,7 @@ import {
   oneLine,
   pageButton,
   redactSensitive,
+  resolveEffectiveBaseUrl,
   threadWebUrl,
   toCliCard as renderCliCard,
   type BuiltCard,
@@ -79,6 +80,8 @@ import {
   type ConfirmedReplySettings,
   type ResearchReplySource,
 } from './lark/confirmed-reply.js';
+
+export { resolveEffectiveBaseUrl };
 
 export type PushTransport = 'native' | 'cli';
 export type DonePushMode = 'off' | 'long' | 'always';
@@ -298,6 +301,8 @@ export interface UnifiedFeishuStatus {
   activeEventConsumer: 'push-native' | 'feishu-chat' | 'none';
   defaultThreadId: string | null;
   conflictWarning: string | null;
+  /** Address currently used in card links; the stored baseUrl itself may stay empty. */
+  resolvedBaseUrl: string;
 }
 type QueueItem = {
   record: PushRecord;
@@ -339,6 +344,10 @@ function defaultSettings(): PushSettings {
 
 function stableIdempotencyKey(raw: string): string {
   return createHash('sha256').update(raw).digest('hex').slice(0, 44);
+}
+
+function turnToolCount(events: StoredEvent[], turnId: string | null): number {
+  return events.filter(event => event.type === 'tool.start' && event.turnId === turnId).length;
 }
 
 /** Renders a notification for lark-cli without WebSocket-only controls. */
@@ -463,6 +472,15 @@ export class PushService {
     };
   }
 
+  private effectiveBaseUrl(settings: PushSettings): string {
+    return resolveEffectiveBaseUrl(settings.baseUrl, this.options.env ?? process.env);
+  }
+
+  private confirmedStatusCard(row: ConfirmedReplyRecord, settings = this.settings()): BuiltCard {
+    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), row.thread_id);
+    return confirmedReplyStatusCard(row, undefined, openUrl);
+  }
+
   attachConfirmedReplyHosts(hosts: ConfirmedReplyHostRegistry): void {
     this.confirmedReplies.attachHosts(hosts);
   }
@@ -504,7 +522,7 @@ export class PushService {
       const client = this.ensureNativeClient();
       if (client) {
         try {
-          await client.updateCard(updated.card_message_id, confirmedReplyStatusCard(updated).json, this.abort.signal);
+          await client.updateCard(updated.card_message_id, this.confirmedStatusCard(updated).json, this.abort.signal);
           cardUpdated = true;
         } catch {
           // The old card's revision hash no longer matches, so its confirm button cannot send stale text.
@@ -635,6 +653,7 @@ export class PushService {
       activeEventConsumer: this.isNativeEventConsumer() ? 'push-native' : legacy.enabled ? 'feishu-chat' : 'none',
       defaultThreadId: this.defaultThreadId(),
       conflictWarning: warning,
+      resolvedBaseUrl: this.effectiveBaseUrl(s),
     };
   }
 
@@ -1143,7 +1162,8 @@ export class PushService {
       return record;
     }
     const bounded = [...body.trim()].slice(0, 2000).join('');
-    const openUrl = threadWebUrl(settings.baseUrl, assistantThreadId, hostId) || deskWebUrl(settings.baseUrl);
+    const baseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = (assistantThreadId ? threadWebUrl(baseUrl, assistantThreadId, hostId) : '') || deskWebUrl(baseUrl);
     // Research replies own a separate explicit-identity confirmation flow. Never mix the generic
     // allow/continue action into a card that can carry cr_confirm.
     const decisionControls = decision && !replyTarget
@@ -1229,11 +1249,15 @@ export class PushService {
       return record;
     }
     const time = this.formatTime(now);
+    const baseUrl = this.effectiveBaseUrl(settings);
+    const singleThreadId = decision?.threadId?.trim();
+    const openUrl = (singleThreadId ? threadWebUrl(baseUrl, singleThreadId) : '') || deskWebUrl(baseUrl);
+    const openLabel = openUrl.includes('#/thread/') ? '打开会话' : '打开助手';
     const fullBody = [
       `[Calli] 助手汇总 · ${title}`,
       `助手 · ${time}`,
       body,
-      ...(settings.baseUrl ? [`打开助手：${settings.baseUrl}/#/desk`] : []),
+      ...(openUrl ? [`${openLabel}：${openUrl}`] : []),
     ].join('\n');
     const actionableDecision = decision?.kind === 'needs_user' ? undefined : decision;
     const targetId = actionableDecision
@@ -1253,7 +1277,7 @@ export class PushService {
     const card = buildSuperagentBatchCard({
       title: `助手汇总 · ${title}`,
       body,
-      openUrl: deskWebUrl(settings.baseUrl),
+      openUrl,
       nowMs: now,
       decision: decisionAction ? this.prepareCardDecision(settings, key, decisionAction) : undefined,
     });
@@ -1384,8 +1408,8 @@ export class PushService {
       ? payload.threadTitle
       : (openThreadId ? this.store.getThread(openThreadId)?.title : '') ?? 'Calli';
     const openUrl = (openThreadId
-      ? threadWebUrl(settings.baseUrl, openThreadId, hostId)
-      : deskWebUrl(settings.baseUrl)) || deskWebUrl(settings.baseUrl);
+      ? threadWebUrl(this.effectiveBaseUrl(settings), openThreadId, hostId)
+      : deskWebUrl(this.effectiveBaseUrl(settings))) || deskWebUrl(this.effectiveBaseUrl(settings));
     return buildResolvedCard({
       threadTitle: threadTitle || 'Calli',
       kindLabel: typeof payload.kindLabel === 'string' && payload.kindLabel
@@ -1443,7 +1467,7 @@ export class PushService {
     const time = this.formatTime(now);
     const label = input.kind === 'summary' ? '督办完成' : '督办待你处理';
     const clipped = [...input.summary.trim()].slice(0, 500).join('');
-    const openUrl = threadWebUrl(settings.baseUrl, input.threadId);
+    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), input.threadId);
     const body = [
       `[Calli] ${label} · ${record.title}`,
       `${thread?.agent ?? 'Calli'} · ${time}`,
@@ -1668,7 +1692,9 @@ export class PushService {
     if (this.manager.topicSupervision.isSupervisedBranch(threadId)) return;
 
     const now = this.now();
-    const answer = turnAnswer(this.store.listEvents(threadId, 0, -1), turnId, 12_000);
+    const events = this.store.listEvents(threadId, 0, -1);
+    const answer = turnAnswer(events, turnId, 12_000);
+    const toolCount = turnToolCount(events, turnId);
     if (this.isNativeMode(settings)) {
       const entry: DigestEntry = {
         threadId,
@@ -1676,7 +1702,8 @@ export class PushService {
         agent: thread.agent || 'Calli',
         durationMs,
         answer,
-        openUrl: threadWebUrl(settings.baseUrl, threadId),
+        openUrl: threadWebUrl(this.effectiveBaseUrl(settings), threadId),
+        toolCount,
         atMs: now,
       };
       this.digestChain = this.digestChain
@@ -1695,7 +1722,7 @@ export class PushService {
       return;
     }
     const time = this.formatTime(now);
-    const openUrl = threadWebUrl(settings.baseUrl, threadId);
+    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), threadId);
     const decision = this.agentDoneDecision(settings, key, threadId, thread.title || 'Calli', answer);
     const card = buildAgentDoneCard({
       threadTitle: thread.title || 'Calli',
@@ -1705,6 +1732,7 @@ export class PushService {
       nowMs: now,
       answer,
       openUrl,
+      toolCount,
       privacyMode: settings.privacyMode,
       // lark-cli has no inbound WebSocket listener, so replying to the card cannot continue the thread.
       canReply: false,
@@ -1743,6 +1771,7 @@ export class PushService {
       nowMs: now,
       answer: entry.answer,
       openUrl: entry.openUrl,
+      toolCount: entry.toolCount,
       privacyMode: settings.privacyMode,
       canReply: true,
       needsDecision: decision.needsDecision,
@@ -1904,7 +1933,7 @@ export class PushService {
     const threadTitle = thread?.title ?? 'Calli';
     const agent = thread?.agent ?? 'Calli';
     const time = this.formatTime(now);
-    const openUrl = threadWebUrl(settings.baseUrl, threadId);
+    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), threadId);
 
     const key = `${threadId}:${ev.seq}`;
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind, threadId, title: threadTitle, result: 'queued', reason: null };
@@ -2021,7 +2050,7 @@ export class PushService {
       kindLabel: card.kind === 'approval' ? '审批' : card.kind === 'plan' ? '计划' : '提问',
       askedSummary: s.privacyMode ? '' : card.askedSummary,
       outcome,
-      openUrl: threadWebUrl(s.baseUrl, card.threadId),
+      openUrl: threadWebUrl(this.effectiveBaseUrl(s), card.threadId),
     });
     try {
       await client.updateCard(card.messageId, grey.json, this.abort.signal);
@@ -2068,7 +2097,7 @@ export class PushService {
     if (kind === 'notice' && threadId) this.notices.set(threadId, now);
 
     const time = this.formatTime(now);
-    const openUrl = brief ? deskWebUrl(settings.baseUrl) : threadWebUrl(settings.baseUrl, threadId);
+    const openUrl = brief ? deskWebUrl(this.effectiveBaseUrl(settings)) : threadWebUrl(this.effectiveBaseUrl(settings), threadId);
     const body = brief
       ? [`[Calli] ${brief.title}`, brief.text, ...(openUrl ? [`打开：${openUrl}`] : [])].join('\n')
       : [
@@ -2080,7 +2109,7 @@ export class PushService {
 
     let card: BuiltCard;
     if (kind === 'test') {
-      card = buildTestCard({ time, nowMs: now, openUrl: settings.baseUrl, botName: this.nativeMeta().botName });
+      card = buildTestCard({ time, nowMs: now, openUrl: this.effectiveBaseUrl(settings), botName: this.nativeMeta().botName });
     } else if (kind === 'failure') {
       card = buildFailureCard({
         threadTitle: record.title,
@@ -2188,14 +2217,14 @@ export class PushService {
       if (existing.status === 'pending' || existing.status === 'failed') {
         const cancelled = this.confirmedReplies.cancel(draftId, s.appId);
         if (cancelled) {
-          return { toast: { type: 'success', content: '已取消回发' }, card: { type: 'raw', data: confirmedReplyStatusCard(cancelled).raw } };
+          return { toast: { type: 'success', content: '已取消回发' }, card: { type: 'raw', data: this.confirmedStatusCard(cancelled, s).raw } };
         }
       }
       const current = this.confirmedReplies.get(draftId, s.appId) ?? existing;
       const already = current.status === 'cancelled';
       return {
         toast: { type: already ? 'info' : 'warning', content: already ? '已经取消回发' : '当前状态不能取消' },
-        card: { type: 'raw', data: confirmedReplyStatusCard(current).raw },
+        card: { type: 'raw', data: this.confirmedStatusCard(current, s).raw },
       };
     }
 
@@ -2203,12 +2232,12 @@ export class PushService {
       const content = existing.status === 'sent' ? '已经回复过原群，不会重复发送'
         : existing.status === 'uncertain' ? '结果不确定，草稿已锁定，请先核查原群'
           : existing.status === 'cancelled' ? '已取消回发' : '正在处理，请勿重复点击';
-      return { toast: { type: 'info', content }, card: { type: 'raw', data: confirmedReplyStatusCard(existing).raw } };
+      return { toast: { type: 'info', content }, card: { type: 'raw', data: this.confirmedStatusCard(existing, s).raw } };
     }
     if (parsed.value.rev && parsed.value.rev !== existing.text_hash) {
       return {
         toast: { type: 'warning', content: '正文已更新，请核对新卡片后再确认' },
-        card: { type: 'raw', data: confirmedReplyStatusCard(existing).raw },
+        card: { type: 'raw', data: this.confirmedStatusCard(existing, s).raw },
       };
     }
 
@@ -2219,7 +2248,7 @@ export class PushService {
       const current = this.confirmedReplies.get(draftId, s.appId) ?? existing;
       return {
         toast: { type: 'info', content: '正文或状态已变化，请核对当前卡片' },
-        card: { type: 'raw', data: confirmedReplyStatusCard(current).raw },
+        card: { type: 'raw', data: this.confirmedStatusCard(current, s).raw },
       };
     }
     if (parsed.messageId) this.confirmedReplies.attachCardMessage(draftId, s.appId, parsed.messageId);
@@ -2231,7 +2260,7 @@ export class PushService {
     this.confirmedReplyTasks.set(draftId, tracked);
     return {
       toast: { type: 'success', content: '已确认，正在以你的身份回发' },
-      card: { type: 'raw', data: confirmedReplyStatusCard(claimed).raw },
+      card: { type: 'raw', data: this.confirmedStatusCard(claimed, s).raw },
     };
   }
 
@@ -2246,7 +2275,7 @@ export class PushService {
     const client = this.ensureNativeClient(s);
     if (!client) return;
     try {
-      await client.updateCard(messageId, confirmedReplyStatusCard(current).json, this.abort.signal);
+      await client.updateCard(messageId, this.confirmedStatusCard(current, s).json, this.abort.signal);
     } catch {
       // The durable status and audit API remain correct even when Feishu card refresh fails.
     }
@@ -2273,14 +2302,15 @@ export class PushService {
       : undefined;
     const startMs = started?.ts ? Date.parse(started.ts) : route.createdAt;
     const durationMs = Math.max(0, now - (Number.isFinite(startMs) ? startMs : route.createdAt));
-    const openUrl = threadWebUrl(settings.baseUrl, route.threadId);
+    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), route.threadId);
     const title = thread?.title || 'Calli';
     const agent = thread?.agent || 'Calli';
     const key = `feishu-turn:${ev.turnId ?? route.routeId}:${ev.seq}`;
     let card: BuiltCard;
     let kind: PushKind = 'done';
     if (end.outcome === 'ok') {
-      const answer = turnAnswer(this.store.listEvents(route.threadId, 0, -1), ev.turnId, 12_000) || '（没有文字回答）';
+      const events = this.store.listEvents(route.threadId, 0, -1);
+      const answer = turnAnswer(events, ev.turnId, 12_000) || '（没有文字回答）';
       const decision = this.agentDoneDecision(settings, key, route.threadId, title, answer);
       card = buildAgentDoneCard({
         threadTitle: title,
@@ -2290,6 +2320,7 @@ export class PushService {
         nowMs: now,
         answer,
         openUrl,
+        toolCount: turnToolCount(events, ev.turnId),
         privacyMode: settings.privacyMode,
         canReply: true,
         needsDecision: decision.needsDecision,
@@ -2419,7 +2450,7 @@ export class PushService {
                     kindLabel: openCardMeta.kind === 'approval' ? '审批' : openCardMeta.kind === 'plan' ? '计划' : '提问',
                     askedSummary: settings.privacyMode ? '' : openCardMeta.askedSummary,
                     outcome: '已处理',
-                    openUrl: threadWebUrl(settings.baseUrl, openCardMeta.threadId),
+                    openUrl: threadWebUrl(this.effectiveBaseUrl(settings), openCardMeta.threadId),
                   });
                   await client.updateCard(sent.messageId, grey.json, this.abort.signal).catch(() => undefined);
                 } else {
@@ -2720,7 +2751,7 @@ export class PushService {
     const openCard = this.openCards.get(id);
     const threadId = openCard?.threadId ?? (kind === 'resume' ? id : null);
     const threadTitle = openCard?.threadTitle ?? (threadId ? this.store.getThread(threadId)?.title : null) ?? 'Calli';
-    const openUrl = threadWebUrl(s.baseUrl, threadId);
+    const openUrl = threadWebUrl(this.effectiveBaseUrl(s), threadId);
 
     const greyResponse = (toastType: 'success' | 'info', toastText: string, kindLabel: string, outcome: string): CardCallbackResponse => {
       const card = buildResolvedCard({
@@ -3072,8 +3103,9 @@ export class PushService {
       .tag(opts.tag ?? 'Calli', 'neutral')
       .markdown(safeBody);
     if (opts.action) card.buttons(callbackButton(opts.action.label, 'primary', opts.action.value));
-    if (opts.openUrl) {
-      const open = pageButton('打开会话', opts.openUrl, 'default');
+    const openUrl = opts.openUrl ?? (opts.threadId ? threadWebUrl(this.effectiveBaseUrl(s), opts.threadId) : '');
+    if (openUrl) {
+      const open = pageButton('打开会话', openUrl, 'default');
       if (open) card.appendToLinks(open);
     }
     const built = card.build(safeBody);
@@ -3203,7 +3235,7 @@ export class PushService {
       command.command === 'new' ? '直接回复这张卡片或在原消息下继续，即可接着这个线程聊。' : '接下来在这个话题里的消息会进入默认主对话。',
       {
         key: `slash-${command.command}`, tag: command.command === 'new' ? '新线程' : '主对话', threadId,
-        openUrl: threadWebUrl(this.settings().baseUrl, threadId),
+        openUrl: threadWebUrl(this.effectiveBaseUrl(this.settings()), threadId),
       },
     );
     if (thread?.archivedAt) {
@@ -3265,7 +3297,7 @@ export class PushService {
       void this.ensureNativeClient(this.settings())?.react(msg.messageId, 'DONE', this.abort.signal).catch(() => undefined);
       await this.replySystemCard(msg, '命令对话已就绪', '直接回复这张卡片或在原消息下继续，即可接着这个会话聊。', {
         key: `command-ready:${rule.command}`, tag: rule.command, threadId,
-        openUrl: threadWebUrl(this.settings().baseUrl, threadId),
+        openUrl: threadWebUrl(this.effectiveBaseUrl(this.settings()), threadId),
       });
       return;
     }
@@ -3467,7 +3499,7 @@ export class PushService {
           kindLabel: card.kind === 'approval' ? '审批' : card.kind === 'plan' ? '计划' : '提问',
           askedSummary: s.privacyMode ? '' : card.askedSummary,
           outcome: '已结束',
-          openUrl: threadWebUrl(s.baseUrl, card.threadId),
+          openUrl: threadWebUrl(this.effectiveBaseUrl(s), card.threadId),
         });
         await client.updateCard(card.messageId, grey.json, this.abort.signal).catch(() => undefined);
         continue;
