@@ -31,6 +31,7 @@ import { LarkEvents } from './channels/lark-events.js';
 import { LarkResearchCoordinator } from './lark-research.js';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { createOwnerCardUrlSigner } from './card-auth.js';
 
 export const VERSION = '0.1.0';
 
@@ -39,6 +40,7 @@ async function main(): Promise<void> {
   loadDotEnv();
   adoptLegacyEnv();
   const config = loadConfig();
+  const signOwnerUrl = createOwnerCardUrlSigner(config.token);
 
   // Empty CALLI_WORKDIRS means "only the directory the daemon was started in".
   const workdirs = config.workdirs.length > 0 ? config.workdirs : [process.cwd()];
@@ -114,6 +116,7 @@ async function main(): Promise<void> {
     const activeLogin = registry.activeLogin(item.id);
     return activeLogin ? { ...item, activeLogin } : item;
   }));
+  manager.personal.proactive.attachOwnerUrlSigner(signOwnerUrl);
   // The session list scans once here (it asks the manager for the allowed directories) and then
   // only when a request finds it stale; the meter keeps its own timer, files only. Stopped in
   // shutdown with everything else.
@@ -126,13 +129,14 @@ async function main(): Promise<void> {
   manager.personal.ledger.backfill();
   const workerReports = new WorkerReports(manager);
   workerReports.start();
-  const push = new PushService(store, manager);
+  const push = new PushService(store, manager, { signOwnerUrl });
   push.start();
   manager.personal.supervision.attachPush(push);
   const larkResearch = new LarkResearchCoordinator(store, manager, push, code => manager.lark.noteSelfTriggerError(code));
   manager.lark.attachResearch(context => larkResearch.start(context));
   let larkEvents: LarkEvents | undefined;
   const feishu = new FeishuChat(store, manager, {
+    signOwnerUrl,
     native: {
       isActive: () => push.isNativeEventConsumer(),
       handlesAppId: appId => push.handlesAppId(appId),

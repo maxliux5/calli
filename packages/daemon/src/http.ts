@@ -1,7 +1,7 @@
 import type { PushService } from './push.js';
 import type { FeishuChat } from './feishu-chat.js';
 import { DEFAULT_RULES } from './autotitle.js';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
@@ -19,6 +19,11 @@ import type { ExtensionHost } from './extension-host.js';
 import type { HostRegistry } from './hosts.js';
 import { PREVIEW_PICKER } from './preview-picker.js';
 import { checkGrant, cookieValues, LEGACY_PREVIEW_COOKIE, makeGrant, PREVIEW_COOKIE, readPreviewFile } from './preview.js';
+import {
+  isAuthorizedBearer,
+  makeShortSessionToken,
+  verifyCardLinkTicket,
+} from './card-auth.js';
 import type { Scheduler } from './scheduler.js';
 import type { TerminalEvent, TerminalManager } from './terminals.js';
 import type { ThreadManager } from './threads.js';
@@ -83,6 +88,10 @@ export interface HttpDeps {
 }
 
 const MAX_BODY = 1024 * 1024;
+// Ticket exchange is unauthenticated by design; a small per-address window makes guessing impractical.
+const TICKET_WINDOW_MS = 60_000;
+const TICKET_MAX_REQUESTS = 30;
+export const TICKET_RATE_LIMIT_MAX_KEYS = 2048;
 /** Turns can carry images as base64, so they get a larger limit than other requests. */
 const MAX_TURN_BODY = 45 * 1024 * 1024;
 // Everything that changes what the thread list shows: a thread's state and pending user requests.
@@ -119,13 +128,7 @@ const MIME: Record<string, string> = {
   '.ttf': 'font/ttf',
 };
 
-/** Constant-time check of a bearer token. Hashing first makes the length comparison safe. */
-export function tokenMatches(given: string | undefined, expected: string): boolean {
-  if (!given) return false;
-  const a = createHash('sha256').update(given).digest();
-  const b = createHash('sha256').update(expected).digest();
-  return timingSafeEqual(a, b);
-}
+export { tokenMatches } from './card-auth.js';
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -177,6 +180,33 @@ async function readJson(req: IncomingMessage, limit = MAX_BODY): Promise<any> {
   } catch {
     throw new HttpError(400, 'invalid JSON body');
   }
+}
+
+/** Per-address ticket exchange windows. Request-time sweeping and key eviction keep this bounded. */
+export function createTicketRateLimiter(maxKeys = TICKET_RATE_LIMIT_MAX_KEYS) {
+  const requests = new Map<string, number[]>();
+  return {
+    get size(): number { return requests.size; },
+    hit(key: string, now = Date.now()): boolean {
+      for (const [address, hits] of requests) {
+        const recent = hits.filter(at => now - at < TICKET_WINDOW_MS);
+        if (recent.length) requests.set(address, recent);
+        else requests.delete(address);
+      }
+      const recent = requests.get(key) ?? [];
+      if (recent.length >= TICKET_MAX_REQUESTS) {
+        requests.set(key, recent);
+        return true;
+      }
+      if (!requests.has(key) && requests.size >= maxKeys) {
+        const oldest = requests.keys().next().value;
+        if (oldest !== undefined) requests.delete(oldest);
+      }
+      recent.push(now);
+      requests.set(key, recent);
+      return false;
+    },
+  };
 }
 
 function openSse(res: ServerResponse, privateStream = false): void {
@@ -302,6 +332,7 @@ function serveDownload(
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, push, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
+  const ticketRateLimiter = createTicketRateLimiter();
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -320,6 +351,23 @@ export function createHttpServer(deps: HttpDeps): Server {
     // A machine that connects out to this hub, with its own join token rather than the hub's.
     if (path.startsWith('/api/relay/') && hosts && !trusted) return hosts.relay.handle(req, res, path);
 
+    if (path === '/api/auth/ticket') {
+      if (method !== 'POST') {
+        res.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' }).end();
+        return;
+      }
+      // Trusted local sockets need no session, and a tokenless hub has no secret with which to sign.
+      if (trusted || !token) return sendJson(res, 404, { error: 'ticket_unavailable' });
+      const address = req.socket.remoteAddress ?? 'unknown';
+      if (ticketRateLimiter.hit(address)) return sendJson(res, 429, { error: 'rate_limited' });
+      const body = await readJson(req);
+      const ticket = typeof body?.ticket === 'string' ? body.ticket : '';
+      const checked = verifyCardLinkTicket(token, ticket);
+      if (!checked.ok) return sendJson(res, 401, { error: checked.reason });
+      const session = makeShortSessionToken(token);
+      return sendJson(res, 200, { token: session.token, expiresAt: session.expiresAt });
+    }
+
     const auth = req.headers.authorization ?? '';
     const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
     // One route carries its own auth instead: preview files are fetched by an iframe, which cannot
@@ -327,7 +375,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     // signed for a `<video>` tag or a save link loses the header the same way and verifies the same.
     const signedFileRoute = /^\/api\/threads\/[^/]+\/files\//.test(path);
     const signedDownloadRoute = /^\/api\/threads\/[^/]+\/download$/.test(path) && url.searchParams.has('sig');
-    if (!trusted && !signedFileRoute && !signedDownloadRoute && !tokenMatches(bearer, token)) return sendJson(res, 401, { error: 'unauthorized' });
+    if (!trusted && !signedFileRoute && !signedDownloadRoute && !isAuthorizedBearer(bearer, token)) return sendJson(res, 401, { error: 'unauthorized' });
 
     const parts = path.split('/').filter(Boolean); // ['api', ...]
     /** Everything that would break if this instance disappeared from the registry. */
@@ -1724,7 +1772,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET' && sub === 'download') {
         const path = url.searchParams.get('path');
         // Without a Bearer token (a <video> tag, a save link) the request must carry its own grant.
-        if (!tokenMatches(bearer, token)) {
+        if (!isAuthorizedBearer(bearer, token)) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
         const file = manager.getThreadDownload(threadId, path);

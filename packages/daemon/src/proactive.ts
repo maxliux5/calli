@@ -20,6 +20,7 @@ import { resolveEffectiveBaseUrl } from './lark/card.js';
 import { todoStages } from './todo-stage.js';
 import { isWithinWorkdirs } from './workdirs.js';
 import { formatAutomationTitle } from './naming.js';
+import type { OwnerCardUrlSigner } from './card-auth.js';
 
 export { formatAutomationTitle } from './naming.js';
 
@@ -150,6 +151,7 @@ export class ProactiveService {
   private readonly acting = new Set<string>();
   private readonly waiters = new Map<string, (run: ProactiveRun) => void>();
   private delivery: BriefDeliveryFn | null = null;
+  private signOwnerUrl: OwnerCardUrlSigner | null = null;
 
   constructor(private readonly store: Store, private readonly manager: ThreadManager,
     private readonly personal: PersonalService, private readonly adapters: Map<string, AgentAdapter>,
@@ -159,6 +161,17 @@ export class ProactiveService {
 
   attachDelivery(fn: BriefDeliveryFn): void {
     this.delivery = fn;
+  }
+
+  /** Brief links go only to the owner's private chat. */
+  attachOwnerUrlSigner(signer: OwnerCardUrlSigner): void {
+    this.signOwnerUrl = signer;
+  }
+
+  private briefOpenUrl(baseUrl: string): string | undefined {
+    if (!baseUrl) return undefined;
+    const openUrl = `${baseUrl}/#/desk`;
+    return this.signOwnerUrl?.(openUrl, baseUrl) ?? openUrl;
   }
 
   /** Legacy stored switches ({ enabled }) migrate on read: on meant acting, so it becomes auto. */
@@ -527,7 +540,7 @@ export class ProactiveService {
     if (settled.status === 'asking' && settled.brief?.worthy) {
       const baseUrl = proactiveBriefBaseUrl(this.store);
       const heading = kind === 'morning' ? '早间深度复核' : '晚间深度复核';
-      const markdown = formatBriefMarkdown(settled.brief, { heading, baseUrl: baseUrl || undefined, replyable: true });
+      const markdown = formatBriefMarkdown(settled.brief, { heading, baseUrl: baseUrl || undefined, openUrl: this.briefOpenUrl(baseUrl), replyable: true });
       return { status: 'brief', run: settled, brief: settled.brief, markdown };
     }
     if (settled.status === 'discarded' && settled.brief && !settled.brief.worthy) {
@@ -910,7 +923,7 @@ export class ProactiveService {
       });
       const baseUrl = proactiveBriefBaseUrl(this.store);
       const heading = run.trigger === 'morning-brief' ? '早间深度复核' : run.trigger === 'evening-brief' ? '晚间深度复核' : '主动发现与建议';
-      const markdown = formatBriefMarkdown(normalizedBrief, { heading, baseUrl: baseUrl || undefined, replyable: true });
+      const markdown = formatBriefMarkdown(normalizedBrief, { heading, baseUrl: baseUrl || undefined, openUrl: this.briefOpenUrl(baseUrl), replyable: true });
       if (this.delivery) {
         await this.delivery(asking, normalizedBrief, markdown).catch(error => console.error('brief delivery failed:', error));
       } else {

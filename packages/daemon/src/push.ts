@@ -62,6 +62,7 @@ import {
   type QuietHours,
 } from './lark/policy.js';
 import { SecretBox } from './lark/secret.js';
+import type { OwnerCardUrlSigner } from './card-auth.js';
 import { larkCliProfile, readLarkCliProfiles, type LarkCliProfiles } from './lark/cli-profiles.js';
 import {
   commandRouteKey,
@@ -163,6 +164,8 @@ interface NativeMeta {
   botName: string;
   botOpenId: string;
   chatId: string;
+  /** Explicit p2p destination; `chatId` alone may later point at a group topic. */
+  ownerP2pChatId?: string;
   configureNote: string | null;
 }
 
@@ -173,6 +176,8 @@ interface OpenCardRecord {
   turnId: string | null;
   messageId: string;
   chatId: string;
+  /** False for a group topic: its cards must never carry an owner ticket. */
+  ownerP2p?: boolean;
   threadTitle: string;
   askedSummary: string;
   nudgeTool?: string;
@@ -243,6 +248,8 @@ export interface PushServiceOptions {
   };
   /** Called when the native event consumer starts/stops so legacy consumers can yield or resume. */
   onConsumerChange?: () => void;
+  /** Adds a short-lived owner session ticket to same-origin links in private owner chats only. */
+  signOwnerUrl?: OwnerCardUrlSigner;
 }
 
 const SETTINGS_KEY = 'push';
@@ -284,7 +291,7 @@ const labels: Record<PushKind, string> = {
 };
 
 type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: string | null };
-type ReplyTarget = { messageId: string; chatId: string; inThread: boolean };
+type ReplyTarget = { messageId: string; chatId: string; inThread: boolean; ownerP2p: boolean };
 interface FeishuTurnRoute extends ReplyTarget {
   routeId: string;
   appId: string;
@@ -410,6 +417,7 @@ export class PushService {
   private longConn: LarkLongConn | null = null;
   private longConnState: LongConnState = { connected: false, error: null, lastEventAt: null };
   private nativeSignature = '';
+  private readonly ownerP2pChats = new Set<string>();
   private registerState: RegisterState = { state: 'idle', url: null, reason: null };
   private registerTimer: NodeJS.Timeout | null = null;
   private registerAbort: AbortController | null = null;
@@ -440,6 +448,8 @@ export class PushService {
       timeoutMs: options.timeoutMs,
     });
     this.loadOpenCards();
+    const ownerP2pChatId = this.nativeMeta().ownerP2pChatId;
+    if (ownerP2pChatId) this.ownerP2pChats.add(ownerP2pChatId);
     this.store.resetClaimedLarkPending();
     this.off = manager.subscribe((e) => this.onEvent(e));
     manager.topicSupervision.attachPush(this);
@@ -477,8 +487,25 @@ export class PushService {
     return resolveEffectiveBaseUrl(settings.baseUrl, this.options.env ?? process.env);
   }
 
-  private confirmedStatusCard(row: ConfirmedReplyRecord, settings = this.settings()): BuiltCard {
-    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), row.thread_id);
+  /** Owner notifications are direct messages by default; group replies opt out explicitly. */
+  private signedOwnerUrl(openUrl: string, baseUrl: string, ownerP2p = true): string {
+    if (!ownerP2p || !openUrl) return openUrl;
+    return this.options.signOwnerUrl?.(openUrl, baseUrl) ?? openUrl;
+  }
+
+  private rememberP2pChat(chatId: string | undefined): void {
+    if (!chatId) return;
+    this.ownerP2pChats.add(chatId);
+    if (this.nativeMeta().ownerP2pChatId !== chatId) this.saveNativeMeta({ ownerP2pChatId: chatId });
+  }
+
+  private knownOwnerP2pChat(chatId: string | undefined): boolean {
+    return Boolean(chatId && this.ownerP2pChats.has(chatId));
+  }
+
+  private confirmedStatusCard(row: ConfirmedReplyRecord, settings = this.settings(), ownerP2p = false): BuiltCard {
+    const baseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(baseUrl, row.thread_id), baseUrl, ownerP2p);
     return confirmedReplyStatusCard(row, undefined, openUrl);
   }
 
@@ -849,7 +876,7 @@ export class PushService {
     this.clearOpenCards();
     this.resetForAppChange();
     this.store.saveHubSetting(SECRET_KEY, '');
-    this.saveNativeMeta({ botName: '', botOpenId: '', chatId: '', configureNote: null });
+    this.saveNativeMeta({ botName: '', botOpenId: '', chatId: '', ownerP2pChatId: '', configureNote: null });
     const prev = this.settings();
     this.store.saveHubSetting(SETTINGS_KEY, { ...prev, appId: '', recipient: '', enabled: false });
     this.nativeClient = null;
@@ -1003,7 +1030,7 @@ export class PushService {
     if (typeof legacy.owner === 'string' && legacy.owner) {
       this.store.saveHubSetting('feishu', { ...legacy, owner: '' });
     }
-    this.saveNativeMeta({ chatId: '' });
+    this.saveNativeMeta({ chatId: '', ownerP2pChatId: '' });
     this.reconcileNativeConnection();
     return this.nativeStatus();
   }
@@ -1164,7 +1191,10 @@ export class PushService {
     }
     const bounded = [...body.trim()].slice(0, 2000).join('');
     const baseUrl = this.effectiveBaseUrl(settings);
-    const openUrl = (assistantThreadId ? threadWebUrl(baseUrl, assistantThreadId, hostId) : '') || deskWebUrl(baseUrl);
+    const openUrl = this.signedOwnerUrl(
+      (assistantThreadId ? threadWebUrl(baseUrl, assistantThreadId, hostId) : '') || deskWebUrl(baseUrl),
+      baseUrl,
+    );
     // Research replies own a separate explicit-identity confirmation flow. Never mix the generic
     // allow/continue action into a card that can carry cr_confirm.
     const decisionControls = decision && !replyTarget
@@ -1252,7 +1282,10 @@ export class PushService {
     const time = this.formatTime(now);
     const baseUrl = this.effectiveBaseUrl(settings);
     const singleThreadId = decision?.threadId?.trim();
-    const openUrl = (singleThreadId ? threadWebUrl(baseUrl, singleThreadId) : '') || deskWebUrl(baseUrl);
+    const openUrl = this.signedOwnerUrl(
+      (singleThreadId ? threadWebUrl(baseUrl, singleThreadId) : '') || deskWebUrl(baseUrl),
+      baseUrl,
+    );
     const openLabel = openUrl.includes('#/thread/') ? '打开会话' : '打开助手';
     const fullBody = [
       `[Calli] 助手汇总 · ${title}`,
@@ -1387,7 +1420,7 @@ export class PushService {
     return { needsDecision: true, controls };
   }
 
-  private resolvedDecisionCard(row: LarkCardDecision, settings: PushSettings): BuiltCard {
+  private resolvedDecisionCard(row: LarkCardDecision, settings: PushSettings, ownerP2p = false): BuiltCard {
     const payload = row.payload;
     const options = this.cardDecisionOptions(row);
     const selected = options.find((option) => option.id === row.choice);
@@ -1408,9 +1441,11 @@ export class PushService {
     const threadTitle = typeof payload.threadTitle === 'string' && payload.threadTitle
       ? payload.threadTitle
       : (openThreadId ? this.store.getThread(openThreadId)?.title : '') ?? 'Calli';
-    const openUrl = (openThreadId
-      ? threadWebUrl(this.effectiveBaseUrl(settings), openThreadId, hostId)
-      : deskWebUrl(this.effectiveBaseUrl(settings))) || deskWebUrl(this.effectiveBaseUrl(settings));
+    const baseUrl = this.effectiveBaseUrl(settings);
+    const unsignedUrl = (openThreadId
+      ? threadWebUrl(baseUrl, openThreadId, hostId)
+      : deskWebUrl(baseUrl)) || deskWebUrl(baseUrl);
+    const openUrl = this.signedOwnerUrl(unsignedUrl, baseUrl, ownerP2p);
     return buildResolvedCard({
       threadTitle: threadTitle || 'Calli',
       kindLabel: typeof payload.kindLabel === 'string' && payload.kindLabel
@@ -1468,7 +1503,8 @@ export class PushService {
     const time = this.formatTime(now);
     const label = input.kind === 'summary' ? '督办完成' : '督办待你处理';
     const clipped = [...input.summary.trim()].slice(0, 500).join('');
-    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), input.threadId);
+    const baseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(baseUrl, input.threadId), baseUrl);
     const body = [
       `[Calli] ${label} · ${record.title}`,
       `${thread?.agent ?? 'Calli'} · ${time}`,
@@ -1697,13 +1733,14 @@ export class PushService {
     const answer = turnAnswer(events, turnId, 12_000);
     const toolCount = turnToolCount(events, turnId);
     if (this.isNativeMode(settings)) {
+      const baseUrl = this.effectiveBaseUrl(settings);
       const entry: DigestEntry = {
         threadId,
         threadTitle: thread.title || 'Calli',
         agent: thread.agent || 'Calli',
         durationMs,
         answer,
-        openUrl: threadWebUrl(this.effectiveBaseUrl(settings), threadId),
+        openUrl: this.signedOwnerUrl(threadWebUrl(baseUrl, threadId), baseUrl),
         toolCount,
         atMs: now,
       };
@@ -1723,7 +1760,8 @@ export class PushService {
       return;
     }
     const time = this.formatTime(now);
-    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), threadId);
+    const doneBaseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(doneBaseUrl, threadId), doneBaseUrl);
     const decision = this.agentDoneDecision(settings, key, threadId, thread.title || 'Calli', answer);
     const card = buildAgentDoneCard({
       threadTitle: thread.title || 'Calli',
@@ -1934,7 +1972,9 @@ export class PushService {
     const threadTitle = thread?.title ?? 'Calli';
     const agent = thread?.agent ?? 'Calli';
     const time = this.formatTime(now);
-    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), threadId);
+    const ownerP2p = route?.ownerP2p ?? true;
+    const interactionBaseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(interactionBaseUrl, threadId), interactionBaseUrl, ownerP2p);
 
     const key = `${threadId}:${ev.seq}`;
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind, threadId, title: threadTitle, result: 'queued', reason: null };
@@ -2018,7 +2058,7 @@ export class PushService {
     });
     if (route) {
       this.queue[this.queue.length - 1]!.replyTo = {
-        messageId: route.messageId, chatId: route.chatId, inThread: route.inThread,
+        messageId: route.messageId, chatId: route.chatId, inThread: route.inThread, ownerP2p: route.ownerP2p,
       };
     }
     void this.drain();
@@ -2046,12 +2086,15 @@ export class PushService {
     if (answeredBy?.kind === 'supervisor') outcome = '已由主对话代处理';
     else if (decision?.cancelled || answer?.cancelled || ev.data.reason === 'ended') outcome = '已结束';
 
+    const resolvedBaseUrl = this.effectiveBaseUrl(s);
     const grey = buildResolvedCard({
       threadTitle: card.threadTitle,
       kindLabel: card.kind === 'approval' ? '审批' : card.kind === 'plan' ? '计划' : '提问',
       askedSummary: s.privacyMode ? '' : card.askedSummary,
       outcome,
-      openUrl: threadWebUrl(this.effectiveBaseUrl(s), card.threadId),
+      openUrl: this.signedOwnerUrl(
+        threadWebUrl(resolvedBaseUrl, card.threadId), resolvedBaseUrl, card.ownerP2p === true,
+      ),
     });
     try {
       await client.updateCard(card.messageId, grey.json, this.abort.signal);
@@ -2098,7 +2141,11 @@ export class PushService {
     if (kind === 'notice' && threadId) this.notices.set(threadId, now);
 
     const time = this.formatTime(now);
-    const openUrl = brief ? deskWebUrl(this.effectiveBaseUrl(settings)) : threadWebUrl(this.effectiveBaseUrl(settings), threadId);
+    const enqueueBaseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(
+      brief ? deskWebUrl(enqueueBaseUrl) : threadWebUrl(enqueueBaseUrl, threadId),
+      enqueueBaseUrl,
+    );
     const body = brief
       ? [`[Calli] ${brief.title}`, brief.text, ...(openUrl ? [`打开：${openUrl}`] : [])].join('\n')
       : [
@@ -2110,7 +2157,7 @@ export class PushService {
 
     let card: BuiltCard;
     if (kind === 'test') {
-      card = buildTestCard({ time, nowMs: now, openUrl: this.effectiveBaseUrl(settings), botName: this.nativeMeta().botName });
+      card = buildTestCard({ time, nowMs: now, openUrl, botName: this.nativeMeta().botName });
     } else if (kind === 'failure') {
       card = buildFailureCard({
         threadTitle: record.title,
@@ -2161,10 +2208,12 @@ export class PushService {
     idempotencyKey: string,
   ): Promise<{ messageId: string; chatId: string }> {
     try {
-      return await client.sendMessage('open_id', recipient, 'interactive', card.json, idempotencyKey, this.abort.signal);
+      const sent = await client.sendMessage('open_id', recipient, 'interactive', card.json, idempotencyKey, this.abort.signal);
+      this.rememberP2pChat(sent.chatId);
+      return sent;
     } catch (err) {
       if (isCardRefused(err)) {
-        return await client.sendMessage(
+        const sent = await client.sendMessage(
           'open_id',
           recipient,
           'text',
@@ -2172,6 +2221,8 @@ export class PushService {
           stableIdempotencyKey(`fb:${idempotencyKey}`),
           this.abort.signal,
         );
+        this.rememberP2pChat(sent.chatId);
+        return sent;
       }
       throw err;
     }
@@ -2208,6 +2259,7 @@ export class PushService {
     draftId: string,
   ): Promise<CardCallbackResponse> {
     if (!draftId) return { toast: { type: 'info', content: '确认请求已过期' } };
+    const ownerP2p = this.knownOwnerP2pChat(parsed.chatId);
     const existing = this.confirmedReplies.get(draftId, s.appId);
     if (!existing) return { toast: { type: 'info', content: '草稿已过期，请重新发起调研' } };
     if (existing.card_message_id && parsed.messageId && existing.card_message_id !== parsed.messageId) {
@@ -2218,14 +2270,14 @@ export class PushService {
       if (existing.status === 'pending' || existing.status === 'failed') {
         const cancelled = this.confirmedReplies.cancel(draftId, s.appId);
         if (cancelled) {
-          return { toast: { type: 'success', content: '已取消回发' }, card: { type: 'raw', data: this.confirmedStatusCard(cancelled, s).raw } };
+          return { toast: { type: 'success', content: '已取消回发' }, card: { type: 'raw', data: this.confirmedStatusCard(cancelled, s, ownerP2p).raw } };
         }
       }
       const current = this.confirmedReplies.get(draftId, s.appId) ?? existing;
       const already = current.status === 'cancelled';
       return {
         toast: { type: already ? 'info' : 'warning', content: already ? '已经取消回发' : '当前状态不能取消' },
-        card: { type: 'raw', data: this.confirmedStatusCard(current, s).raw },
+        card: { type: 'raw', data: this.confirmedStatusCard(current, s, ownerP2p).raw },
       };
     }
 
@@ -2233,12 +2285,12 @@ export class PushService {
       const content = existing.status === 'sent' ? '已经回复过原群，不会重复发送'
         : existing.status === 'uncertain' ? '结果不确定，草稿已锁定，请先核查原群'
           : existing.status === 'cancelled' ? '已取消回发' : '正在处理，请勿重复点击';
-      return { toast: { type: 'info', content }, card: { type: 'raw', data: this.confirmedStatusCard(existing, s).raw } };
+      return { toast: { type: 'info', content }, card: { type: 'raw', data: this.confirmedStatusCard(existing, s, ownerP2p).raw } };
     }
     if (parsed.value.rev && parsed.value.rev !== existing.text_hash) {
       return {
         toast: { type: 'warning', content: '正文已更新，请核对新卡片后再确认' },
-        card: { type: 'raw', data: this.confirmedStatusCard(existing, s).raw },
+        card: { type: 'raw', data: this.confirmedStatusCard(existing, s, ownerP2p).raw },
       };
     }
 
@@ -2249,23 +2301,23 @@ export class PushService {
       const current = this.confirmedReplies.get(draftId, s.appId) ?? existing;
       return {
         toast: { type: 'info', content: '正文或状态已变化，请核对当前卡片' },
-        card: { type: 'raw', data: this.confirmedStatusCard(current, s).raw },
+        card: { type: 'raw', data: this.confirmedStatusCard(current, s, ownerP2p).raw },
       };
     }
     if (parsed.messageId) this.confirmedReplies.attachCardMessage(draftId, s.appId, parsed.messageId);
     const cardMessageId = claimed.card_message_id || parsed.messageId;
-    const task = this.runConfirmedReply(claimed, s, cardMessageId);
+    const task = this.runConfirmedReply(claimed, s, cardMessageId, ownerP2p);
     const tracked = task.finally(() => {
       if (this.confirmedReplyTasks.get(draftId) === tracked) this.confirmedReplyTasks.delete(draftId);
     });
     this.confirmedReplyTasks.set(draftId, tracked);
     return {
       toast: { type: 'success', content: '已确认，正在以你的身份回发' },
-      card: { type: 'raw', data: this.confirmedStatusCard(claimed, s).raw },
+      card: { type: 'raw', data: this.confirmedStatusCard(claimed, s, ownerP2p).raw },
     };
   }
 
-  private async runConfirmedReply(row: ConfirmedReplyRecord, s: PushSettings, messageId: string): Promise<void> {
+  private async runConfirmedReply(row: ConfirmedReplyRecord, s: PushSettings, messageId: string, ownerP2p: boolean): Promise<void> {
     try {
       await this.confirmedReplies.execute(row);
     } catch {
@@ -2276,7 +2328,7 @@ export class PushService {
     const client = this.ensureNativeClient(s);
     if (!client) return;
     try {
-      await client.updateCard(messageId, this.confirmedStatusCard(current, s).json, this.abort.signal);
+      await client.updateCard(messageId, this.confirmedStatusCard(current, s, ownerP2p).json, this.abort.signal);
     } catch {
       // The durable status and audit API remain correct even when Feishu card refresh fails.
     }
@@ -2303,7 +2355,8 @@ export class PushService {
       : undefined;
     const startMs = started?.ts ? Date.parse(started.ts) : route.createdAt;
     const durationMs = Math.max(0, now - (Number.isFinite(startMs) ? startMs : route.createdAt));
-    const openUrl = threadWebUrl(this.effectiveBaseUrl(settings), route.threadId);
+    const turnBaseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(turnBaseUrl, route.threadId), turnBaseUrl, route.ownerP2p);
     const title = thread?.title || 'Calli';
     const agent = thread?.agent || 'Calli';
     const key = `feishu-turn:${ev.turnId ?? route.routeId}:${ev.seq}`;
@@ -2445,17 +2498,21 @@ export class PushService {
                 this.confirmedReplies.attachCardMessage(confirmedDraftId, settings.appId, sent.messageId);
               }
               if (openCardMeta && sent.messageId) {
+                const ownerP2p = replyTo?.ownerP2p ?? true;
                 if (this.resolvedIds.has(openCardMeta.requestId)) {
+                  const immediateBaseUrl = this.effectiveBaseUrl(settings);
                   const grey = buildResolvedCard({
                     threadTitle: openCardMeta.threadTitle,
                     kindLabel: openCardMeta.kind === 'approval' ? '审批' : openCardMeta.kind === 'plan' ? '计划' : '提问',
                     askedSummary: settings.privacyMode ? '' : openCardMeta.askedSummary,
                     outcome: '已处理',
-                    openUrl: threadWebUrl(this.effectiveBaseUrl(settings), openCardMeta.threadId),
+                    openUrl: this.signedOwnerUrl(
+                      threadWebUrl(immediateBaseUrl, openCardMeta.threadId), immediateBaseUrl, ownerP2p,
+                    ),
                   });
                   await client.updateCard(sent.messageId, grey.json, this.abort.signal).catch(() => undefined);
                 } else {
-                  this.recordOpenCard({ ...openCardMeta, messageId: sent.messageId, chatId });
+                  this.recordOpenCard({ ...openCardMeta, messageId: sent.messageId, chatId, ownerP2p });
                 }
               }
               if (briefText !== undefined && (record.kind === 'morning' || record.kind === 'evening')) {
@@ -2553,7 +2610,7 @@ export class PushService {
     const existing = this.store.getLarkCardDecision(decisionId, settings.appId);
     if (!existing) return { toast: { type: 'info', content: '卡片已过期，请到 Calli 处理' } };
     if (existing.status === 'allowed' || existing.status === 'cancelled') {
-      const card = this.resolvedDecisionCard(existing, settings);
+      const card = this.resolvedDecisionCard(existing, settings, this.knownOwnerP2pChat(parsed.chatId));
       return {
         toast: {
           type: 'info',
@@ -2572,7 +2629,7 @@ export class PushService {
     }
     if (claim.outcome === 'already') {
       if (claim.row.status === 'allowed' || claim.row.status === 'cancelled') {
-        const card = this.resolvedDecisionCard(claim.row, settings);
+        const card = this.resolvedDecisionCard(claim.row, settings, this.knownOwnerP2pChat(parsed.chatId));
         return {
           toast: {
             type: 'info',
@@ -2598,7 +2655,7 @@ export class PushService {
           this.logTurnFailure('missing decision target completion failed', completionErr);
         }
         if (row && row.status === 'cancelled') {
-          const card = this.resolvedDecisionCard(row, settings);
+          const card = this.resolvedDecisionCard(row, settings, this.knownOwnerP2pChat(parsed.chatId));
           void this.patchDecisionCard(parsed.messageId, card, settings);
           return {
             toast: { type: 'info', content: '目标已不存在，该决策已失效' },
@@ -2620,7 +2677,7 @@ export class PushService {
         decisionId, settings.appId, result.status, result.note, this.now(),
       );
       if (!row || row.status === 'executing') throw new Error('decision completion was not persisted');
-      const card = this.resolvedDecisionCard(row, settings);
+      const card = this.resolvedDecisionCard(row, settings, this.knownOwnerP2pChat(parsed.chatId));
       // The callback response updates the card inline. This second best-effort patch covers the
       // case where execution exceeded Feishu's 2.8s callback window and the ack had already timed out.
       void this.patchDecisionCard(parsed.messageId, card, settings);
@@ -2752,7 +2809,10 @@ export class PushService {
     const openCard = this.openCards.get(id);
     const threadId = openCard?.threadId ?? (kind === 'resume' ? id : null);
     const threadTitle = openCard?.threadTitle ?? (threadId ? this.store.getThread(threadId)?.title : null) ?? 'Calli';
-    const openUrl = threadWebUrl(this.effectiveBaseUrl(s), threadId);
+    const callbackBaseUrl = this.effectiveBaseUrl(s);
+    const openUrl = this.signedOwnerUrl(
+      threadWebUrl(callbackBaseUrl, threadId), callbackBaseUrl, this.knownOwnerP2pChat(parsed.chatId),
+    );
 
     const greyResponse = (toastType: 'success' | 'info', toastText: string, kindLabel: string, outcome: string): CardCallbackResponse => {
       const card = buildResolvedCard({
@@ -3032,6 +3092,8 @@ export class PushService {
   private resetForAppChange(): void {
     this.clearInFlightRouteState();
     this.resetDigestState();
+    this.ownerP2pChats.clear();
+    if (this.nativeMeta().ownerP2pChatId) this.saveNativeMeta({ ownerP2pChatId: '' });
   }
 
   private createRoute(msg: ParsedDmMessage, threadId: string): FeishuTurnRoute {
@@ -3043,6 +3105,7 @@ export class PushService {
       messageId: msg.messageId,
       chatId: msg.chatId,
       inThread: msg.chatType === 'group' && Boolean(msg.threadId),
+      ownerP2p: msg.chatType === 'p2p',
       turnId: null,
       queueId: null,
       finishedAt: null,
@@ -3070,6 +3133,7 @@ export class PushService {
     route.messageId = msg.messageId;
     route.chatId = msg.chatId;
     route.inThread = msg.chatType === 'group' && Boolean(msg.threadId);
+    route.ownerP2p = msg.chatType === 'p2p';
   }
 
   private async launchRoute(route: FeishuTurnRoute, text: string): Promise<void> {
@@ -3104,7 +3168,13 @@ export class PushService {
       .tag(opts.tag ?? 'Calli', 'neutral')
       .markdown(safeBody);
     if (opts.action) card.buttons(callbackButton(opts.action.label, 'primary', opts.action.value));
-    const openUrl = opts.openUrl ?? (opts.threadId ? threadWebUrl(this.effectiveBaseUrl(s), opts.threadId) : '');
+    const systemBaseUrl = this.effectiveBaseUrl(s);
+    const ownerP2p = msg.chatType === 'p2p';
+    const openUrl = this.signedOwnerUrl(
+      opts.openUrl ?? (opts.threadId ? threadWebUrl(systemBaseUrl, opts.threadId) : ''),
+      systemBaseUrl,
+      ownerP2p,
+    );
     if (openUrl) {
       const open = pageButton('打开会话', openUrl, 'default');
       if (open) card.appendToLinks(open);
@@ -3366,6 +3436,7 @@ export class PushService {
       return;
     }
 
+    if (msg.chatType === 'p2p') this.rememberP2pChat(msg.chatId);
     if (msg.chatId) this.saveNativeMeta({ chatId: msg.chatId });
     const appId = this.nativeAppId();
 
@@ -3495,12 +3566,15 @@ export class PushService {
       if (!stillPending) {
         this.openCards.delete(card.requestId);
         this.saveOpenCards();
+        const nudgeBaseUrl = this.effectiveBaseUrl(s);
         const grey = buildResolvedCard({
           threadTitle: card.threadTitle,
           kindLabel: card.kind === 'approval' ? '审批' : card.kind === 'plan' ? '计划' : '提问',
           askedSummary: s.privacyMode ? '' : card.askedSummary,
           outcome: '已结束',
-          openUrl: threadWebUrl(this.effectiveBaseUrl(s), card.threadId),
+          openUrl: this.signedOwnerUrl(
+            threadWebUrl(nudgeBaseUrl, card.threadId), nudgeBaseUrl, card.ownerP2p === true,
+          ),
         });
         await client.updateCard(card.messageId, grey.json, this.abort.signal).catch(() => undefined);
         continue;
