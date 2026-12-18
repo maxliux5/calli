@@ -419,7 +419,7 @@ export function resolveReviewPermission(input: {
 
 /**
  * Broad CLI family used to avoid reviewing code with the same agent family that wrote it.
- * Instance ids commonly carry a suffix (`claude-magpie`, `agy2`, `codex-work`); the configured
+ * Instance ids commonly carry a suffix (`claude-worker`, `agy2`, `codex-work`); the configured
  * adapter is stronger evidence when the id itself is arbitrary.
  */
 export function agentFamily(id: string, adapter?: string | null): string {
@@ -1353,7 +1353,10 @@ export class TopicSupervision {
       ? false
       : input.allowPermissionFallback === true || input.allowUngated === true;
     const allowUngated = strictReadOnly && input.allowUngated === true;
-    const agents = await this.dispatchCandidates();
+    // Keep the full directory for target family metadata: a hidden or temporarily unavailable
+    // target is absent from dispatch candidates but still has its configured adapter family.
+    const allAgents = await this.manager.listAgents();
+    const agents = await this.dispatchCandidates(allAgents);
     if (requestedAgent && !agents.some((candidate) => candidate.id === requestedAgent)) {
       throw new HttpError(400, `agent is unavailable: ${requestedAgent}`);
     }
@@ -1392,7 +1395,7 @@ export class TopicSupervision {
       })();
     }
     const selectable = preferred.length ? preferred : agents;
-    const targetInfo = agents.find((candidate) => candidate.id === target.agent);
+    const targetInfo = allAgents.find((candidate) => candidate.id === target.agent);
     const targetFamily = agentFamily(target.agent, targetInfo?.adapter);
     const familyOf = (candidate: AgentInfo) => agentFamily(candidate.id, candidate.adapter);
     const hetero = selectable.filter((candidate) =>
@@ -2719,8 +2722,8 @@ export class TopicSupervision {
   }
 
   /** Available instances a dispatch card can offer. */
-  private async dispatchCandidates(): Promise<AgentInfo[]> {
-    const agents = await this.manager.listAgents();
+  private async dispatchCandidates(source?: AgentInfo[]): Promise<AgentInfo[]> {
+    const agents = source ?? await this.manager.listAgents();
     const visible = agents.filter(a => a.available && !a.hidden);
     return visible.length ? visible : agents.filter(a => a.available);
   }

@@ -65,15 +65,22 @@ async function waitFor<T>(fn: () => T | Promise<T>, timeoutMs = 8000): Promise<N
   throw new Error('timed out waiting for condition');
 }
 
-async function setup(ids: string[], modes: Record<string, PermissionMode[]> = {}) {
+type AgentMetaInput = { id: string; adapter?: string; hidden?: boolean };
+
+async function setup(
+  ids: string[],
+  modes: Record<string, PermissionMode[]> = {},
+  agentMeta: AgentMetaInput[] = [],
+) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-checker-heterogeneous-'));
   const adapters = new Map(ids.map((id) => [id, makeAdapter(id, modes[id] ?? allModes)]));
   const store = new Store(join(dir, 'data'));
-  const manager = new ThreadManager(store, adapters, [dir], new AttachmentStore(dir));
+  const manager = new ThreadManager(store, adapters, [dir], new AttachmentStore(dir), () => agentMeta);
   return {
     dir,
     store,
     manager,
+    adapters,
     saveCodingPolicy(agent: string) {
       store.saveHubSetting(DISPATCH_DEFAULTS_KEY, {
         threads: {},
@@ -133,7 +140,7 @@ async function finishChecker(h: Harness, threadId: string): Promise<void> {
 }
 
 test('agentFamily groups suffixed instances by CLI family', () => {
-  assert.equal(agentFamily('claude-magpie'), 'claude');
+  assert.equal(agentFamily('claude-worker'), 'claude');
   assert.equal(agentFamily('claude-3'), 'claude');
   assert.equal(agentFamily('agy'), 'agy');
   assert.equal(agentFamily('agy2'), 'agy');
@@ -143,12 +150,12 @@ test('agentFamily groups suffixed instances by CLI family', () => {
 });
 
 test('review prefers the heterogeneous owner and does not reuse the coding model or effort', async () => {
-  const h = await setup(['agy', 'codex', 'claude-magpie', 'claude-3']);
+  const h = await setup(['agy', 'codex', 'claude-worker', 'claude-3']);
   try {
-    h.saveCodingPolicy('claude-magpie');
+    h.saveCodingPolicy('claude-worker');
     const { main, child } = await createTarget(h, {
       owner: 'agy',
-      target: 'claude-magpie',
+      target: 'claude-worker',
       ownerModel: 'agy-model',
       ownerEffort: 'xhigh',
     });
@@ -156,7 +163,7 @@ test('review prefers the heterogeneous owner and does not reuse the coding model
     const result = await h.manager.topicSupervision.startReview(main.id, { target: child.id }) as any;
     const reviewer = h.manager.getThread(result.reviewerThreadId);
     assert.equal(reviewer.agent, 'agy');
-    assert.notEqual(reviewer.agent, 'claude-magpie');
+    assert.notEqual(reviewer.agent, 'claude-worker');
     assert.notEqual(reviewer.agent, 'claude-3');
     assert.equal(reviewer.permissionMode, 'ask');
     assert.equal(reviewer.model, 'agy-model', 'the selected owner keeps its own model');
@@ -168,17 +175,17 @@ test('review prefers the heterogeneous owner and does not reuse the coding model
 });
 
 test('review avoids the target codex family and prefers a non-policy heterogeneous candidate', async () => {
-  const h = await setup(['codex', 'claude-magpie', 'agy']);
+  const h = await setup(['codex', 'claude-worker', 'agy']);
   try {
-    h.saveCodingPolicy('claude-magpie');
+    h.saveCodingPolicy('claude-worker');
     const { main, child } = await createTarget(h, { owner: 'codex', target: 'codex' });
 
     const result = await h.manager.topicSupervision.startReview(main.id, { target: child.id }) as any;
     const reviewer = h.manager.getThread(result.reviewerThreadId);
     assert.equal(reviewer.agent, 'agy');
     assert.notEqual(reviewer.agent, 'codex');
-    assert.notEqual(reviewer.agent, 'claude-magpie', 'non-policy candidates rank before the saved coding default');
-    assert.notEqual(reviewer.model, 'claude-magpie-model');
+    assert.notEqual(reviewer.agent, 'claude-worker', 'non-policy candidates rank before the saved coding default');
+    assert.notEqual(reviewer.model, 'claude-worker-model');
     assert.notEqual(reviewer.effort, 'max');
     await finishChecker(h, reviewer.id);
   } finally {
@@ -187,15 +194,15 @@ test('review avoids the target codex family and prefers a non-policy heterogeneo
 });
 
 test('a single available family falls back without failing', async () => {
-  const h = await setup(['claude-magpie']);
+  const h = await setup(['claude-worker']);
   try {
-    h.saveCodingPolicy('claude-magpie');
-    const { main, child } = await createTarget(h, { owner: 'claude-magpie', target: 'claude-magpie' });
+    h.saveCodingPolicy('claude-worker');
+    const { main, child } = await createTarget(h, { owner: 'claude-worker', target: 'claude-worker' });
 
     const result = await h.manager.topicSupervision.startReview(main.id, { target: child.id }) as any;
     const reviewer = h.manager.getThread(result.reviewerThreadId);
-    assert.equal(reviewer.agent, 'claude-magpie');
-    assert.equal(reviewer.model, 'claude-magpie-model');
+    assert.equal(reviewer.agent, 'claude-worker');
+    assert.equal(reviewer.model, 'claude-worker-model');
     assert.equal(reviewer.effort, 'max');
     assert.equal(reviewer.permissionMode, 'ask');
     await finishChecker(h, reviewer.id);
@@ -205,10 +212,10 @@ test('a single available family falls back without failing', async () => {
 });
 
 test('same-family fallback prefers the owner over the saved policy', async () => {
-  const h = await setup(['claude-magpie', 'claude-3']);
+  const h = await setup(['claude-worker', 'claude-3']);
   try {
-    h.saveCodingPolicy('claude-magpie');
-    const { main, child } = await createTarget(h, { owner: 'claude-3', target: 'claude-magpie' });
+    h.saveCodingPolicy('claude-worker');
+    const { main, child } = await createTarget(h, { owner: 'claude-3', target: 'claude-worker' });
 
     const result = await h.manager.topicSupervision.startReview(main.id, { target: child.id }) as any;
     const reviewer = h.manager.getThread(result.reviewerThreadId);
@@ -220,10 +227,10 @@ test('same-family fallback prefers the owner over the saved policy', async () =>
 });
 
 test('explicit --agent wins over heterogeneous defaults and honors requested model/effort', async () => {
-  const h = await setup(['agy', 'codex', 'claude-magpie', 'claude-3']);
+  const h = await setup(['agy', 'codex', 'claude-worker', 'claude-3']);
   try {
-    h.saveCodingPolicy('claude-magpie');
-    const { main, child } = await createTarget(h, { owner: 'agy', target: 'claude-magpie' });
+    h.saveCodingPolicy('claude-worker');
+    const { main, child } = await createTarget(h, { owner: 'agy', target: 'claude-worker' });
 
     const result = await h.manager.topicSupervision.startReview(main.id, {
       target: child.id,
@@ -243,12 +250,12 @@ test('explicit --agent wins over heterogeneous defaults and honors requested mod
 
 test('read-only ask gate wins over a heterogeneous write-only owner in drift and review', async () => {
   const h = await setup(
-    ['codex', 'claude-magpie', 'agy'],
-    { codex: ['auto_edit'], 'claude-magpie': allModes, agy: allModes },
+    ['codex', 'claude-worker', 'agy'],
+    { codex: ['auto_edit'], 'claude-worker': allModes, agy: allModes },
   );
   try {
     h.saveCodingPolicy('codex');
-    const { main, child } = await createTarget(h, { owner: 'codex', target: 'claude-magpie' });
+    const { main, child } = await createTarget(h, { owner: 'codex', target: 'claude-worker' });
 
     const drift = await h.manager.topicSupervision.startDriftCheck(main.id, { target: child.id }) as any;
     const driftChecker = h.manager.getThread(drift.checkerThreadId);
@@ -260,6 +267,75 @@ test('read-only ask gate wins over a heterogeneous write-only owner in drift and
     const review = await h.manager.topicSupervision.startReview(main.id, { target: child.id }) as any;
     const reviewer = h.manager.getThread(review.reviewerThreadId);
     assert.equal(reviewer.agent, 'agy');
+    assert.equal(reviewer.permissionMode, 'ask');
+    assert.equal(h.manager.topicSupervision.reviewFor(child.id)?.permissionGate, 'ask');
+    await finishChecker(h, reviewer.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('hidden or unavailable custom-named target keeps its adapter family', async () => {
+  for (const state of ['hidden', 'unavailable'] as const) {
+    const meta: AgentMetaInput[] = [
+      { id: 'work-cc', adapter: 'claude', hidden: state === 'hidden' },
+      { id: 'claude-3', adapter: 'claude' },
+      { id: 'agy', adapter: 'agy' },
+    ];
+    const h = await setup(['work-cc', 'claude-3', 'agy'], {}, meta);
+    try {
+      if (state === 'unavailable') h.adapters.get('work-cc')!.available = async () => false;
+      const { main, child } = await createTarget(h, { owner: 'claude-3', target: 'work-cc' });
+
+      const result = await h.manager.topicSupervision.startReview(main.id, { target: child.id }) as any;
+      const reviewer = h.manager.getThread(result.reviewerThreadId);
+      assert.equal(reviewer.agent, 'agy', state);
+      assert.notEqual(reviewer.agent, 'claude-3', `${state}: the target still belongs to the claude family`);
+      assert.equal(reviewer.permissionMode, 'ask', state);
+      await finishChecker(h, reviewer.id);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('heterogeneous candidates beat same-family siblings regardless of candidate order', async () => {
+  const h = await setup(['claude-worker', 'claude-3', 'agy']);
+  try {
+    const { main, child } = await createTarget(h, {
+      owner: 'claude-worker',
+      target: 'claude-worker',
+    });
+
+    const result = await h.manager.topicSupervision.startReview(main.id, { target: child.id }) as any;
+    const reviewer = h.manager.getThread(result.reviewerThreadId);
+    assert.equal(reviewer.agent, 'agy');
+    assert.notEqual(reviewer.agent, 'claude-3', 'a same-family sibling earlier in the list is not heterogeneous');
+    await finishChecker(h, reviewer.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('ask gate falls back to a same-family ask agent instead of a heterogeneous write-only agent', async () => {
+  const h = await setup(
+    ['codex', 'claude-worker', 'claude-3'],
+    { codex: ['auto_edit'], 'claude-worker': allModes, 'claude-3': allModes },
+  );
+  try {
+    h.saveCodingPolicy('codex');
+    const { main, child } = await createTarget(h, { owner: 'claude-3', target: 'claude-worker' });
+
+    const drift = await h.manager.topicSupervision.startDriftCheck(main.id, { target: child.id }) as any;
+    const driftChecker = h.manager.getThread(drift.checkerThreadId);
+    assert.equal(driftChecker.agent, 'claude-3');
+    assert.equal(driftChecker.permissionMode, 'ask');
+    assert.equal(h.manager.topicSupervision.driftFor(child.id)?.permissionGate, 'ask');
+    await finishChecker(h, driftChecker.id);
+
+    const review = await h.manager.topicSupervision.startReview(main.id, { target: child.id }) as any;
+    const reviewer = h.manager.getThread(review.reviewerThreadId);
+    assert.equal(reviewer.agent, 'claude-3');
     assert.equal(reviewer.permissionMode, 'ask');
     assert.equal(h.manager.topicSupervision.reviewFor(child.id)?.permissionGate, 'ask');
     await finishChecker(h, reviewer.id);
