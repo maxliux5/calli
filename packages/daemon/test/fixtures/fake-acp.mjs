@@ -106,8 +106,9 @@ const awaitingInput = new Map();
 let currentMode = 'default';
 let currentModel = dsh ? '["deepseek-official","deepseek-v4-pro"]' : process.env.FAKE_ACP_MODELS?.split(',')[0]?.split('|')[0] || 'default';
 let refusedModelWarning = null;
-let currentEffort = dsh ? '' : 'default';
+let currentEffort = process.env.FAKE_ACP_CURRENT_EFFORT || (dsh ? '' : 'default');
 let currentSpeed = 'off';
+const rejectedConfigValues = new Set(process.env.FAKE_ACP_REJECT_CONFIG_VALUES?.split(',') ?? []);
 // No "auto" mode on purpose: the adapter must fall back to acceptEdits for auto_edit.
 const knownModes = traex
   // The modes TRAE CLI answers to, without the agent announcing them in session/new.
@@ -373,6 +374,10 @@ rl.on('line', async (line) => {
       return out({ jsonrpc: '2.0', id: msg.id, result: sessionInfo() });
     }
     case 'session/set_config_option':
+      if (process.env.FAKE_ACP_EXIT_ON_CONFIG === msg.params.configId) process.exit(2);
+      if (rejectedConfigValues.has(String(msg.params.value))) {
+        return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: process.env.FAKE_ACP_REJECT_CONFIG_GENERIC ? 'Internal error' : `Invalid value for config option ${msg.params.configId}: ${msg.params.value}` } });
+      }
       if (msg.params.configId === 'model' && process.env.FAKE_ACP_MODEL_SELECTION_LOG) {
         appendFileSync(process.env.FAKE_ACP_MODEL_SELECTION_LOG, msg.params.value + '\n');
       }

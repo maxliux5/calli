@@ -322,6 +322,8 @@ export interface StartOptions {
   workMode?: WorkMode;
   onWorkMode?: (mode: WorkMode) => void;
   onSpeed?: (speed: string) => void;
+  /** A saved model or effort was rejected while resuming; current is the agent's effective value. */
+  onConfigFallback?: (kind: 'model' | 'effort', requested: string, current: string | null) => void;
   /** The native goal changed, or was cleared with null. */
   onGoal?: (goal: GoalSnapshot | null) => void;
   /** Ephemeral calli connection context. Never persisted in agent configuration. */

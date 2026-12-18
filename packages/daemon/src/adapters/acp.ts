@@ -11,7 +11,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { EmittedEvent } from '../events.js';
 import { textOf, commandExists } from '../util.js';
-import { JsonRpcPeer } from './jsonrpc.js';
+import { JsonRpcPeer, RpcError } from './jsonrpc.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -176,6 +176,21 @@ export function speedsFromConfig(options: ConfigOption[] | undefined): ModelOpti
 /** The id of the effort config option, which agents name differently ("effort", "reasoning_effort"). */
 export function effortConfigIdOf(configOptions: ConfigOption[] | undefined): string {
   return configOptions?.find((o) => o.category === 'thought_level')?.id ?? 'effort';
+}
+
+/** A rejected selection is recoverable only when the agent answered the config request. */
+function isConfigValueError(error: unknown, kind: 'model' | 'effort', configId: string, selectable: boolean | null): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  const lower = message.toLowerCase();
+  const names = kind === 'model' ? ['model'] : [configId.toLowerCase(), 'effort'];
+  const mentioned = names.some((name) => lower.includes(name));
+  if (mentioned && /invalid value for config option|unknown config option/.test(lower)) return true;
+  if (kind === 'model' && /unknown model option/.test(lower)) return true;
+  if (kind === 'effort' && /unsupported effort/.test(lower)) return true;
+  if (!(error instanceof RpcError)) return false;
+  if (/session not found|query (?:stream )?(?:ended|closed)|not running|disconnected|connection (?:closed|lost)|timed out/i.test(message)) return false;
+  // Older agents report a generic RPC error for a value their current catalog does not offer.
+  return selectable === false;
 }
 
 /**
@@ -547,6 +562,21 @@ export class AcpSession implements AgentSession {
     throw lastError;
   }
 
+  /** Current value and catalog membership after the latest config update or model switch. */
+  configState(configId: string, value: string): { current: string | null; selectable: boolean | null } {
+    const option = this.configOptions.find((o) => o.id === configId
+      || (configId === 'model' && o.category === 'model')
+      || (configId !== 'model' && o.category === 'thought_level'));
+    const entries = (option?.options ?? []).flatMap((entry) => {
+      const children = (entry as { options?: Array<{ value: string }> }).options;
+      return children ?? [entry];
+    });
+    return {
+      current: option?.currentValue ?? null,
+      selectable: option ? option.currentValue === value || entries.some((entry) => entry.value === value) : null,
+    };
+  }
+
   protected async setConfig(configId: string, value: string): Promise<any> {
     this.configRequests++;
     try {
@@ -912,8 +942,9 @@ export abstract class AcpAdapter implements AgentAdapter {
 
       const offeredModes: string[] = (info?.modes?.availableModes ?? []).map((m: any) => m.id);
       const configOptions: ConfigOption[] = info?.configOptions ?? [];
+      const effortConfigId = effortConfigIdOf(configOptions);
 
-      const session = new AcpSession(sessionId, peer, this.modeIds, offeredModes, effortConfigIdOf(configOptions), (emit, onThinking) => this.liveUsage(sessionId, opts.cwd, emit, onThinking), configOptions, this.backgroundIdleMs, this.syncThinking);
+      const session = new AcpSession(sessionId, peer, this.modeIds, offeredModes, effortConfigId, (emit, onThinking) => this.liveUsage(sessionId, opts.cwd, emit, onThinking), configOptions, this.backgroundIdleMs, this.syncThinking);
       if (opts.ephemeral && !opts.resumeId && this.capabilities.deleteSession) {
         session.onEphemeralClose = async () => {
           if (this.deleteSession === AcpAdapter.prototype.deleteSession) {
@@ -934,8 +965,26 @@ export abstract class AcpAdapter implements AgentAdapter {
         await session.setWorkMode('plan');
       }
       session.onWorkMode = opts.onWorkMode;
-      if (opts.model && !initial.model) await session.setModel(opts.model);
-      if (opts.effort && !initial.effort) await session.setEffort(opts.effort);
+      if (opts.model && !initial.model) {
+        const requested = opts.model;
+        try {
+          await session.setModel(requested);
+        } catch (error) {
+          const state = session.configState('model', requested);
+          if (!opts.resumeId || !isConfigValueError(error, 'model', 'model', state.selectable)) throw error;
+          opts.onConfigFallback?.('model', requested, state.current);
+        }
+      }
+      if (opts.effort && !initial.effort) {
+        const requested = opts.effort;
+        try {
+          await session.setEffort(requested);
+        } catch (error) {
+          const state = session.configState(effortConfigId, requested);
+          if (!opts.resumeId || !isConfigValueError(error, 'effort', effortConfigId, state.selectable)) throw error;
+          opts.onConfigFallback?.('effort', requested, state.current);
+        }
+      }
       if (opts.speed != null) await session.setSpeed(opts.speed);
       session.onSpeed = opts.onSpeed;
       return { session, configOptions };
