@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Api, PendingQueueItem, PendingQueueView } from '../api';
+import type { Api, AutoRecommendView, PendingQueueItem, PendingQueueView } from '../api';
 import { t } from '../i18n';
 import { IconChevron, IconChevronRight } from './icons';
+import { AutoRecommendStatus } from './AutoRecommendStatus';
 
 function summaryOf(item: PendingQueueItem): string {
   if (item.kind === 'approval') return item.command || item.title;
@@ -22,17 +23,28 @@ function questionOptions(item: PendingQueueItem) {
   return question;
 }
 
+function autoViewOf(item: PendingQueueItem): AutoRecommendView | undefined {
+  return item.kind === 'approval' ? undefined : item.autoRecommend;
+}
+
+/** Ambiguous and excluded requests stay silent rather than leaving an empty strip. */
+function showsAutoView(view: AutoRecommendView | undefined): view is AutoRecommendView {
+  return Boolean(view && view.state !== 'no_recommendation' && view.state !== 'excluded');
+}
+
 /**
  * Collie-style one-line queue above the composer. The first line only summarizes the oldest
  * request; expanding shows every live approval/question and allows safe single-step answers.
  */
-export function PendingDecisionBar({ api, excludeThreadId, onOpenThread, onChanged, onPresence }: {
+export function PendingDecisionBar({ api, excludeThreadId, onOpenThread, onChanged, onPresence, refreshKey = 0 }: {
   api: Api;
   /** The open thread already asks through its composer sheet/cards; do not duplicate that request. */
   excludeThreadId?: string;
   onOpenThread: (threadId: string) => void;
   onChanged?: () => unknown;
   onPresence?: (present: boolean) => void;
+  /** Bumped by the global SSE feed when a countdown is scheduled, cancelled or resolved. */
+  refreshKey?: number;
 }) {
   const [queue, setQueue] = useState<PendingQueueView | null>(null);
   const [handled, setHandled] = useState<Set<string>>(() => new Set());
@@ -74,6 +86,13 @@ export function PendingDecisionBar({ api, excludeThreadId, onOpenThread, onChang
     };
   }, [load]);
 
+  const lastRefresh = useRef(refreshKey);
+  useEffect(() => {
+    if (refreshKey === lastRefresh.current) return;
+    lastRefresh.current = refreshKey;
+    void load();
+  }, [refreshKey, load]);
+
   const items = useMemo(() => (queue?.items ?? []).filter(item => !handled.has(item.requestId) && item.threadId !== excludeThreadId), [queue, handled, excludeThreadId]);
   const present = items.length > 0;
   useEffect(() => { callbacks.current.onPresence?.(present); }, [present]);
@@ -95,6 +114,7 @@ export function PendingDecisionBar({ api, excludeThreadId, onOpenThread, onChang
 
   if (api.demo || !present) return null;
   const first = items[0];
+  const firstAuto = autoViewOf(first);
 
   const openItem = (item: PendingQueueItem) => {
     setOpen(false);
@@ -115,6 +135,39 @@ export function PendingDecisionBar({ api, excludeThreadId, onOpenThread, onChang
     } finally {
       setBusy(null);
     }
+  };
+
+  const autoAct = async (item: PendingQueueItem, action: 'apply' | 'cancel') => {
+    if (busy) return;
+    setBusy(item.requestId);
+    setActionError(false);
+    try {
+      if (action === 'apply') {
+        await api.applyAutoRecommend(item.requestId);
+        setHandled(previous => new Set(previous).add(item.requestId));
+        callbacks.current.onChanged?.();
+      } else {
+        const result = await api.cancelAutoRecommend(item.requestId);
+        setQueue(previous => previous ? {
+          ...previous,
+          items: previous.items.map(entry => entry.requestId === item.requestId && entry.kind !== 'approval'
+            ? { ...entry, autoRecommend: result.autoRecommend }
+            : entry),
+        } : previous);
+      }
+      await load();
+    } catch {
+      setActionError(true);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const autoControls = (item: PendingQueueItem) => {
+    const view = autoViewOf(item);
+    if (!view) return null;
+    return <AutoRecommendStatus view={view} busy={busy === item.requestId} failed={actionError}
+      onApply={() => void autoAct(item, 'apply')} onCancel={() => void autoAct(item, 'cancel')} />;
   };
 
   const approvalActions = (item: Extract<PendingQueueItem, { kind: 'approval' }>) => {
@@ -167,6 +220,7 @@ export function PendingDecisionBar({ api, excludeThreadId, onOpenThread, onChang
             </span>
             <IconChevronRight size={14} />
           </button>
+          {autoControls(item)}
           <div className="pdecision-actions">
             {renderActions(item)}
             <button type="button" className="pdecision-act quiet" disabled={busy === item.requestId} onClick={() => openItem(item)}>{t('pending.openThread')}</button>
@@ -176,7 +230,7 @@ export function PendingDecisionBar({ api, excludeThreadId, onOpenThread, onChang
       {actionError && <p className="pdecision-error" role="alert">{t('pending.actionFailed')}</p>}
     </div>}
 
-    <div className="pdecision-bar">
+    <div className={`pdecision-bar${showsAutoView(firstAuto) ? ' has-auto' : ''}`}>
       <button type="button" className="pdecision-main" onClick={() => openItem(first)} title={`${first.threadTitle || t('pending.untitled')} · ${summaryOf(first)}`}>
         <span className={`pdecision-dot${first.kind === 'approval' && first.risk === 'redline' ? ' danger' : ''}`} />
         <span className="pdecision-thread">{first.threadTitle || t('pending.untitled')}</span>
@@ -184,6 +238,9 @@ export function PendingDecisionBar({ api, excludeThreadId, onOpenThread, onChang
         <span className="pdecision-sep" aria-hidden="true">·</span>
         <span className="pdecision-summary">{summaryOf(first)}</span>
       </button>
+      {!open && showsAutoView(firstAuto) && <div className="pdecision-auto" data-auto-request={first.requestId}>
+        {autoControls(first)}
+      </div>}
       <button type="button" className="pdecision-more" aria-expanded={open} aria-controls="pdecision-list"
         aria-label={open ? t('pending.collapse') : t('pending.expand', items.length)} onClick={() => setOpen(value => !value)}>
         <span className="pdecision-count">{items.length}</span>

@@ -3,6 +3,13 @@ import type { UserInputAnswer, UserInputRequest } from './adapters/types.js';
 import type { EventType, SupervisorAttribution } from './events.js';
 import { HttpError } from './errors.js';
 
+export type AutoRecommendReason = 'countdown' | 'immediate' | 'manual';
+
+export interface AutoRecommendAudit {
+  summary: string[];
+  reason: AutoRecommendReason;
+}
+
 export interface InputSubmission {
   inputId: string;
   threadId: string;
@@ -11,11 +18,30 @@ export interface InputSubmission {
   answer: UserInputAnswer;
   fromUser: boolean;
   answeredBy?: SupervisorAttribution;
+  autoRecommended?: AutoRecommendAudit;
+}
+
+export interface PendingInputEntry {
+  inputId: string;
+  threadId: string;
+  turnId: string;
+  request: UserInputRequest;
+}
+
+interface PendingInput extends Omit<PendingInputEntry, 'inputId'> {
+  promise: Promise<UserInputAnswer>;
+  resolve: (answer: UserInputAnswer) => void;
+}
+
+export interface InputLifecycle {
+  requested?: (input: PendingInputEntry) => void;
+  settled?: (inputId: string) => void;
 }
 
 /** Pending native questions live only as long as their owning turn. The log survives reconnects. */
 export class UserInputs {
-  private pending = new Map<string, { threadId: string; turnId: string; request: UserInputRequest; promise: Promise<UserInputAnswer>; resolve: (answer: UserInputAnswer) => void }>();
+  private pending = new Map<string, PendingInput>();
+  lifecycle: InputLifecycle = {};
   constructor(
     private emit: (threadId: string, turnId: string, type: EventType, data: Record<string, unknown>) => void,
     /** Validate first, persist atomically, then publish after this pending question is retired. */
@@ -31,12 +57,23 @@ export class UserInputs {
   }
 
   /** Pending native questions/plan approvals on a thread, for inspection by the assistant/ledger. */
-  listPending(threadId: string): Array<{ inputId: string; threadId: string; turnId: string; request: UserInputRequest }> {
-    const out: Array<{ inputId: string; threadId: string; turnId: string; request: UserInputRequest }> = [];
-    for (const [inputId, p] of this.pending) {
-      if (p.threadId === threadId) out.push({ inputId, threadId: p.threadId, turnId: p.turnId, request: p.request });
+  listPending(threadId: string): PendingInputEntry[] {
+    const out: PendingInputEntry[] = [];
+    for (const inputId of this.pending.keys()) {
+      const entry = this.get(inputId);
+      if (entry?.threadId === threadId) out.push(entry);
     }
     return out;
+  }
+
+  /** Every live question across threads, for reconciling global automation after a settings change. */
+  allPending(): PendingInputEntry[] {
+    return [...this.pending].map(([inputId, p]) => ({ inputId, threadId: p.threadId, turnId: p.turnId, request: p.request }));
+  }
+
+  get(inputId: string): PendingInputEntry | undefined {
+    const p = this.pending.get(inputId);
+    return p ? { inputId, threadId: p.threadId, turnId: p.turnId, request: p.request } : undefined;
   }
 
   request(threadId: string, turnId: string, request: UserInputRequest): Promise<UserInputAnswer> {
@@ -56,10 +93,11 @@ export class UserInputs {
     const promise = new Promise<UserInputAnswer>(r => { resolve = r; });
     this.pending.set(id, { threadId, turnId, request, promise, resolve });
     this.emit(threadId, turnId, 'input.request', { inputId: id, ...request });
+    this.lifecycle.requested?.({ inputId: id, threadId, turnId, request });
     return promise;
   }
 
-  answer(id: string, body: unknown, fromUser = false, answeredBy?: SupervisorAttribution): boolean {
+  answer(id: string, body: unknown, fromUser = false, answeredBy?: SupervisorAttribution, autoRecommended?: AutoRecommendAudit): boolean {
     const p = this.pending.get(id);
     if (!p) return false;
     const value = body as any;
@@ -83,10 +121,11 @@ export class UserInputs {
       }
       answer = { answers };
     }
-    const accepted = this.accept?.({ inputId: id, threadId: p.threadId, turnId: p.turnId, request: p.request, answer, fromUser, ...(answeredBy ? { answeredBy } : {}) });
+    const accepted = this.accept?.({ inputId: id, threadId: p.threadId, turnId: p.turnId, request: p.request, answer, fromUser, ...(answeredBy ? { answeredBy } : {}), ...(autoRecommended ? { autoRecommended } : {}) });
     // A failed writer must leave the question answerable, without resolving the provider's promise.
     if (!accepted) this.emit(p.threadId, p.turnId, 'input.resolved', { inputId: id, answer, ...(answeredBy ? { answeredBy } : {}) });
     this.pending.delete(id);
+    this.lifecycle.settled?.(id);
     p.resolve(accepted?.answer ?? answer);
     accepted?.publish();
     return true;
@@ -97,6 +136,7 @@ export class UserInputs {
     for (const [id, p] of this.pending) {
       if (p.threadId !== threadId || (nativeId !== undefined && p.request.id !== nativeId)) continue;
       this.pending.delete(id);
+      this.lifecycle.settled?.(id);
       const answer: UserInputAnswer = { cancelled: true };
       this.emit(p.threadId, p.turnId, 'input.resolved', { inputId: id, answer, ...(ended ? { reason: 'ended' } : {}) });
       p.resolve(answer);

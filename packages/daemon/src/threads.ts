@@ -56,6 +56,7 @@ import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
 import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type SupervisorAttribution, type TurnChannel } from './events.js';
 import { TopicSupervision, type TopicWatchView } from './topic-supervision.js';
+import { AutoRecommendEngine } from './auto-recommend.js';
 import { ProjectLessons } from './project-lessons.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
@@ -581,6 +582,11 @@ export class ThreadManager {
     this.autoAdvance = new AutoAdvance(store, this);
     this.projectLessons = new ProjectLessons(store, this);
     this.topicSupervision = new TopicSupervision(store, this);
+    this.autoRecommend = new AutoRecommendEngine(store, this);
+    this.inputs.lifecycle = {
+      requested: pending => this.autoRecommend.onRequest(pending),
+      settled: requestId => this.autoRecommend.onSettled(requestId),
+    };
     this.autoHandover.onSaved = settings => this.quotaResume.onSettings(settings.resume);
     for (const [id, adapter] of adapters) adapter.onQuotaObserved = quota => this.observeQuota(id, quota);
     this.startQuotaWatch();
@@ -612,6 +618,9 @@ export class ThreadManager {
 
   /** Same-topic main-chat supervision: inspect, answer, nudge, and watch fork branches. */
   readonly topicSupervision: TopicSupervision;
+
+  /** Global non-redline recommendation countdown for ordinary question cards. */
+  readonly autoRecommend: AutoRecommendEngine;
 
   /** Idle/soft-limit compaction policy, per-thread human clock and loop circuit breaker. */
   readonly autoCompact: AutoCompactGovernor;
@@ -2981,7 +2990,7 @@ export class ThreadManager {
 
   /** A person's answer is recorded with their own words, at the event's real time. */
   private acceptInput(submission: InputSubmission) {
-    const { inputId, threadId, turnId, request, answer, fromUser, answeredBy } = submission;
+    const { inputId, threadId, turnId, request, answer, fromUser, answeredBy, autoRecommended } = submission;
     this.getThread(threadId);
     const accepted = this.store.transaction(() => {
       let hasFreeText = false;
@@ -3005,6 +3014,13 @@ export class ThreadManager {
         inputId, answer, userOrigin: person ? 'person' : 'hub',
         ...(person ? { userInput: userInputs.join('\n\n') } : {}),
         ...(answeredBy ? { answeredBy } : {}),
+        ...(autoRecommended ? {
+          autoRecommended: true,
+          autoRecommend: {
+            summary: autoRecommended.summary,
+            reason: autoRecommended.reason,
+          },
+        } : {}),
       });
       return { stored };
     });
@@ -4359,6 +4375,7 @@ export class ThreadManager {
     this.autoRetry.dispose();
     this.autoAdvance.dispose();
     this.topicSupervision.dispose();
+    this.autoRecommend.dispose();
     this.projectLessons.dispose();
     await this.projectLessons.flushPending().catch(() => undefined);
     this.personal.ledger.stop();

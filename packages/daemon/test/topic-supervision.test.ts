@@ -187,6 +187,13 @@ test('recommendation and red-line classifiers separate safe choices, negations, 
   assert.equal(isRecommendedOption({ label: '方案 C', description: '推荐做法，改动最小' }), true);
   assert.equal(isRecommendedOption({ label: '方案 D', description: '不推荐用于生产' }), false);
   assert.equal(isRecommendedOption({ label: '方案 E' }), false);
+  assert.equal(isRecommendedOption({ label: 'Not recommended: use only for migration' }), false);
+  assert.equal(isRecommendedOption({ label: 'not recommended' }), false);
+  assert.equal(isRecommendedOption({ label: 'non-recommended fallback' }), false);
+  assert.equal(isRecommendedOption({ label: 'non recommended fallback' }), false);
+  assert.equal(isRecommendedOption({ label: 'Never recommended for production' }), false);
+  assert.equal(isRecommendedOption({ label: '方案 F', description: 'This is not recommended; prefer the tested path' }), false);
+  assert.equal(isRecommendedOption({ label: '(Recommended) 方案 A' }), true);
 
   // Red-line catches destructive / outward / publish / payment / escalation commands.
   assert.equal(classifyTextRedline('git push origin main')?.category, 'remote_publish');
@@ -200,6 +207,42 @@ test('recommendation and red-line classifiers separate safe choices, negations, 
   assert.equal(classifyTextRedline("Don't push yet"), null);
   assert.equal(classifyTextRedline('暂不发布，继续本地测试'), null);
   assert.equal(classifyTextRedline('删除旧分支（不要备份）')?.category, 'deletion');
+
+  // Natural-language red lines used by ordinary question cards, not shell commands.
+  const naturalLanguageCases: Array<[string, string]> = [
+    ['是否把 API key 写入仓库配置？', 'secret_exposure'],
+    ['是否把密钥发送给外部合作方？', 'secret_exposure'],
+    ['现在部署到生产环境吗？', 'remote_publish'],
+    ['是否合并到 main 分支？', 'remote_publish'],
+    ['是否发送邮件给客户？', 'outward_message'],
+    ['是否退款给客户？', 'payment'],
+    ['是否删除生产数据库？', 'deletion'],
+    ['Should we write the API key to the repository config?', 'secret_exposure'],
+    ['Send the access token to an external partner?', 'secret_exposure'],
+    ['Deploy to production now?', 'remote_publish'],
+    ['Merge into master?', 'remote_publish'],
+    ['Send an email to the customer?', 'outward_message'],
+    ['Refund the customer now?', 'payment'],
+    ['Delete the production database?', 'deletion'],
+  ];
+  for (const [text, category] of naturalLanguageCases) {
+    assert.equal(classifyTextRedline(text)?.category, category, text);
+  }
+
+  // Safe everyday engineering choices and explicit declines must remain auto-selectable.
+  for (const text of [
+    '选择 LRU 缓存策略（推荐）',
+    '先补单测（推荐）',
+    '增加回归测试',
+    '在本地运行 npm test',
+    '从环境变量读取 API key',
+    '不要写入密钥',
+    '不退款，继续保留订单',
+    '暂不部署到生产环境',
+    "Don't send the email",
+  ]) {
+    assert.equal(classifyTextRedline(text), null, text);
+  }
   assert.equal(
     classifyApprovalRisk({ title: 'Run command', toolCall: { name: 'Bash', rawInput: { command: 'git push origin main -o ci.skip' } } }).risk,
     'redline',

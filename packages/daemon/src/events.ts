@@ -61,6 +61,8 @@ export type EventType =
   | 'todo.updated'
   /** The scheduled-task list changed. Broadcast only, never stored in an event log. */
   | 'schedules.changed'
+  /** Countdown/cancel state for global question recommendation. Broadcast only, never stored. */
+  | 'autoRecommend.changed'
   /** An extension was installed, removed, enabled or disabled. Broadcast only, never stored in an event log. */
   | 'extensions.changed';
 

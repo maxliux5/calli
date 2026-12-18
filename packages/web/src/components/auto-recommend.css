@@ -1,0 +1,112 @@
+.auto-rec {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.auto-rec.muted {
+  color: var(--faint);
+}
+
+.auto-rec.blocked {
+  color: var(--danger);
+}
+
+.auto-rec-count {
+  white-space: nowrap;
+}
+
+.auto-rec-btn {
+  min-height: 27px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.auto-rec-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.auto-rec-btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.auto-rec-btn.primary:hover:not(:disabled) {
+  color: var(--accent-fg);
+  background: var(--accent-soft);
+}
+
+.auto-rec-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.auto-rec-error {
+  color: var(--danger);
+}
+
+.auto-rec-sheet {
+  margin: 0 0 10px;
+}
+
+/* The collapsed queue keeps its single surface: the countdown sits inside the same bar. */
+.pdecision-bar.has-auto {
+  flex-wrap: wrap;
+}
+
+.pdecision-auto {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  padding: 3px 4px 3px 0;
+}
+
+.pdecision-bar.has-auto .pdecision-main {
+  flex: 1 1 220px;
+}
+
+@media (max-width: 960px) {
+  .pdecision-main {
+    order: 1;
+  }
+
+  .pdecision-more {
+    order: 2;
+  }
+
+  .pdecision-auto {
+    order: 3;
+    flex: 1 0 100%;
+    justify-content: flex-start;
+    padding: 0 9px 6px;
+  }
+}
+
+@media (max-width: 760px) {
+  .auto-rec {
+    font-size: 10px;
+  }
+
+  .auto-rec-btn {
+    min-height: 32px;
+  }
+
+  .pdecision-row .auto-rec {
+    margin-left: 0;
+  }
+}

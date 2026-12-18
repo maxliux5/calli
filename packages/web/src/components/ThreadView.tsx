@@ -1570,6 +1570,11 @@ function questionTrace(item: Extract<Item, { kind: 'input' }>): Trace {
     // The choice's own free-text line reads as part of the same answer, not a question of its own.
     return [`${q.header || q.question}：${note && said ? `${said} · ${note}` : note ?? said}`];
   });
+  if (item.autoRecommended) {
+    const summary = item.autoRecommended.summary.length ? item.autoRecommended.summary : parts;
+    const key = item.autoRecommended.reason === 'manual' ? 'trace.autoRecommendedManual' : 'trace.autoRecommended';
+    return { icon: 'check', text: t(key, summary) };
+  }
   if (item.answeredBy?.kind === 'supervisor') {
     return { icon: 'check', text: t('trace.supervisorAnswered', parts, item.answeredBy.reason) };
   }
@@ -1583,6 +1588,13 @@ function planTrace(item: Extract<Item, { kind: 'input' }>): Trace {
   if ('cancelled' in answer) return { icon: 'hand', text: t('trace.planSkipped') };
   // Full access answered the gate itself; the trace says so rather than claiming the person did.
   if (item.auto) return { icon: 'check', text: t('trace.planAuto') };
+  if (item.autoRecommended) {
+    const summary = item.autoRecommended.summary.length
+      ? item.autoRecommended.summary
+      : [item.questions[0]?.options[0]?.label ?? t('sheet.plan.confirm')];
+    const key = item.autoRecommended.reason === 'manual' ? 'trace.autoRecommendedManual' : 'trace.autoRecommended';
+    return { icon: 'check', text: t(key, summary) };
+  }
   const q = item.questions[0];
   const said = q ? (answer.answers[q.id] ?? [])[0] ?? '' : '';
   if (q && said === q.options[0]?.value) {

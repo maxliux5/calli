@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { AgentInfo, Api, ModelOption, PersonalSettings, SuperagentSettings } from '../api';
 import { t } from '../i18n';
 import { SettingsSection, usePageDraft } from './PageNavigation';
@@ -10,9 +10,11 @@ import { IconChevron, IconFolder, IconSearch } from './icons';
 import { readPetPresence, savePetPresence } from './Pet';
 import type { PetPresence } from '../pet';
 
-export function PersonalSettingsDialog({ api, agents, initial, onSave, onClose, onNavigate, setupNeeded, onExplore }: {
+export function PersonalSettingsDialog({ api, agents, initial, onSave, onClose, onNavigate, setupNeeded, onExplore, footer }: {
   setupNeeded?: boolean | null; onExplore?: () => void;
   api: Api; agents: AgentInfo[]; initial: PersonalSettings; onSave: (value: PersonalSettings) => void; onClose: () => void; onNavigate?: (path: string) => void;
+  /** Feature sections owned by the assistant settings page, below the main conversation form. */
+  footer?: ReactNode;
 }) {
   const [value, setValue] = useState(initial);
   const [roots, setRoots] = useState<string[] | null>(null);
@@ -81,6 +83,7 @@ export function PersonalSettingsDialog({ api, agents, initial, onSave, onClose, 
         {([false, true] as const).map(flag => <button key={String(flag)} type="button" disabled={superagentBusy} aria-pressed={superagent.enabled === flag}
           onClick={() => void updateSuperagent({ enabled: flag })}>{t(flag ? 'superagent.on' : 'superagent.off')}</button>)}
       </div></div>}
+    {footer}
     {onNavigate && <div className="settings-related">{([
       ['profile', 'profile.title'], ['lark', 'lark.name'], ['brief', 'brief.name'], ['proactive', 'proactive.name'],
     ] as const).map(([id, label]) => <button className="settings-link-row" key={id} onClick={() => onNavigate(`assistant/${id}`)}><span>{t(label)}</span><IconChevron size={15} /></button>)}</div>}

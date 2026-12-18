@@ -103,7 +103,9 @@ export interface Thought {
 }
 
 /** A question or plan approval the agent asked. `ended` on a cancelled answer means the turn ran out under it. */
-export type InputItem = { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; dispatch?: import('./api').DispatchPromptData; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: SupervisorAttribution };
+export type AutoRecommendRecord = { summary: string[]; reason: 'countdown' | 'immediate' | 'manual' };
+
+export type InputItem = { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; dispatch?: import('./api').DispatchPromptData; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: SupervisorAttribution; autoRecommended?: AutoRecommendRecord };
 
 export type ApprovalItem = {
   kind: 'approval';
@@ -293,6 +295,14 @@ function parseAnsweredBy(raw: unknown): SupervisorAttribution | undefined {
     title: typeof title === 'string' && title ? title : threadId,
     ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim() } : {}),
   };
+}
+
+function parseAutoRecommend(raw: unknown): AutoRecommendRecord | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const { summary, reason } = raw as Record<string, unknown>;
+  if (!Array.isArray(summary) || !summary.every(value => typeof value === 'string')) return undefined;
+  if (reason !== 'countdown' && reason !== 'immediate' && reason !== 'manual') return undefined;
+  return { summary: summary as string[], reason };
 }
 
 function parseSupervisionAction(raw: unknown, fallbackTs: string): SupervisionAction | null {
@@ -1161,15 +1171,18 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       case 'input.resolved': {
         const answer = ev.data.reason === 'ended' ? { cancelled: true as const, ended: true as const } : ev.data.answer;
         const by = parseAnsweredBy(ev.data.answeredBy);
+        const autoRecommended = parseAutoRecommend(ev.data.autoRecommend);
         for (const it of items) {
           if (it.kind === 'input' && it.inputId === ev.data.inputId) {
             // `reason: 'ended'`: the turn ran out under the question, not that the user skipped it.
             it.answer = answer;
             if (by) it.answeredBy = by;
+            if (autoRecommended) it.autoRecommended = autoRecommended;
           } else if (it.kind === 'work') {
             for (const entry of it.entries) if (entry.kind === 'input' && entry.inputId === ev.data.inputId) {
               entry.answer = answer;
               if (by) entry.answeredBy = by;
+              if (autoRecommended) entry.autoRecommended = autoRecommended;
               it.endedAt = ev.ts;
             }
           }

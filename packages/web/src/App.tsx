@@ -3455,7 +3455,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {!onPage && !(host && !hostUp) && (
         <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}`}>
         {selectedId && <WorkSummary items={workSources} />}
-        {!voice.state.active && <PendingDecisionBar api={api} excludeThreadId={selectedId ?? undefined} onPresence={setGlobalPending} onChanged={refreshThreads}
+        {!voice.state.active && <PendingDecisionBar api={api} excludeThreadId={selectedId ?? undefined} onPresence={setGlobalPending} onChanged={refreshThreads} refreshKey={todosKey}
           onOpenThread={id => { if (id === routerThreadId) openDesk(false); else openThreadById(id); }} />}
         {selected && !onPage && !voice.state.active && <TopicSupervisionDock api={api} thread={selected} threads={threads} agents={agents} suppressNeeds={globalPending} onOpenThread={openThreadById} onRefresh={refreshThreads} onError={handleError} />}
         {(voice.state.active || voice.state.error) && <VoiceOrb session={voice.state} provider={agentLabel(voice.state.providerId ?? selected?.agent ?? '')}

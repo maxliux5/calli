@@ -5,6 +5,7 @@ import { shortenPaths } from '../paths';
 import type { Item } from '../timeline';
 import { approvalContent } from '../approval';
 import { DispatchSheet } from './DispatchSheet';
+import { AutoRecommendRequest } from './AutoRecommendStatus';
 import { DiffView, optionLabel, Stats } from './ThreadView';
 import { IconArrowLeft, IconArrowUp, IconCheck, IconChevron, IconEdit } from './icons';
 
@@ -143,11 +144,12 @@ function SheetError({ error }: { error: string }) {
 }
 
 /** The question the agent asked, one question at a time. */
-function QuestionSheet({ item, index, total, onAnswer }: {
+function QuestionSheet({ item, index, total, onAnswer, api }: {
   item: Extract<Item, { kind: 'input' }>;
   index: number;
   total: number;
   onAnswer: Props['onAnswer'];
+  api?: Api;
 }) {
   const questions = item.questions;
   const [qi, setQi] = useState(0);
@@ -257,6 +259,7 @@ function QuestionSheet({ item, index, total, onAnswer }: {
       back={qi > 0 ? () => setQi(qi - 1) : undefined}
       title={q.question}
     >
+      <AutoRecommendRequest api={api} requestId={item.inputId} />
       <div className="sheet-options" role={q.multiple ? 'group' : 'radiogroup'} aria-label={q.question}>
         {q.options.map((o) => {
           // A single choice that waits for its note no longer settles on click: the mark must show the pick.
@@ -316,7 +319,7 @@ function QuestionSheet({ item, index, total, onAnswer }: {
 }
 
 /** A plan the agent itself is holding until it is told to go ahead (Claude, zcode). */
-function PlanApprovalSheet({ item, onAnswer }: { item: Extract<Item, { kind: 'input' }>; onAnswer: Props['onAnswer'] }) {
+function PlanApprovalSheet({ item, onAnswer, api }: { item: Extract<Item, { kind: 'input' }>; onAnswer: Props['onAnswer']; api?: Api }) {
   const q = item.questions[0];
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
@@ -334,6 +337,7 @@ function PlanApprovalSheet({ item, onAnswer }: { item: Extract<Item, { kind: 'in
   };
   return (
     <Sheet ariaLabel={t('sheet.plan.aria')} label={t('sheet.plan.label')} title={t('sheet.plan.title')}>
+      <AutoRecommendRequest api={api} requestId={item.inputId} />
       <div className="sheet-options">
         <OptionRow
           name={t('sheet.plan.confirm')}
@@ -509,9 +513,9 @@ export function ActionSheet(props: Props) {
         />
       );
     }
-    return <QuestionSheet item={target.item} index={props.index} total={props.total} onAnswer={props.onAnswer} />;
+    return <QuestionSheet item={target.item} index={props.index} total={props.total} onAnswer={props.onAnswer} api={props.api} />;
   }
-  if (target.kind === 'plan-approval') return <PlanApprovalSheet item={target.item} onAnswer={props.onAnswer} />;
+  if (target.kind === 'plan-approval') return <PlanApprovalSheet item={target.item} onAnswer={props.onAnswer} api={props.api} />;
   if (target.kind === 'hub-plan') return <HubPlanSheet onExecutePlan={props.onExecutePlan} onRejectPlan={props.onRejectPlan} onSkipPlan={props.onSkipPlan} />;
   return <ApprovalSheet item={target.item} roots={props.roots} onDecide={props.onDecide} />;
 }

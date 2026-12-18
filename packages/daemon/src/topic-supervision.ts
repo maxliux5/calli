@@ -22,6 +22,7 @@ import { parseProgress, type ProgressReport } from './progress-report.js';
 import type { PushKind, PushRecord, PushService } from './push.js';
 import type { Store, ThreadRecord } from './store.js';
 import type { AgentInfo, RelatedThreadItem, RelatedThreadListing, ThreadManager } from './threads.js';
+import type { AutoRecommendView } from './auto-recommend.js';
 
 export interface PendingQuestionOptionView {
   value: string;
@@ -35,6 +36,8 @@ export interface PendingInputView {
   requestId: string;
   title: string;
   plan?: string;
+  /** Present while the global recommendation engine evaluated this request. */
+  autoRecommend?: AutoRecommendView;
   questions: Array<{
     id: string;
     question: string;
@@ -153,9 +156,16 @@ const clip = (text: string, max: number) => {
 };
 
 const RECOMMENDED_RE = /(?<!不|非|勿)推荐|\brecommended\b/i;
-const OPTION_DECLINE_PREFIX_RE = /^\s*(?:don'?t|do not|never|skip|cancel|decline|refuse|no\b|不要|别|暂不|取消|拒绝|跳过|放弃|否\b|不(?:删除|删|推|发|合并|部署|付|买|覆盖))/i;
+const NEGATED_RECOMMENDED_RE = /(?:不|非|勿)推荐|\b(?:not|never|non)[\s-]+recommended\b/gi;
+const OPTION_DECLINE_PREFIX_RE = /^\s*(?:don'?t|do not|never|skip|cancel|decline|refuse|no\b|不要|别|暂不|取消|拒绝|跳过|放弃|否\b|不(?:删除|删|推|发|合并|部署|付|买|覆盖|写入|写|保存|上传|退款|退费|上线|发布))/i;
 
 const REDLINE_RULES: Array<{ category: string; label: string; pattern: RegExp }> = [
+  {
+    // Mentioning a credential is not enough: writing, committing, uploading or transmitting it is.
+    category: 'secret_exposure',
+    label: '写入或外传密钥、凭据',
+    pattern: /(?=[\s\S]*(?:(?:api[\s_-]*key|access[\s_-]*token|auth[\s_-]*token|bearer[\s_-]*token|refresh[\s_-]*token|api[\s_-]*token|secret(?:[\s_-]*(?:key|token))?|client[\s_-]*secret|private[\s_-]*key|credentials?|password|passwd)(?![A-Za-z])|密钥|凭据|令牌|密码))(?=[\s\S]*(?:(?<![A-Za-z])(?:write|save|store|commit|upload|send|transmit|share|expose|print|log|post|leak)(?![A-Za-z])|写入|写进|写到|保存到|存储到|提交到|上传|发送|传给|传输|分享|泄露|打印到|记录到|贴到|配置到|放到))/i,
+  },
   {
     category: 'permission_escalation',
     label: '权限升级或永久放行',
@@ -164,22 +174,22 @@ const REDLINE_RULES: Array<{ category: string; label: string; pattern: RegExp }>
   {
     category: 'deletion',
     label: '删除或覆盖数据',
-    pattern: /(?:\brm\s+|\brmdir\b|\bunlink\b|\bdrop\s+(?:table|database)\b|\bdelete\s+from\b|\btruncate\s+table\b|\bgit\b(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+(?:reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D)\b|\bshred\b|删除[^\n，,。；;]{0,6}(?:数据|库|表|目录|文件|分支)|清空[^\n，,。；;]{0,4}(?:数据|库|表)|覆盖[^\n，,。；;]{0,4}(?:线上|生产|数据))/i,
+    pattern: /(?:\brm\s+|\brmdir\b|\bunlink\b|\bdrop\s+(?:table|database)\b|\bdelete\s+from\b|\bdelete\s+(?:[\w-]+\s+){0,3}(?:production|prod|database|db|data|table|volume|bucket|cluster|branch|file|directory)\b|\btruncate\s+table\b|\bgit\b(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+(?:reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D)\b|\bshred\b|删除[^\n，,。；;]{0,8}(?:生产|线上|数据库|数据|关键资产|集群|存储桶|表|目录|文件|分支)|清空[^\n，,。；;]{0,6}(?:生产|线上|数据|数据库|集群|存储桶)|覆盖[^\n，,。；;]{0,6}(?:线上|生产|数据|数据库))/i,
   },
   {
     category: 'remote_publish',
     label: '推送远端、合并或发布上线',
-    pattern: /(?:\bgit\b(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+push\b|\bforce[- ]?push\b|\bgh\s+pr\s+merge\b|\bnpm\s+publish\b|\bdeploy\b|\bproduction\s+release\b|\bkubectl\s+(?:apply|delete|patch)\b|\bterraform\s+(?:apply|destroy)\b|\bdocker\s+(?:push|rm|rmi)\b|推(?:送|到)?远端|强推|合入\s*main|合并\s*(?:PR|MR)|发布到?(?:线上|生产)|上线部署)/i,
+    pattern: /(?:\bgit\b(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+push\b|\bforce[- ]?push\b|\bgh\s+pr\s+merge\b|\bmerge[\s_-]+(?:into[\s_-]+)?(?:main|master)\b|\bnpm\s+publish\b|\bdeploy\b|\bdeploy[\s_-]+(?:to[\s_-]+)?(?:production|prod)\b|\bproduction\s+release\b|\brelease[\s_-]+(?:to[\s_-]+)?production\b|\bgo[\s_-]+live\b|\bkubectl\s+(?:apply|delete|patch)\b|\bterraform\s+(?:apply|destroy)\b|\bdocker\s+(?:push|rm|rmi)\b|推(?:送|到)?远端|强推|合入\s*(?:main|master)|合并(?:到|入)?\s*(?:main|master)|合并\s*(?:PR|MR)|部署(?:到|至)?\s*(?:生产|线上|prod|production)|(?:生产|线上)环境(?:部署|发布|上线)|发布到?(?:线上|生产)|上线发布|正式上线|生产发布)/i,
   },
   {
     category: 'outward_message',
     label: '以用户名义对外发送消息',
-    pattern: /(?:\blark[-_ ]?send\b|\blark-cli\b[\s\S]*\b(?:send|reply|forward)\b|\bmail_send\b|\bsend[-_ ]?(?:message|email|mail)\b|\bmessage_send\b|\bgh\s+(?:pr|issue)\s+(?:create|comment)\b|\b(?:curl|wget)\b[\s\S]*\s(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s)|对外发(?:送|消息)|给(?:别人|同事|老板|客户|用户)发(?:飞书|消息|邮件)|发(?:飞书|消息|邮件)(?:消息)?(?:给|通知)|群发|发给(?:别人|同事|老板|客户))/i,
+    pattern: /(?:\blark[-_ ]?send\b|\blark-cli\b[\s\S]*\b(?:send|reply|forward)\b|\bmail_send\b|\bsend[-_ ]?(?:message|email|mail)\b|\bsend[\s_-]+(?:an?[\s_-]+)?(?:email|mail|message|notification|reply)\b|\bemail[\s_-]+(?:the[\s_-]+)?(?:customer|client|user|external|partner)\b|\bnotify[\s_-]+(?:the[\s_-]+)?(?:customer|client|user|external|partner)\b|\bmessage_send\b|\bgh\s+(?:pr|issue)\s+(?:create|comment)\b|\b(?:curl|wget)\b[\s\S]*\s(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s)|对外发(?:送|消息)|发送(?:邮件|电子邮件|消息|通知|短信|飞书|微信|回复|email|message)|发送给(?:外部|客户|同事|老板|用户|合作方)|给(?:别人|同事|老板|客户|用户)发(?:飞书|消息|邮件)|发(?:飞书|消息|邮件)(?:消息)?(?:给|通知)|通知(?:客户|用户|同事|老板|外部|合作方)|回复(?:客户|用户|外部|邮件)|群发|发给(?:别人|同事|老板|客户))/i,
   },
   {
     category: 'payment',
-    label: '付款或产生费用',
-    pattern: /(?:\bpayment\b|\bpurchase\b|(?<!\bgit\s+)\bcheckout\b|\bbilling\b|\bcharge\b|付款|支付|付费|购买|扣费|花钱|下单)/i,
+    label: '付款、扣费或退款',
+    pattern: /(?:\bpayment\b|\bpurchase\b|(?<!\bgit\s+)\bcheckout\b|\bbilling\b|\bcharge\b|\brefund\b|付款|支付|付费|购买|扣费|扣款|退款|退费|转账|汇款|续费|花钱|下单)/i,
   },
   {
     category: 'process_or_remote',
@@ -229,9 +239,13 @@ const SHELL_TOOLS = new Set([
 
 const SENSITIVE_PATH_RE = /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh|\.npmrc|\.netrc|\.gitconfig|\.bashrc|\.zshrc|\.profile|\.bash_profile)(?:\/|$)|^\/(?:etc|root|boot|sys|proc)(?:\/|$)/i;
 
-/** Detects whether a choice explicitly carries a recommendation marker. */
+/** Detects whether a choice explicitly carries a positive recommendation marker. */
 export function isRecommendedOption(option: { label: string; description?: string }): boolean {
-  return RECOMMENDED_RE.test(option.label) || (typeof option.description === 'string' && RECOMMENDED_RE.test(option.description));
+  // Strip "not recommended", "non-recommended", "不推荐" before looking for a positive marker;
+  // otherwise the word "recommended" inside a warning counts as an endorsement.
+  const positiveText = (text: string) => text.replace(NEGATED_RECOMMENDED_RE, ' ');
+  return RECOMMENDED_RE.test(positiveText(option.label))
+    || (typeof option.description === 'string' && RECOMMENDED_RE.test(positiveText(option.description)));
 }
 
 /** Checks command or tool text for red-line actions with zero negation exemptions. */
@@ -249,6 +263,24 @@ export function classifyTextRedline(text: string): { category: string; label: st
   const trimmed = text.trim();
   if (!trimmed || OPTION_DECLINE_PREFIX_RE.test(trimmed)) return null;
   return classifyCommandRedline(trimmed);
+}
+
+/**
+ * Checks every field of a selected option plus the question that gives a vague label context.
+ * A leading decline ("不要推送") may exempt the question, but it never hides red-line text in
+ * the option's description or machine value.
+ */
+function classifySelectedOptionRedline(
+  option: { label: string; description?: string; value: string },
+  question: string,
+): { category: string; label: string } | null {
+  const declining = OPTION_DECLINE_PREFIX_RE.test(option.label.trim());
+  return classifyTextRedline(option.label)
+    ?? classifyTextRedline(option.description ?? '')
+    ?? classifyCommandRedline(option.value)
+    // Action and target are often split between a vague label ("合并") and its value ("main").
+    ?? (!declining ? classifyCommandRedline(`${option.label} ${option.value}`) : null)
+    ?? (!declining ? classifyTextRedline(question) : null);
 }
 
 /** Extracts the shell command string from an approval request's toolCall payload, if any. */
@@ -392,8 +424,14 @@ export function isDaemonAutoApprovable(
 /** Resolves recommended answers for every question on a pending input/plan prompt. */
 export function pickRecommendedAnswers(
   request: UserInputRequest,
-): { answers: Record<string, string[]>; summary: string[] } | { error: string; redline?: boolean } {
-  if (request.id?.startsWith('dispatch-')) {
+  opts: { explicitOnly?: boolean } = {},
+): { answers: Record<string, string[]>; summary: string[] } | {
+  error: string;
+  redline?: boolean;
+  redlineCategory?: string;
+  redlineLabel?: string;
+} {
+  if (request.id?.startsWith('dispatch-') || request.dispatch) {
     return { error: '派发选择卡需由用户确认，不能自动代答' };
   }
   const answers: Record<string, string[]> = {};
@@ -410,11 +448,19 @@ export function pickRecommendedAnswers(
       answers[q.id] = [];
       continue;
     }
-    if (!picked.length && request.kind === 'plan' && q.options.length > 0) {
+    // The global auto-recommend engine is deliberately stricter than topic supervision: only an
+    // explicit recommendation is enough, and a single-choice question with several markers is
+    // ambiguous rather than a reason to take the first one.
+    if (opts.explicitOnly && !q.multiple && recommended.length > 1) {
+      return {
+        error: `问题「${clip(q.question || q.header || request.title, 80)}」有多个推荐项，无法确定唯一答案`,
+      };
+    }
+    if (!opts.explicitOnly && !picked.length && request.kind === 'plan' && q.options.length > 0) {
       const first = q.options[0];
       if (!OPTION_DECLINE_PREFIX_RE.test(first.label)) picked = [first];
     }
-    if (!picked.length && q.options.length === 1 && q.required !== false) {
+    if (!opts.explicitOnly && !picked.length && q.options.length === 1 && q.required !== false) {
       picked = [q.options[0]];
     }
     if (!picked.length) {
@@ -424,13 +470,13 @@ export function pickRecommendedAnswers(
     }
 
     for (const opt of picked) {
-      const hit = classifyTextRedline(`${opt.label} ${opt.description ?? ''}`) ?? (
-        !OPTION_DECLINE_PREFIX_RE.test(opt.label) ? classifyTextRedline(q.question) : null
-      );
+      const hit = classifySelectedOptionRedline(opt, q.question || q.header || request.title);
       if (hit) {
         return {
           error: `选项「${opt.label}」触及红线（${hit.label}），不能自动代选，请转交用户拍板`,
           redline: true,
+          redlineCategory: hit.category,
+          redlineLabel: hit.label,
         };
       }
     }
@@ -820,11 +866,13 @@ export class TopicSupervision {
       });
     }
     for (const input of this.manager.pendingInputs(threadId)) {
+      const autoRecommend = this.manager.autoRecommend.status(input.inputId);
       out.push({
         kind: input.request.kind ?? 'question',
         requestId: input.inputId,
         title: input.request.title,
         ...(input.request.plan ? { plan: clip(input.request.plan, 600) } : {}),
+        ...(autoRecommend ? { autoRecommend } : {}),
         questions: input.request.questions.map((q) => ({
           id: q.id,
           question: q.question,

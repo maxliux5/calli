@@ -340,6 +340,10 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, manager.compactionSettings());
       if (method === 'PUT' || method === 'PATCH') return sendJson(res, 200, manager.saveCompactionSettings(await readJson(req)));
     }
+    if (path === '/api/settings/auto-recommend') {
+      if (method === 'GET') return sendJson(res, 200, manager.autoRecommend.settings());
+      if (method === 'PUT' || method === 'PATCH') return sendJson(res, 200, manager.autoRecommend.saveSettings(await readJson(req)));
+    }
     // Project lessons: list across all projects or one cwd, and tombstone a lesson by id.
     if (path === '/api/project-lessons' || path === '/api/project-lessons/settings') {
       if (method === 'GET') {
@@ -1181,6 +1185,13 @@ export function createHttpServer(deps: HttpDeps): Server {
       const offThreads = manager.subscribe((ev) => {
         if (GLOBAL_EVENT_TYPES.has(ev.type)) writeEvent(res, ev);
       });
+      // Countdown/cancel/apply state is ephemeral: notify open pages without storing fake history.
+      const offAutoRecommend = manager.autoRecommend.subscribe((threadId, requestId) => {
+        writeEvent(res, {
+          threadId, seq: 0, turnId: null, type: 'autoRecommend.changed',
+          ts: new Date().toISOString(), data: { requestId },
+        });
+      });
       // Schedule changes ride the same stream: the list page refreshes like the thread list does.
       const offSchedules = scheduler?.subscribe(() =>
         writeEvent(res, { threadId: '', seq: 0, turnId: null, type: 'schedules.changed', ts: new Date().toISOString(), data: {} }),
@@ -1191,6 +1202,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
       return finishStream(req, res, () => {
         offThreads();
+        offAutoRecommend();
         offSchedules?.();
         offExtensions?.();
       });
@@ -1761,6 +1773,24 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!manager.inputs.answer(parts[2], await readJson(req), true)) throw new HttpError(404, '问题已结束或已经回答');
       res.writeHead(204).end();
       return;
+    }
+
+    // GET/POST /api/pending-requests/:id/auto-recommend[/cancel|/apply]
+    if (parts[1] === 'pending-requests' && parts[2] && parts[3] === 'auto-recommend') {
+      const requestId = parts[2];
+      const action = parts[4];
+      if (parts.length === 4 && method === 'GET') {
+        if (!manager.inputs.get(requestId)) return sendJson(res, 200, { autoRecommend: null });
+        return sendJson(res, 200, { autoRecommend: manager.autoRecommend.status(requestId) });
+      }
+      if (parts.length === 5 && method === 'POST' && action === 'cancel') {
+        const autoRecommend = manager.autoRecommend.cancel(requestId);
+        return sendJson(res, 200, { ok: true, requestId, autoRecommend });
+      }
+      if (parts.length === 5 && method === 'POST' && action === 'apply') {
+        const result = manager.autoRecommend.apply(requestId);
+        return sendJson(res, 200, { ok: true, requestId, resolved: true, ...result });
+      }
     }
 
     // POST /api/approvals/:id

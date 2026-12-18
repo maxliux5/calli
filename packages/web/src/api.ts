@@ -2,6 +2,8 @@ import type { DraftSessionInput } from '../../daemon/src/threads';
 export type { DraftSessionInput } from '../../daemon/src/threads';
 import type { CompactionSettings } from '../../daemon/src/auto-compact';
 export type { CompactionSettings } from '../../daemon/src/auto-compact';
+import type { AutoRecommendSettings, AutoRecommendView } from '../../daemon/src/auto-recommend';
+export type { AutoRecommendSettings, AutoRecommendView, AutoRecommendMode, AutoRecommendDelay } from '../../daemon/src/auto-recommend';
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
@@ -284,6 +286,7 @@ export type TopicPendingRequest =
       requestId: string;
       title: string;
       plan?: string;
+      autoRecommend?: AutoRecommendView;
       questions: Array<{
         id: string;
         question: string;
@@ -1514,6 +1517,17 @@ export class Api {
   saveGeneralSettings(value: GeneralSettings): Promise<GeneralSettings> { return this.request('PUT', '/api/general-settings', value); }
   compactionSettings(): Promise<CompactionSettings> { return this.request('GET', '/api/compaction-settings'); }
   saveCompactionSettings(value: Partial<CompactionSettings>): Promise<CompactionSettings> { return this.request('PATCH', '/api/compaction-settings', value); }
+  autoRecommendSettings(): Promise<AutoRecommendSettings> { return this.request('GET', '/api/settings/auto-recommend'); }
+  saveAutoRecommendSettings(value: Partial<AutoRecommendSettings>): Promise<AutoRecommendSettings> { return this.request('PUT', '/api/settings/auto-recommend', value); }
+  autoRecommendStatus(requestId: string): Promise<{ autoRecommend: AutoRecommendView | null }> {
+    return this.request('GET', `/api/pending-requests/${encodeURIComponent(requestId)}/auto-recommend`);
+  }
+  cancelAutoRecommend(requestId: string): Promise<{ ok: true; requestId: string; autoRecommend: AutoRecommendView }> {
+    return this.request('POST', `/api/pending-requests/${encodeURIComponent(requestId)}/auto-recommend/cancel`);
+  }
+  applyAutoRecommend(requestId: string): Promise<{ ok: true; requestId: string; resolved: true; summary: string[] }> {
+    return this.request('POST', `/api/pending-requests/${encodeURIComponent(requestId)}/auto-recommend/apply`);
+  }
   projectLessons(cwd?: string): Promise<ProjectLessonsView> {
     const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
     return this.request('GET', `/api/project-lessons${query}`);
