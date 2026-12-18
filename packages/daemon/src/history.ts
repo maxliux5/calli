@@ -258,7 +258,7 @@ export function thinUsage<T extends { type: string }>(events: T[]): T[] {
 
 /** SQLite-backed projections. Raw payloads are referenced, never copied into the read model. */
 export class HistoryStore {
-  private summaryTargets = new Map<string, string | null>();
+  private summaryTargets = new Map<string, { label: string | null; start: number }>();
   private pending = new Map<string, Promise<void>>();
   private closed = false;
   constructor(private db: DatabaseSync) {
@@ -367,14 +367,20 @@ export class HistoryStore {
     return (this.db.prepare('SELECT thread_id, turn_id, seq, type, ts, data FROM history_rows WHERE thread_id=? AND seq>=? AND seq<? AND ' + visibleVoice('history_rows') + ' ORDER BY seq').all(thread, start, end) as unknown as Row[]).map(eventOf);
   }
   private bounds(thread: string, turn: string): { start: number; end: number } {
-    const row = this.db.prepare("SELECT seq FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' ORDER BY seq LIMIT 1").get(thread, turn) as { seq: number } | undefined;
+    const row = this.db.prepare("SELECT seq FROM events INDEXED BY idx_events_turn_starts WHERE thread_id=? AND type='turn.started' AND turn_id=? ORDER BY seq LIMIT 1").get(thread, turn) as { seq: number } | undefined;
     if (!row) throw new HttpError(404, 'turn not found');
-    const next = this.db.prepare("SELECT seq FROM events WHERE thread_id=? AND type='turn.started' AND seq>? ORDER BY seq LIMIT 1").get(thread, row.seq) as { seq: number } | undefined;
+    const next = this.db.prepare("SELECT seq FROM events INDEXED BY idx_events_turn_starts WHERE thread_id=? AND type='turn.started' AND seq>? ORDER BY seq LIMIT 1").get(thread, row.seq) as { seq: number } | undefined;
     return { start: row.seq, end: next?.seq ?? this.latest(thread) + 1 };
   }
   /** Cold histories are built in bounded batches; concurrent readers share the same job. */
   async ensure(thread: string, start: number, end: number, toolsOnly = false): Promise<void> {
     if (start >= end || this.db.prepare('SELECT 1 FROM history_coverage WHERE thread_id=? AND start_seq<=? AND end_seq>=?').get(thread, start, end - 1)) return;
+    // A tools-only pass records its high-water mark even when the thread has no full coverage.
+    // Reopening outputs then has nothing left to scan and, importantly, no same-value marker write.
+    const toolsThrough = toolsOnly
+      ? Number((this.db.prepare('SELECT through FROM history_tools_through WHERE thread_id=?').get(thread) as any)?.through ?? 0)
+      : 0;
+    if (toolsOnly && toolsThrough >= end - 1) return;
     const key = `${thread}:${start}:${end}:${toolsOnly}`;
     const existing = this.pending.get(key);
     if (existing) return existing;
@@ -382,7 +388,7 @@ export class HistoryStore {
       let after = start - 1;
       // A tools-only pass is the outputs overview's, repeated on every open: the tool rows it already
       // projected are not looked for again (events written since go through record() as they arrive).
-      if (toolsOnly) after = Math.max(after, Number((this.db.prepare('SELECT through FROM history_tools_through WHERE thread_id=?').get(thread) as any)?.through ?? 0));
+      if (toolsOnly) after = Math.max(after, toolsThrough);
       while (!this.closed) {
         const missing = this.db.prepare(`SELECT e.* FROM events e LEFT JOIN history_rows h ON h.thread_id=e.thread_id AND h.seq=e.seq
           WHERE e.thread_id=? AND e.seq>? AND e.seq<? AND h.seq IS NULL
@@ -464,11 +470,12 @@ export class HistoryStore {
   }
   private turnView(thread: string, turn: string | null, start: number, end: number): HistoryEvent[] {
     if (turn) {
-      const first = this.db.prepare("SELECT thread_id, turn_id, seq, type, ts, '{}' AS data FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' ORDER BY seq LIMIT 1").get(thread, turn) as unknown as Row | undefined;
+      const first = this.db.prepare("SELECT thread_id, turn_id, seq, type, ts, '{}' AS data FROM events INDEXED BY idx_events_turn_starts WHERE thread_id=? AND turn_id=? AND type='turn.started' ORDER BY seq LIMIT 1").get(thread, turn) as unknown as Row | undefined;
       const marker = first && this.summaryEvent(eventOf(first));
-      if (marker?.type === 'history.handover') {
-        // Errors and pending decisions remain visible outside the collapsed summary.
-        const important = this.db.prepare("SELECT * FROM events WHERE thread_id=? AND turn_id=? AND seq<? AND type IN ('turn.error','approval.request','approval.resolved','input.request','input.resolved') ORDER BY seq").all(thread, turn, end) as unknown as Row[];
+      if (first && marker?.type === 'history.handover') {
+        // Errors and pending decisions remain visible outside the collapsed summary. The lower
+        // bound is this turn's own start: the upper bound below is the page window, unchanged.
+        const important = this.db.prepare("SELECT * FROM events WHERE thread_id=? AND turn_id=? AND seq>=? AND seq<? AND type IN ('turn.error','approval.request','approval.resolved','input.request','input.resolved') ORDER BY seq").all(thread, turn, first.seq, end) as unknown as Row[];
         return [marker, ...important.map(eventOf)];
       }
     }
@@ -490,13 +497,23 @@ export class HistoryStore {
   }
   /** Page boundaries: voice-only conversations have no task turns, so each committed utterance is one too. */
   private starts(thread: string, end: number, after: number, order: 'ASC' | 'DESC'): { seq: number; turn_id: string | null }[] {
-    return this.db.prepare(`SELECT e.seq, e.turn_id FROM events e
-      WHERE e.thread_id=? AND e.seq<? AND e.seq>? AND e.type IN ('turn.started', 'voice.message', 'voice.closed') AND ${visibleVoice('e')} AND (
-        e.type IN ('turn.started', 'voice.closed') OR e.type='voice.message' AND COALESCE((
-          SELECT b.type FROM events b WHERE b.thread_id=e.thread_id AND b.seq<e.seq
-          AND b.type IN ('turn.started', 'turn.done', 'turn.error') ORDER BY b.seq DESC LIMIT 1
-        ), '')<>'turn.started')
-      ORDER BY e.seq ${order} LIMIT ${PAGE_TURNS + 1}`).all(thread, end, after) as { seq: number; turn_id: string | null }[];
+    const limit = PAGE_TURNS + 1;
+    // The two partial indexes cannot serve one OR-ed type list. Read each shape from its own
+    // index and merge; every branch applies the same visibility and active-turn predicate.
+    const activeTurn = `COALESCE((
+      SELECT b.type FROM events b INDEXED BY idx_events_turn_lifecycle WHERE b.thread_id=e.thread_id AND b.seq<e.seq
+      AND b.type IN ('turn.started', 'turn.done', 'turn.error') ORDER BY b.seq DESC LIMIT 1
+    ), '')<>'turn.started'`;
+    const conversation = `SELECT e.seq, e.turn_id FROM events e INDEXED BY idx_events_conversation_starts
+      WHERE e.thread_id=? AND e.seq<? AND e.seq>? AND e.type IN ('turn.started', 'voice.message') AND ${visibleVoice('e')}
+      AND (e.type='turn.started' OR e.type='voice.message' AND ${activeTurn})
+      ORDER BY e.seq ${order} LIMIT ${limit}`;
+    const closed = `SELECT e.seq, e.turn_id FROM events e INDEXED BY events_voice_closed
+      WHERE e.thread_id=? AND e.seq<? AND e.seq>? AND e.type='voice.closed'
+      ORDER BY e.seq ${order} LIMIT ${limit}`;
+    return this.db.prepare(`SELECT seq, turn_id FROM (${conversation})
+      UNION ALL SELECT seq, turn_id FROM (${closed})
+      ORDER BY seq ${order} LIMIT ${limit}`).all(thread, end, after, thread, end, after) as { seq: number; turn_id: string | null }[];
   }
   /**
    * The newest turns before `before` (the first page of a thread opening is just the last two, as the
@@ -519,7 +536,12 @@ export class HistoryStore {
     const start = hasOlder ? selected[0].seq : after + 1;
     const events: HistoryEvent[] = [];
     // A usage reading can precede all eight visible turns; paging must not erase the meter.
-    const usage = this.db.prepare("SELECT * FROM events WHERE thread_id=? AND type='usage.updated' AND seq<? ORDER BY seq DESC LIMIT 1").get(thread, start) as unknown as Row | undefined;
+    // Find the position through the compact covering index, then fetch that one row by primary key:
+    // with no older reading, selecting the payload directly makes SQLite scan the whole log table.
+    const usageSeq = this.db.prepare("SELECT seq FROM events INDEXED BY idx_events_cover WHERE thread_id=? AND type='usage.updated' AND seq<? ORDER BY seq DESC LIMIT 1").get(thread, start) as { seq: number } | undefined;
+    const usage = usageSeq
+      ? this.db.prepare('SELECT * FROM events WHERE thread_id=? AND seq=?').get(thread, usageSeq.seq) as unknown as Row | undefined
+      : undefined;
     if (usage && !after) events.push(eventOf(usage));
     if (!selected.length) events.push(...this.directSummary(thread, start, end));
     else {
@@ -528,7 +550,7 @@ export class HistoryStore {
     }
     // Read only the indexed turn boundaries, never the message/tool payloads. Paging keeps
     // the initial index; live turn.started events extend it in the client.
-    const turnIds = before === undefined ? (this.db.prepare("SELECT turn_id FROM events WHERE thread_id=? AND type='turn.started' AND seq<=? ORDER BY seq")
+    const turnIds = before === undefined ? (this.db.prepare("SELECT turn_id FROM events INDEXED BY idx_events_turn_starts WHERE thread_id=? AND type='turn.started' AND seq<=? ORDER BY seq")
       .all(thread, snapshotSeq) as { turn_id: string }[]).map(row => row.turn_id) : undefined;
     if (forward) return { events: thinUsage(events), snapshotSeq, nextCursor: hasNewer ? end - 1 : null, hasOlder: false, hasNewer, turnIds };
     return { events: thinUsage(events), snapshotSeq, nextCursor: hasOlder ? start : null, hasOlder, turnIds };
@@ -557,19 +579,44 @@ export class HistoryStore {
     if (event.type === 'turn.started' && event.data.voiceSummary) return { ...event, data: { ...event.data, text: '', displayText: '' } };
     if (!event.turnId || !['turn.started', 'turn.done', 'message.delta', 'message.replace', 'reasoning.delta', 'context.compaction', 'tool.start', 'tool.update', 'tool.end'].includes(event.type)) return event;
     const key = `${event.threadId}:${event.turnId}`;
-    if (!this.summaryTargets.has(key)) {
-      const start = this.db.prepare(`SELECT COALESCE(json_extract(data, '$.handoverLabel'), json_extract(data, '$.handover')) AS label
-        FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' ORDER BY seq LIMIT 1`).get(event.threadId, event.turnId);
-      this.summaryTargets.set(key, start?.label ? String(start.label) : null);
+    let target = this.summaryTargets.get(key);
+    if (!target) {
+      const start = this.db.prepare(`SELECT seq, COALESCE(json_extract(data, '$.handoverLabel'), json_extract(data, '$.handover')) AS label
+        FROM events INDEXED BY idx_events_turn_starts
+        WHERE thread_id=? AND turn_id=? AND type='turn.started' ORDER BY seq LIMIT 1`).get(event.threadId, event.turnId) as { seq: number; label?: string | null } | undefined;
+      target = { label: start?.label ? String(start.label) : null, start: Number(start?.seq ?? 0) };
+      this.summaryTargets.set(key, target);
       if (this.summaryTargets.size > 256) this.summaryTargets.delete(this.summaryTargets.keys().next().value!);
     }
-    const target = this.summaryTargets.get(key);
-    if (!target) return event;
-    const end = this.db.prepare("SELECT MAX(seq) AS version, MAX(CASE WHEN type IN ('turn.done','turn.error') THEN 1 ELSE 0 END) AS done FROM events WHERE thread_id=? AND turn_id=?").get(event.threadId, event.turnId)!;
-    return { ...event, type: 'history.handover', data: { target, done: Boolean(end.done), version: end.version } };
+    if (!target.label) return event;
+    const thread = event.threadId, turn = event.turnId;
+    const latest = this.latest(thread);
+    // Complete coverage means every event after this turn's start has a projection row. The one
+    // exception is a reasoning run, whose later deltas share the first row; details keeps its end.
+    const covered = target.start > 0 && Boolean(this.db.prepare('SELECT 1 FROM history_coverage WHERE thread_id=? AND start_seq<=? AND end_seq>=?')
+      .get(thread, target.start, latest));
+    let version: number;
+    let done: boolean;
+    if (covered) {
+      const terminal = this.db.prepare(`SELECT MAX(seq) AS seq FROM events INDEXED BY idx_events_turn_lifecycle
+        WHERE thread_id=? AND seq>=? AND turn_id=? AND type IN ('turn.started', 'turn.done', 'turn.error') AND type<>'turn.started'`).get(thread, target.start, turn) as { seq: number | null };
+      const projected = this.db.prepare(`SELECT
+        (SELECT MAX(seq) FROM history_rows WHERE thread_id=? AND turn_id=?) AS rowSeq,
+        (SELECT MAX(end_seq) FROM history_details WHERE thread_id=? AND turn_id=? AND kind='thought') AS thoughtSeq`)
+        .get(thread, turn, thread, turn) as { rowSeq: number | null; thoughtSeq: number | null };
+      version = Math.max(Number(projected.rowSeq ?? 0), Number(projected.thoughtSeq ?? 0), Number(terminal.seq ?? 0));
+      done = terminal.seq !== null;
+    } else {
+      // A cold/uncovered turn may still lack message rows. Bound the scan by its own start instead
+      // of walking every earlier turn, and keep the original aggregate as the exact fallback.
+      const end = this.db.prepare("SELECT MAX(seq) AS version, MAX(CASE WHEN type IN ('turn.done','turn.error') THEN 1 ELSE 0 END) AS done FROM events INDEXED BY idx_events_cover WHERE thread_id=? AND turn_id=? AND seq>=?").get(thread, turn, target.start) as { version: number | null; done: number };
+      version = Number(end.version ?? 0);
+      done = Boolean(end.done);
+    }
+    return { ...event, type: 'history.handover', data: { target: target.label, done, version } };
   }
   summaryText(thread: string, turn: string, offset = 0, snapshot?: number) {
-    const row = this.db.prepare("SELECT json_extract(data, '$.text') AS prompt FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' AND json_extract(data, '$.handover') IS NOT NULL LIMIT 1").get(thread, turn);
+    const row = this.db.prepare("SELECT json_extract(data, '$.text') AS prompt FROM events INDEXED BY idx_events_turn_starts WHERE thread_id=? AND turn_id=? AND type='turn.started' AND json_extract(data, '$.handover') IS NOT NULL LIMIT 1").get(thread, turn);
     if (!row) throw new HttpError(404, 'handover summary not found');
     return { ...this.handoverText(thread, turn, offset, snapshot), prompt: String(row.prompt ?? '') };
   }
@@ -594,7 +641,7 @@ export class HistoryStore {
     const starts = this.db.prepare(`SELECT thread_id, turn_id, seq, type, ts,
       json_object('text', COALESCE(json_extract(data, '$.displayText'), json_extract(data, '$.text')),
         'handover', json_extract(data, '$.handover')) AS data
-      FROM events WHERE thread_id=? AND seq<? AND type='turn.started' AND turn_id IS NOT NULL
+      FROM events INDEXED BY idx_events_turn_starts WHERE thread_id=? AND seq<? AND type='turn.started' AND turn_id IS NOT NULL
       ORDER BY seq DESC LIMIT ?`).all(thread, Math.min(before ?? snapshotSeq + 1, snapshotSeq + 1), count + 1) as unknown as Row[];
     const hasOlder = starts.length > count;
     const selected = starts.slice(0, count).reverse();
@@ -618,7 +665,10 @@ export class HistoryStore {
       const ended = this.db.prepare(`SELECT thread_id, turn_id, seq, type, ts,
         json_object('stopReason', json_extract(data, '$.stopReason'), 'message', COALESCE(json_extract(data, '$.message'), json_extract(data, '$.error')),
           'code', json_extract(data, '$.code')) AS data
-        FROM events WHERE thread_id=? AND turn_id=? AND seq<=? AND type IN ('turn.done', 'turn.error') ORDER BY seq DESC LIMIT 1`)
+        FROM events INDEXED BY idx_events_turn_lifecycle
+        WHERE thread_id=? AND turn_id=? AND seq<=?
+          AND type IN ('turn.started', 'turn.done', 'turn.error') AND type<>'turn.started'
+        ORDER BY seq DESC LIMIT 1`)
         .get(thread, turnId, snapshotSeq) as unknown as Row | undefined;
       const outcome = ended ? turnOutcome(eventOf(ended) as StoredEvent) : null;
       return { turnId, startSeq: row.seq, startedAt: row.ts, question: String(start.data.text ?? ''), handover: start.data.handover ?? null,

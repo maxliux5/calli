@@ -279,3 +279,63 @@ test('older projections upgrade only creation flags and keep large diff bodies o
     assert.deepEqual((await store.outputSources('th')).diffs, sources.diffs, 'upgraded flags are saved');
   } finally { db.close(); store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('answer positions match the legacy per-turn MAX(seq) query for interleaved turns, cold logs and coarse timestamps', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-outputs-equivalence-'));
+  const store = new Store(dir);
+  const db = (store as any).db as DatabaseSync;
+  try {
+    store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: 'th', agentSessionId: null, permissionMode: 'default', model: null, effort: null });
+    const add = (turn: string, type: any, data: Record<string, unknown>) => store.appendEvent('th', turn, type, data);
+    add('t1', 'turn.started', { text: 'one' });
+    add('t2', 'turn.started', { text: 'two' });
+    add('t1', 'message.delta', { text: 'a1' });
+    add('t2', 'message.delta', { text: 'b1' });
+    const lastT1 = add('t1', 'message.delta', { text: 'a2' });
+    add('t1', 'turn.done', {});
+    add('t2', 'message.replace', { previous: 'b1', text: 'b2' });
+    add('t2', 'turn.done', {});
+    add('t3', 'turn.started', { text: 'three' });
+    add('t3', 'message.delta', { text: 'c1' });
+    add('t3', 'turn.done', {});
+    add('t4', 'turn.started', { text: 'no assistant message' });
+    add('t4', 'turn.done', {});
+    // A turn_text row whose message events are gone is omitted by both the old join and the grouped read.
+    db.prepare("INSERT INTO turn_text VALUES ('th', 't4', 'assistant', '2026-01-01T00:00:00Z', 'orphan')").run();
+    // Ordering is by log sequence, not the timestamp of the last message.
+    db.prepare('UPDATE events SET ts=? WHERE thread_id=? AND seq=?').run('2025-01-01T00:00:00Z', 'th', lastT1.seq);
+    db.prepare('UPDATE history_rows SET ts=? WHERE thread_id=? AND seq=?').run('2025-01-01T00:00:00Z', 'th', lastT1.seq);
+
+    const legacy = () => (db.prepare(`SELECT tt.turn_id, e.seq, e.ts, tt.text FROM turn_text tt
+      JOIN events e ON e.thread_id=tt.thread_id AND e.seq=(SELECT MAX(seq) FROM events
+        WHERE thread_id=tt.thread_id AND turn_id=tt.turn_id AND type IN ('message.delta', 'message.replace'))
+      WHERE tt.thread_id=? AND tt.role='assistant' ORDER BY e.seq`).all('th') as Array<{ turn_id: string; seq: number; ts: string; text: string }>)
+      .map(r => ({ turnId: r.turn_id, seq: r.seq, ts: r.ts, text: r.text }));
+    const expected = legacy();
+    assert.deepEqual(expected.map(a => a.turnId), ['t1', 't2', 't3']);
+
+    const covered = await store.outputSources('th');
+    assert.deepEqual(covered.answers, expected);
+
+    // Cold/copied history: only tool projections may exist, so answers must still come from events.
+    db.prepare('DELETE FROM history_coverage WHERE thread_id=?').run('th');
+    db.prepare("DELETE FROM history_rows WHERE thread_id=? AND type IN ('message.delta', 'message.replace')").run('th');
+    const cold = await store.outputSources('th');
+    assert.deepEqual(cold.answers, expected);
+
+    // The completed tools-only high-water mark skips the missing-events scan on the next open.
+    const originalPrepare = db.prepare.bind(db);
+    let missingScans = 0;
+    (db as any).prepare = (sql: string) => {
+      if (sql.includes('LEFT JOIN history_rows h')) missingScans++;
+      return originalPrepare(sql);
+    };
+    try {
+      const again = await store.outputSources('th');
+      assert.deepEqual(again.answers, expected);
+      assert.equal(missingScans, 0);
+    } finally {
+      (db as any).prepare = originalPrepare;
+    }
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});

@@ -2,11 +2,11 @@ import type { PushService } from './push.js';
 import type { FeishuChat } from './feishu-chat.js';
 import { DEFAULT_RULES } from './autotitle.js';
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import type { ApprovalDecision } from './adapters/types.js';
 import type { AgentRegistry } from './agents.js';
 import type { StoredEvent } from './events.js';
@@ -117,8 +117,11 @@ const GLOBAL_EVENT_TYPES = new Set([
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
@@ -228,7 +231,60 @@ function writeTerminalEvent(res: ServerResponse, ev: TerminalEvent): void {
   res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
 }
 
-function serveStatic(res: ServerResponse, webDir: string, urlPath: string): void {
+const COMPRESSIBLE_STATIC = new Set(['.js', '.mjs', '.css', '.html', '.svg', '.json', '.map', '.txt']);
+const STATIC_COMPRESS_MIN = 1024;
+const STATIC_CACHE_MAX_ENTRIES = 64;
+const STATIC_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+type StaticEncoding = 'br' | 'gzip';
+const compressedStatic = new Map<string, Buffer>();
+let compressedStaticBytes = 0;
+
+/** True when the request accepts this coding; an explicit q=0 beats a wildcard. */
+function acceptsEncoding(header: string | undefined, encoding: StaticEncoding): boolean {
+  let explicit: number | undefined;
+  let wildcard = 0;
+  for (const part of String(header ?? '').split(',')) {
+    const [name, ...params] = part.trim().split(';');
+    if (!name) continue;
+    let quality = 1;
+    for (const param of params) {
+      const [key, value] = param.trim().split('=');
+      if (key?.toLowerCase() === 'q') {
+        const parsed = Number.parseFloat(value ?? '');
+        quality = Number.isFinite(parsed) ? parsed : 0;
+      }
+    }
+    if (name.toLowerCase() === encoding) explicit = quality;
+    else if (name === '*') wildcard = quality;
+  }
+  return (explicit ?? wildcard) > 0;
+}
+
+function cachedStatic(key: string): Buffer | undefined {
+  const hit = compressedStatic.get(key);
+  if (!hit) return undefined;
+  // LRU: refresh insertion order on a hit.
+  compressedStatic.delete(key);
+  compressedStatic.set(key, hit);
+  return hit;
+}
+
+function cacheStatic(key: string, data: Buffer): void {
+  if (data.length > STATIC_CACHE_MAX_BYTES) return;
+  const previous = compressedStatic.get(key);
+  if (previous) compressedStaticBytes -= previous.length;
+  compressedStatic.set(key, data);
+  compressedStaticBytes += data.length;
+  while (compressedStatic.size > STATIC_CACHE_MAX_ENTRIES || compressedStaticBytes > STATIC_CACHE_MAX_BYTES) {
+    const oldest = compressedStatic.keys().next().value;
+    if (oldest === undefined) break;
+    const removed = compressedStatic.get(oldest)!;
+    compressedStatic.delete(oldest);
+    compressedStaticBytes -= removed.length;
+  }
+}
+
+function serveStatic(req: IncomingMessage, res: ServerResponse, webDir: string, urlPath: string): void {
   const rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.slice(1));
   let file = normalize(join(webDir, rel));
   if (!file.startsWith(webDir + sep) && file !== webDir) {
@@ -240,15 +296,47 @@ function serveStatic(res: ServerResponse, webDir: string, urlPath: string): void
     res.writeHead(404).end('web UI not built');
     return;
   }
+  const info = statSync(file);
   // The build gives files under assets/ content-hashed names, so they are safe to cache forever.
   // Everything else — index.html above all — must be revalidated, or a phone keeps running the
   // build it loaded and never even hears about a newer one.
   const immutable = file.startsWith(join(webDir, 'assets') + sep);
-  res.writeHead(200, {
-    'Content-Type': MIME[extname(file)] ?? 'application/octet-stream',
+  const ext = extname(file);
+  const compressible = COMPRESSIBLE_STATIC.has(ext) && info.size > STATIC_COMPRESS_MIN;
+  const vary: Record<string, string> = compressible ? { Vary: 'Accept-Encoding' } : {};
+  const headers: Record<string, string | number> = {
+    'Content-Type': MIME[ext] ?? 'application/octet-stream',
     'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+    ...vary,
+  };
+  // Range requests keep the original byte representation; the download route handles ranges for
+  // thread files, and static assets are normally fetched whole.
+  const wantEncoding = compressible && !req.headers.range
+    ? (acceptsEncoding(req.headers['accept-encoding'], 'br') ? 'br'
+      : acceptsEncoding(req.headers['accept-encoding'], 'gzip') ? 'gzip' : null)
+    : null;
+  if (!wantEncoding) {
+    res.writeHead(200, { ...headers, 'Content-Length': info.size });
+    if (req.method === 'HEAD') res.end();
+    else createReadStream(file).pipe(res);
+    return;
+  }
+
+  const key = `${file}\0${info.mtimeMs}\0${info.size}\0${wantEncoding}`;
+  let payload = immutable ? cachedStatic(key) : undefined;
+  if (!payload) {
+    const raw = readFileSync(file);
+    payload = wantEncoding === 'br'
+      ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } })
+      : gzipSync(raw);
+    if (immutable) cacheStatic(key, payload);
+  }
+  res.writeHead(200, {
+    ...headers,
+    'Content-Encoding': wantEncoding,
+    'Content-Length': payload.length,
   });
-  createReadStream(file).pipe(res);
+  res.end(req.method === 'HEAD' ? undefined : payload);
 }
 
 /** How long a signed download link works. Long enough to watch or seek a long video in one sitting. */
@@ -341,7 +429,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     if (path.startsWith('/pets/') && (method === 'GET' || method === 'HEAD') && pets.serve(path, res)) return;
     if (!path.startsWith('/api/')) {
-      if (webDir && (method === 'GET' || method === 'HEAD')) return serveStatic(res, webDir, path);
+      if (webDir && (method === 'GET' || method === 'HEAD')) return serveStatic(req, res, webDir, path);
       res.writeHead(404).end();
       return;
     }
