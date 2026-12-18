@@ -8,7 +8,7 @@ import { createServer, type Server } from 'node:http';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
-import { classifyTurnError, type LastGoodConfig } from '../src/model-recovery.js';
+import { classifyTurnError, sameConfig, type LastGoodConfig } from '../src/model-recovery.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 
@@ -71,6 +71,14 @@ test('error classification covers six codes and keeps a human title and hint', (
   assert.equal(classifyTurnError('model_not_found', 'missing').code, 'model_unsupported');
 });
 
+test('speed default and null are the same restore target, while a real speed differs', () => {
+  const lastGood = snapshot('fast', 'low', '2026-12-18T08:00:00.000Z');
+  const current = { agent: 'agy', model: 'fast', effort: 'low' };
+  assert.equal(sameConfig(lastGood, { ...current, speed: null }), true);
+  assert.equal(sameConfig(lastGood, { ...current, speed: 'default' }), true);
+  assert.equal(sameConfig(lastGood, { ...current, speed: 'fast' }), false);
+});
+
 test('successful turns persist lastGood across restart and the HTTP API restores it', async () => {
   const h = await harness();
   let server: Server | undefined;
@@ -101,15 +109,33 @@ test('successful turns persist lastGood across restart and the HTTP API restores
     assert.equal(failed.failureDiagnosis?.code, 'model_unsupported');
     assert.equal(failed.failureDiagnosis?.canRestoreLastGood, true);
     assert.match(failed.failureDiagnosis?.rawError ?? '', /not supported/);
+    const failureAt = failed.failure?.at;
+    assert.ok(failureAt);
+    const doneBeforeRestore = h.store.listEventsOfType(thread.id, 'turn.done').length;
 
     const response = await post();
     assert.equal(response.status, 200, response.ok ? '' : await response.text());
-    const body = await response.json() as { restored: boolean; mode: string; config: LastGoodConfig; thread: { model: string | null; effort: string | null } };
+    const body = await response.json() as {
+      restored: boolean; mode: string; config: LastGoodConfig;
+      thread: { model: string | null; effort: string | null; status: string; restoredFailureAt: string | null; failureDiagnosis: unknown; failure: { at: string } | null };
+    };
     assert.equal(body.restored, true);
     assert.equal(body.mode, 'updated');
     assert.equal(body.config.model, 'fast');
     assert.equal(body.thread.model, 'fast');
     assert.equal(body.thread.effort, 'low');
+    assert.equal(body.thread.status, 'error');
+    assert.equal(body.thread.restoredFailureAt, failureAt);
+    assert.equal(body.thread.failureDiagnosis, null);
+    assert.equal(body.thread.failure?.at, failureAt);
+    assert.equal(h.store.listEventsOfType(thread.id, 'turn.done').length, doneBeforeRestore, 'restore does not synthesize turn.done');
+
+    const freshResponse = await fetch(`${base}/api/threads/${thread.id}`);
+    assert.equal(freshResponse.status, 200);
+    const fresh = await freshResponse.json() as typeof body.thread;
+    assert.equal(fresh.failureDiagnosis, null);
+    assert.equal(fresh.restoredFailureAt, failureAt);
+    assert.equal(fresh.failure?.at, failureAt);
 
     await new Promise<void>(resolve => server!.close(() => resolve()));
     server = undefined;
@@ -119,9 +145,10 @@ test('successful turns persist lastGood across restart and the HTTP API restores
 
     const reopened = new Store(h.dir);
     try {
-      const persisted = reopened.hubSetting<{ threads: Record<string, LastGoodConfig> }>('thread.model.lastGood.v1', { threads: {} });
+      const persisted = reopened.hubSetting<{ threads: Record<string, LastGoodConfig>; restored: Record<string, string> }>('thread.model.lastGood.v1', { threads: {}, restored: {} });
       assert.equal(persisted.threads[thread.id]?.model, 'fast');
       assert.equal(persisted.threads[thread.id]?.effort, 'low');
+      assert.equal(persisted.restored[thread.id], failureAt);
     } finally { reopened.close(); }
   } finally {
     if (server) await new Promise<void>(resolve => server!.close(() => resolve()));

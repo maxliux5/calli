@@ -47,7 +47,7 @@ export function ModelRecoveryCard({ thread, api, onFix, onRestored }: {
   onRestored: (thread: Thread) => void;
 }) {
   const diagnosis: FailureDiagnosis | null | undefined = thread.failureDiagnosis;
-  const errorAt = diagnosis?.at ?? '';
+  const errorAt = diagnosis?.at ?? thread.restoredFailureAt ?? '';
   const [closedAt, setClosedAt] = useState(() => dismissedAt(thread.id));
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);

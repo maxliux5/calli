@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, type MutableRefObject, type RefObject } from 'react';
 import type { StoredEvent } from './timeline';
-import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from './scroll-anchor';
+import { bottomPinningPaused, captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from './scroll-anchor';
 
 export function useReadingPosition(scroller: RefObject<HTMLElement | null>, pinned: MutableRefObject<boolean>, threadId: string | null, events: StoredEvent[], resetKey: string, paused: boolean) {
   const anchor = useRef<ReadingAnchor | null>(null);
@@ -65,5 +65,8 @@ export function useReadingPosition(scroller: RefObject<HTMLElement | null>, pinn
     return false;
   };
 
-  return { capture, restore, preparePrepend, didRestore };
+  return {
+    capture, restore, preparePrepend, didRestore,
+    pinningPaused: () => Boolean(scroller.current && bottomPinningPaused(scroller.current)),
+  };
 }

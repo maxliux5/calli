@@ -458,6 +458,7 @@ export interface Thread {
   /** Why the thread stopped, while its status is `error`. Missing from older daemons. */
   failure?: { code: string | null; message: string; at: string } | null;
   lastGood?: LastGoodConfig | null;
+  restoredFailureAt?: string | null;
   failureDiagnosis?: FailureDiagnosis | null;
   /** Shell command that continues this conversation in a terminal. Null before the first message. */
   resumeCommand: string | null;
@@ -582,7 +583,7 @@ export type TurnPart = { kind: 'person'; text: string } | { kind: 'lark' | 'work
 /** A turn a channel started on the person's behalf (Lark batch, worker report, or supervision wakeup), not words they wrote. */
 export interface TurnChannel { kind: string; count: number; parts?: TurnPart[]; mode?: 'watch' | 'loop'; label?: string }
 export interface MessageOrigin { kind: 'lark' | 'schedule' | 'voice' | 'terminal' | 'channel' }
-export interface AttachedContextItem { label: string; text: string }
+export interface AttachedContextItem { label: string; kind?: string; text: string }
 export type RecoveryCode = 'model_unsupported' | 'not_logged_in' | 'auth_failed' | 'quota_exhausted' | 'gateway_error' | 'unknown';
 export interface LastGoodConfig { agent: string; model: string | null; effort: string | null; speed?: string | null; at: string }
 export interface FailureDiagnosis {

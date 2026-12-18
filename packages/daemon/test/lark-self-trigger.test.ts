@@ -592,6 +592,7 @@ test('research coordinator inherits global permission, shows source messages vis
   assert.equal(h.starts[0].channel, undefined, 'does not collapse into a lark signal pill');
   assert.equal(h.starts[0].displayText, '我看看', 'the bubble contains only the trigger words');
   const contextText = h.starts[0].attachedContext[0].text as string;
+  assert.equal(h.starts[0].attachedContext[0].kind, 'lark_research');
   assert.match(contextText, /来自飞书「测试群」的调研/);
   assert.match(contextText, /查一下这个问题/);
   assert.equal(h.starts[0].origin.kind, 'lark');

@@ -9,6 +9,36 @@ export interface ReadingAnchor {
 
 const ANCHOR_ROWS = '[data-message-key], .row.work, .row.plan, .row.changes, .proposal-card';
 const ANCHOR_BLOCKS = '.markdown > *, .run-head, .step, .thinking-toggle, .work-toggle';
+const REVEAL_GAP = 16;
+const pinningPausedUntil = new WeakMap<HTMLElement, number>();
+
+/** Expanding local content must not be treated as a reason to jump back to the bottom. */
+export function pauseBottomPinning(scroller: HTMLElement): void {
+  pinningPausedUntil.set(scroller, Date.now() + 1200);
+}
+
+export function bottomPinningPaused(scroller: HTMLElement): boolean {
+  const until = pinningPausedUntil.get(scroller) ?? 0;
+  if (until <= Date.now()) { pinningPausedUntil.delete(scroller); return false; }
+  return true;
+}
+
+export function resumeBottomPinning(scroller: HTMLElement): void {
+  pinningPausedUntil.delete(scroller);
+}
+
+/** Move an expanded control below the floating title row, only when it is actually covered. */
+export function revealBelowHeader(scroller: HTMLElement, target: HTMLElement): void {
+  if (!target.isConnected) return;
+  const main = scroller.closest('.main');
+  let headerBottom = scroller.getBoundingClientRect().top;
+  for (const header of main?.querySelectorAll<HTMLElement>(':scope > .topbar, :scope > .chat-top') ?? []) {
+    if (header.getClientRects().length) headerBottom = Math.max(headerBottom, header.getBoundingClientRect().bottom);
+  }
+  const rect = target.getBoundingClientRect();
+  const floor = headerBottom + REVEAL_GAP;
+  if (rect.top < floor) scroller.scrollTop += rect.top - floor;
+}
 
 export function captureReadingAnchor(scroller: HTMLElement): ReadingAnchor | null {
   const box = scroller.getBoundingClientRect();

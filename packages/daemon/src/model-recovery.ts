@@ -31,6 +31,7 @@ export interface FailureDiagnosis {
 
 export interface AttachedContextItem {
   label: string;
+  kind?: string;
   text: string;
 }
 
@@ -90,16 +91,21 @@ export function classifyTurnError(code: string | null | undefined, rawMessage: u
   return { code: kind, ...COPY[kind] };
 }
 
+function comparableSpeed(value: string | null | undefined): string | null {
+  return !value || value === 'default' ? null : value;
+}
+
 export function sameConfig(a: LastGoodConfig, b: Pick<ThreadRecord, 'agent' | 'model' | 'effort' | 'speed'>): boolean {
   return a.agent === b.agent && a.model === (b.model ?? null) && a.effort === (b.effort ?? null)
-    && (a.speed ?? null) === (b.speed ?? null);
+    && comparableSpeed(a.speed) === comparableSpeed(b.speed);
 }
 
 interface Book {
   threads: Record<string, LastGoodConfig>;
+  restored: Record<string, string>;
 }
 
-function emptyBook(): Book { return { threads: {} }; }
+function emptyBook(): Book { return { threads: {}, restored: {} }; }
 
 /** Durable per-thread last-good model settings. Other threads provide the global fallback pool. */
 export class ModelRecoveryStore {
@@ -112,6 +118,7 @@ export class ModelRecoveryStore {
     try {
       const value = this.store.hubSetting<Partial<Book>>(LAST_GOOD_KEY, {});
       const threads = value && typeof value.threads === 'object' && value.threads ? value.threads : {};
+      const restoredValue = value && typeof value.restored === 'object' && value.restored ? value.restored : {};
       const valid: Record<string, LastGoodConfig> = {};
       for (const [id, candidate] of Object.entries(threads)) {
         if (!candidate || typeof candidate !== 'object') continue;
@@ -120,7 +127,9 @@ export class ModelRecoveryStore {
           && (item.model === null || typeof item.model === 'string')
           && (item.effort === null || typeof item.effort === 'string')) valid[id] = item;
       }
-      this.book = { threads: valid };
+      const restored: Record<string, string> = {};
+      for (const [id, at] of Object.entries(restoredValue)) if (typeof at === 'string') restored[id] = at;
+      this.book = { threads: valid, restored };
     } catch {
       this.book = emptyBook();
     }
@@ -129,6 +138,25 @@ export class ModelRecoveryStore {
 
   get(threadId: string): LastGoodConfig | null {
     return this.read().threads[threadId] ?? null;
+  }
+
+  restoredFailureAt(threadId: string): string | null {
+    return this.read().restored[threadId] ?? null;
+  }
+
+  markRestored(threadId: string, failureAt: string): void {
+    const current = this.read();
+    const next: Book = {
+      threads: { ...current.threads },
+      restored: { ...current.restored, [threadId]: failureAt },
+    };
+    try {
+      this.store.saveHubSetting(LAST_GOOD_KEY, next);
+      this.book = next;
+    } catch {
+      // The restored configuration is already written; keep the in-memory suppression for this process.
+      this.book = next;
+    }
   }
 
   /** The thread's own snapshot first, then the newest usable snapshot from every other thread. */
@@ -163,11 +191,11 @@ export class ModelRecoveryStore {
   /** Explicit write used by tests and migrations; normal turns go through record(). */
   put(threadId: string, config: LastGoodConfig): void {
     const current = this.read();
-    const next: Book = { threads: { ...current.threads, [threadId]: config } };
+    const next: Book = { threads: { ...current.threads, [threadId]: config }, restored: { ...current.restored } };
     const ids = Object.entries(next.threads)
       .sort((a, b) => Date.parse(b[1].at) - Date.parse(a[1].at))
       .map(([id]) => id);
-    for (const id of ids.slice(MAX_THREADS)) delete next.threads[id];
+    for (const id of ids.slice(MAX_THREADS)) { delete next.threads[id]; delete next.restored[id]; }
     try {
       this.store.saveHubSetting(LAST_GOOD_KEY, next);
       this.book = next;
@@ -177,10 +205,11 @@ export class ModelRecoveryStore {
   }
 
   forget(threadId: string): void {
-    if (!this.read().threads[threadId]) return;
-    const next = emptyBook();
-    next.threads = { ...this.book!.threads };
+    const current = this.read();
+    if (!current.threads[threadId] && !current.restored[threadId]) return;
+    const next: Book = { threads: { ...current.threads }, restored: { ...current.restored } };
     delete next.threads[threadId];
+    delete next.restored[threadId];
     try {
       this.store.saveHubSetting(LAST_GOOD_KEY, next);
       this.book = next;
@@ -192,11 +221,12 @@ export function normalizeAttachedContext(value: unknown): AttachedContextItem[] 
   if (!Array.isArray(value)) return undefined;
   const items = value.slice(0, 12).flatMap((entry): AttachedContextItem[] => {
     if (!entry || typeof entry !== 'object') return [];
-    const row = entry as { label?: unknown; text?: unknown };
+    const row = entry as { label?: unknown; kind?: unknown; text?: unknown };
     if (typeof row.label !== 'string' || typeof row.text !== 'string') return [];
     const label = row.label.trim().slice(0, 120);
+    const kind = typeof row.kind === 'string' && /^[a-z][a-z0-9_]{0,39}$/.test(row.kind) ? row.kind : undefined;
     const text = row.text.trim().slice(0, 12_000);
-    return label && text ? [{ label, text }] : [];
+    return text && (label || kind) ? [{ label, ...(kind ? { kind } : {}), text }] : [];
   });
   return items.length ? items : undefined;
 }

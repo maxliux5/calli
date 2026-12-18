@@ -1487,9 +1487,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const content = el?.querySelector('.thread');
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
-      if (stickToBottom.current) { readingPosition.capture(); el.scrollTop = el.scrollHeight; }
-      // Growth below an unpinned view moves nothing, so no scroll event reports that the view
-      // has fallen behind; the jump button has to learn it here.
+      // A context expansion reveals itself below the title row instead of pinning its top away.
+      if (readingPosition.pinningPaused()) stickToBottom.current = false;
+      else if (stickToBottom.current) { readingPosition.capture(); el.scrollTop = el.scrollHeight; }
       else {
         // 图片和图表可能在分页补偿后才长高，持续保持正在阅读的正文位置。
         readingPosition.restore();
@@ -1586,9 +1586,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const el = scrollerRef.current;
     if (!el) return;
     if (readingPosition.didRestore()) { setAtBottom(isNearBottom(el)); return; }
-    const near = isNearBottom(el);
-    const byHand = gesture.current.held || Date.now() - gesture.current.at < GESTURE_GRACE_MS;
-    if (near) stickToBottom.current = true;
+    const near = isNearBottom(el); const byHand = gesture.current.held || Date.now() - gesture.current.at < GESTURE_GRACE_MS;
+    if (readingPosition.pinningPaused()) stickToBottom.current = false;
+    else if (near) stickToBottom.current = true;
     else if (byHand) stickToBottom.current = false;
     readingPosition.capture();
     setAtBottom(near);
@@ -3467,7 +3467,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }} />}
         {showcase ? showcase.composer(selectedId) : <>
         {selected?.coordination?.team && selected.coordination.rootId === selected.id && ['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) && <div className="team-task-notice">{selected.coordination.team.status === 'needs_attention' && <span>{selected.coordination.team.error}</span>}{selected.coordination.team.status === 'awaiting_confirm' && <button className="ghost" onClick={() => void api.configureCoordination(selected.id, { action: 'confirm' }).then(value => { setCoordination(value); void refreshThreads(); }).catch(handleError)}>{t('teams.confirm')}</button>}</div>}
-        {selected && !handoffActive && !sessionInUse && !voice.state.active && <ModelRecoveryCard key={`${selected.id}:${selected.failureDiagnosis?.at ?? ''}`} thread={selected} api={api} onFix={target => { if (target === 'account') openAgents(); else { document.querySelector<HTMLTextAreaElement>('.main .composer-box textarea')?.focus(); setModelSignal(n => n + 1); } }} onRestored={updated => { setThreads(prev => prev.map(t => t.id === updated.id ? updated : t)); void modelPreferences.refresh(); }} />}
+        {selected && !handoffActive && !sessionInUse && !voice.state.active && <ModelRecoveryCard key={`${selected.id}:${selected.failureDiagnosis?.at ?? selected.restoredFailureAt ?? ''}`} thread={selected} api={api} onFix={target => { if (target === 'account') openAgents(); else { document.querySelector<HTMLTextAreaElement>('.main .composer-box textarea')?.focus(); setModelSignal(n => n + 1); } }} onRestored={updated => { setThreads(prev => prev.map(t => t.id === updated.id ? updated : t)); void modelPreferences.refresh(); }} />}
         {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : handoffActive && selected && handoffTarget ? <HandoffComposer
           key={`handoff:${handoffTarget.thread.id}:${handoffTarget.mode}`}
           api={api} agents={agents} target={handoffTarget} draftKey={composerDraftKey} modelsByAgent={modelsByAgent}

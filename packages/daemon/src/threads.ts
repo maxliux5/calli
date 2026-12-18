@@ -254,6 +254,8 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   failure?: { code: string | null; message: string; at: string } | null;
   /** Last configuration that completed a turn here without an error or cancellation. */
   lastGood?: LastGoodConfig | null;
+  /** The failure timestamp dismissed by a successful restore; older error events stay visible. */
+  restoredFailureAt?: string | null;
   /** Human-readable classification of the latest failed turn. */
   failureDiagnosis?: FailureDiagnosis | null;
 };
@@ -2257,7 +2259,8 @@ export class ThreadManager {
     const failed = thread.status === 'error' ? this.store.lastTurnFailure(thread.id) : null;
     const failure = failed ? { code: failed.code, message: failed.message.slice(0, 500), at: failed.at } : null;
     const lastGood = this.recovery.get(thread.id);
-    const failureDiagnosis = failed ? {
+    const restoredFailureAt = this.recovery.restoredFailureAt(thread.id);
+    const failureDiagnosis = failed && restoredFailureAt !== failed.at ? {
       ...classifyTurnError(failed.code, failed.message),
       agentLabel: adapter?.label ?? thread.agent,
       rawError: failed.message.slice(0, 4000),
@@ -2267,7 +2270,7 @@ export class ThreadManager {
     const isPureWorker = Boolean(thread.forkGroup && thread.forkGroup !== thread.id && (thread.supervised || thread.forkKind === 'ask'));
     const review = this.topicSupervision.reviewFor(thread.id);
     const reviewerOf = this.topicSupervision.reviewForReviewer(thread.id);
-    return { ...thread, failure, lastGood, failureDiagnosis, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), review, reviewStatus: review?.status ?? reviewerOf?.status ?? null, reviewTargetId: reviewerOf?.targetId ?? null, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
+    return { ...thread, failure, lastGood, ...(restoredFailureAt ? { restoredFailureAt } : {}), failureDiagnosis, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), review, reviewStatus: review?.status ?? reviewerOf?.status ?? null, reviewTargetId: reviewerOf?.targetId ?? null, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
   }
 
   /**
@@ -2869,6 +2872,7 @@ export class ThreadManager {
   /** Restore a validated working model configuration without changing the thread's agent or session. */
   async restoreLastGood(id: string): Promise<{ restored: true; mode: 'updated'; config: LastGoodConfig; thread: ThreadView }> {
     const thread = this.getThread(id);
+    const failureAt = thread.status === 'error' ? this.store.lastTurnFailure(id)?.at : undefined;
     const candidates = this.recovery.candidates(thread);
     if (!candidates.length) throw new HttpError(404, '这个会话还没有可恢复的可用配置', { code: 'no_last_good' });
     for (const config of candidates) {
@@ -2884,12 +2888,17 @@ export class ThreadManager {
         if (error instanceof HttpError && error.status === 400) continue;
         throw error;
       }
-      const updated = await this.updateThread(id, {
+      await this.updateThread(id, {
         model: config.model,
         effort: config.effort,
         ...(config.speed !== undefined ? { speed: config.speed } : {}),
       });
-      return { restored: true, mode: 'updated', config, thread: updated };
+      if (failureAt) {
+        this.recovery.markRestored(id, failureAt);
+        // The first thread.updated was emitted before this marker; tell other clients to read again.
+        this.emitThreadEvent(id, null, 'thread.updated', {});
+      }
+      return { restored: true, mode: 'updated', config, thread: this.threadView(id) };
     }
     throw new HttpError(409, '上次可用的模型配置当前已不可用，请手动选择模型', { code: 'last_good_unavailable' });
   }

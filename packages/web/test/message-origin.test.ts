@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ContextGroup, OriginMark, UserOrigin, originForUserItem } from '../src/components/MessageOrigin';
+import { ContextGroup, OriginMark, UserOrigin, contextItemTitle, originForUserItem } from '../src/components/MessageOrigin';
 import { attachedContextFromEvent, messageOriginFromEvent } from '../src/timeline';
 
 const lark = { kind: 'lark' as const };
@@ -40,6 +40,9 @@ test('ContextGroup is one quiet disclosure and builds no raw text while closed',
 
 test('turn metadata parser keeps bounded structured context and ignores absent context', () => {
   assert.deepEqual(attachedContextFromEvent({ attachedContext: [{ label: '引用', text: '原话' }] }), [{ label: '引用', text: '原话' }]);
+  assert.deepEqual(attachedContextFromEvent({ attachedContext: [{ label: '', kind: 'lark_research', text: '调研原话' }] }), [{ label: '', kind: 'lark_research', text: '调研原话' }]);
+  assert.equal(contextItemTitle({ label: 'fallback', kind: 'lark_research', text: '' }), '飞书调研上下文');
+  assert.equal(contextItemTitle({ label: '群聊引用', text: '' }), '群聊引用');
   assert.equal(attachedContextFromEvent({}), undefined);
   assert.equal(attachedContextFromEvent({ attachedContext: [{ label: '', text: '丢弃' }] }), undefined);
   assert.deepEqual(messageOriginFromEvent({ origin: lark }), lark);

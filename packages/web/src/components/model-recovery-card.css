@@ -1,7 +1,8 @@
 .model-recovery-card {
   position: relative;
-  width: 100%;
-  margin: 0 0 8px;
+  width: calc(100% - 32px);
+  max-width: var(--content-w);
+  margin: 0 auto 8px;
   padding: 11px 13px 10px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
@@ -57,6 +58,7 @@
 }
 
 .model-recovery-close {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -239,14 +241,32 @@
   justify-content: center;
   gap: 6px;
   min-height: 34px;
-  margin: 0 0 8px;
+  width: calc(100% - 32px);
+  max-width: var(--content-w);
+  margin: 0 auto 8px;
   color: var(--positive);
   font-size: 12px;
 }
 
-@media (max-width: 899.98px) {
+@media (max-width: 899.98px), (pointer: coarse) {
   .model-recovery-card {
     padding: 10px 11px;
+  }
+
+  .model-recovery-close::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+  }
+
+  .model-recovery-raw-toggle,
+  .model-recovery-copy {
+    min-width: 44px;
+    min-height: 44px;
   }
 
   .model-recovery-actions,
@@ -260,7 +280,8 @@
   }
 
   .model-recovery-actions button {
-    min-height: 36px;
+    min-width: 44px;
+    min-height: 44px;
   }
 
   .model-recovery-title > span:first-child {

@@ -441,9 +441,12 @@ export function attachedContextFromEvent(data: Record<string, any>): AttachedCon
   if (!Array.isArray(data.attachedContext)) return undefined;
   const items = data.attachedContext.slice(0, 12).flatMap((entry: unknown) => {
     if (!entry || typeof entry !== 'object') return [];
-    const row = entry as { label?: unknown; text?: unknown };
-    if (typeof row.label !== 'string' || typeof row.text !== 'string' || !row.label.trim() || !row.text.trim()) return [];
-    return [{ label: row.label.slice(0, 120), text: row.text.slice(0, 12_000) }];
+    const row = entry as { label?: unknown; kind?: unknown; text?: unknown };
+    if (typeof row.label !== 'string' || typeof row.text !== 'string' || !row.text.trim()) return [];
+    const label = row.label.slice(0, 120);
+    const kind = typeof row.kind === 'string' && /^[a-z][a-z0-9_]{0,39}$/.test(row.kind) ? row.kind : undefined;
+    if (!label.trim() && !kind) return [];
+    return [{ label, ...(kind ? { kind } : {}), text: row.text.slice(0, 12_000) }];
   });
   return items.length ? items : undefined;
 }

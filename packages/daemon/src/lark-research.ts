@@ -61,7 +61,7 @@ function researchTurnMetadata(context: LarkResearchContext, route?: Parameters<t
   return {
     displayText: researchTriggerText(context),
     origin: { kind: 'lark' as const },
-    attachedContext: [{ label: '飞书调研上下文', text: formatResearchDisplayText(context, route) }],
+    attachedContext: [{ kind: 'lark_research', label: '', text: formatResearchDisplayText(context, route) }],
   };
 }
 type Manager = Pick<ThreadManager, 'personal' | 'listAgents' | 'createThread' | 'canSeeImages' | 'checkImages' | 'startTurn' | 'subscribe'>

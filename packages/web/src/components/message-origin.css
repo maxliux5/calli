@@ -38,6 +38,11 @@
   margin: 0 0 2px;
 }
 
+.message-context-toggle,
+.message-context-details {
+  scroll-margin-top: calc(var(--titlebar-row, 52px) + 16px);
+}
+
 .message-context-toggle {
   display: inline-flex;
   align-items: center;
