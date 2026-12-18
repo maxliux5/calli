@@ -155,6 +155,9 @@ const MAX_INTERVAL_MINUTES = 720;
 const MAX_AGE_MS = 7 * 24 * 3600_000;
 const DEFAULT_USER_COOLDOWN_MS = 120_000;
 const DEFAULT_PUSH_FALLBACK_MS = 60_000;
+const DEFAULT_AUTO_REVIEW_TIMEOUT_MS = 15 * 60_000;
+/** TC37 and future read-only checkers use these tags; blind review keeps its stricter marker check. */
+const DRIFT_CHECKER_TAG_RE = /(?:漂移检查|防漂移|drift[\s_-]?check|read[\s_-]?only[\s_-]?check|checker)/i;
 
 /** Returns true when a thread is a nested child branch inside a topic rather than the topic root. */
 export function isTopicChild(thread: { id: string; forkGroup?: string | null } | null | undefined): boolean {
@@ -611,6 +614,7 @@ export class TopicSupervision {
     private readonly userCooldownMs: number = envNumber('CALLI_TOPIC_USER_COOLDOWN_MS', DEFAULT_USER_COOLDOWN_MS),
     private readonly fallbackTimeoutMs: number = envNumber('CALLI_TOPIC_PUSH_FALLBACK_MS', DEFAULT_PUSH_FALLBACK_MS),
     private readonly autoReviewDelayMs: number = envNumber('CALLI_AUTO_REVIEW_SETTLE_MS', 500),
+    private readonly autoReviewTimeoutMs: number = envNumber('CALLI_AUTO_REVIEW_TIMEOUT_MS', DEFAULT_AUTO_REVIEW_TIMEOUT_MS),
   ) {
     this.reviewJournal = new ReviewJournal(store);
     this.autoReviewJournal = new AutoReviewJournal(store);
@@ -1092,10 +1096,19 @@ export class TopicSupervision {
   }
 
   saveAutoReviewSettings(input: unknown): AutoReviewSettings {
+    const previous = this.autoReviewJournal.settings();
     const next = this.autoReviewJournal.saveSettings(input);
-    if (!next.enabled) {
+    if (previous.enabled && !next.enabled) {
       for (const timer of this.autoReviewTimers.values()) clearTimeout(timer);
       this.autoReviewTimers.clear();
+      for (const state of this.autoReviewJournal.list()) {
+        if (state.status !== 'reviewing' && state.status !== 'reworking') continue;
+        this.interruptAutoReview(state.targetId, '自动盲审开关已关闭', {
+          wake: true,
+          action: 'disabled',
+          cancelReviewer: true,
+        });
+      }
     }
     return next;
   }
@@ -1124,6 +1137,23 @@ export class TopicSupervision {
     const thread = this.store.getThread(threadId);
     if (thread?.forkTag !== REVIEW_FORK_TAG) return false;
     return this.store.listEventsOfType(threadId, 'turn.started').some((event) => event.data.review === true);
+  }
+
+  /**
+   * Covers blind reviewers, TC37 drift checkers and future one-shot read-only checks. Drift tags
+   * are sufficient on their own; any persisted review/checker turn marker also wins even when a
+   * future checker uses a different display tag.
+   */
+  isReadOnlyChecker(threadId: string): boolean {
+    if (this.isReviewer(threadId)) return true;
+    const thread = this.store.getThread(threadId);
+    if (!thread) return false;
+    if (thread.forkTag && DRIFT_CHECKER_TAG_RE.test(thread.forkTag)) return true;
+    return this.store.listEventsOfType(threadId, 'turn.started').some((event) =>
+      event.data.review === true
+      || event.data.drift === true
+      || event.data.checker === true
+      || event.data.checker === 'true');
   }
 
   /** Read-only related listing for HTTP clients; write actions still go through the checks below. */
@@ -1167,6 +1197,7 @@ export class TopicSupervision {
     record: ReviewMetadata,
     result: Pick<ReviewMetadata, 'status' | 'p0Count' | 'p1Count' | 'summary' | 'checks'>,
     answer?: string | null,
+    opts: { announce?: boolean } = {},
   ): ReviewMetadata {
     const updated: ReviewMetadata = {
       ...record,
@@ -1176,12 +1207,17 @@ export class TopicSupervision {
     this.reviewJournal.save(updated);
     this.manager.notifyHandover(record.targetId);
     this.manager.notifyHandover(record.reviewerThreadId);
-    this.announceReview(updated);
+    if (opts.announce !== false) this.announceReview(updated);
     void this.settleAutoReview(updated, answer ?? null).catch(() => undefined);
     return updated;
   }
 
-  private failReview(record: ReviewMetadata, message: unknown, code?: unknown): ReviewMetadata {
+  private failReview(
+    record: ReviewMetadata,
+    message: unknown,
+    code?: unknown,
+    opts: { announce?: boolean } = {},
+  ): ReviewMetadata {
     const detail = cleanReviewText(
       typeof message === 'string' && message.trim()
         ? message
@@ -1196,7 +1232,7 @@ export class TopicSupervision {
       p1Count: null,
       summary: `审查异常中断：${detail || '未收到审查结论'}`,
       checks: null,
-    });
+    }, null, opts);
   }
 
   private settleReview(record: ReviewMetadata, answer?: { answer: string } | null): ReviewMetadata {
@@ -1241,8 +1277,8 @@ export class TopicSupervision {
   async startReview(owner: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const targetId = String(input.target ?? input.childId ?? '').trim();
     const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
-    if (this.isReviewer(targetId)) {
-      throw new HttpError(403, '盲审分支只输出审查结论，不能再派生或接受新的盲审');
+    if (this.isReadOnlyChecker(targetId)) {
+      throw new HttpError(403, '只读检查分支只输出审查结论，不能再派生或接受新的盲审');
     }
     if (target.status === 'running' || this.manager.activeTurnId(targetId)) {
       throw new HttpError(409, '被审分支仍在运行；请等它结束后再派独立盲审');
@@ -1359,6 +1395,95 @@ export class TopicSupervision {
     };
   }
 
+  private clearAutoReviewTimer(targetId: string): void {
+    const timer = this.autoReviewTimers.get(targetId);
+    if (timer) clearTimeout(timer);
+    this.autoReviewTimers.delete(targetId);
+    this.autoReviewRetried.delete(targetId);
+  }
+
+  /** Best-effort stop of a reviewer whose auto state has just been terminated. */
+  private cancelActiveReviewer(targetId: string, detail: string): void {
+    const record = this.reviewJournal.get(targetId);
+    if (record?.status === 'running') {
+      try {
+        // The auto state is already terminal, so this verdict settlement is ignored by the loop.
+        this.failReview(record, detail, undefined, { announce: false });
+      } catch {
+        // Cancellation/convergence is best effort; the durable auto state must still be released.
+      }
+    }
+    if (record?.reviewerThreadId && this.manager.hasActiveTurn(record.reviewerThreadId)) {
+      void this.manager.cancelTurn(record.reviewerThreadId).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Single exit for reviewing/reworking states that must not hold main-chat acceptance forever.
+   * User-driven closures (accept/archive/takeover) wake nobody; unexpected interruptions do.
+   */
+  private interruptAutoReview(
+    targetId: string,
+    detail: string,
+    opts: { wake?: boolean; action?: string; cancelReviewer?: boolean; ownerId?: string } = {},
+  ): AutoReviewState | null {
+    const current = this.autoReviewJournal.get(targetId);
+    if (!current || (current.status !== 'reviewing' && current.status !== 'reworking')) return current;
+    const updatedAt = new Date().toISOString();
+    const next: AutoReviewState = {
+      ...current,
+      ...(opts.ownerId ? { ownerId: opts.ownerId } : {}),
+      status: 'inconclusive',
+      lastVerdict: 'INCONCLUSIVE',
+      updatedAt,
+    };
+    this.autoReviewJournal.save(next);
+    this.clearAutoReviewTimer(targetId);
+    this.recordAutoAction(opts.action ?? 'interrupted', next, { detail: clip(detail, 300) });
+    if (opts.cancelReviewer) this.cancelActiveReviewer(targetId, detail);
+    if (opts.wake !== false) {
+      this.queueAutoWake(next.ownerId, {
+        targetId,
+        kind: 'inconclusive',
+        text: `自动盲审收口中断：${clip(detail, 220)}。已停止自动打回，请主对话接管。`,
+        at: updatedAt,
+      });
+    }
+    return next;
+  }
+
+  private autoReviewTimedOut(state: AutoReviewState, now = Date.now()): boolean {
+    const updated = Date.parse(state.updatedAt);
+    if (!Number.isFinite(updated)) return true;
+    return now - updated >= this.autoReviewTimeoutMs;
+  }
+
+  private targetReworkGate(targetId: string): 'ok' | 'missing' | 'done' | 'archived' | 'unsupervised' | 'error' {
+    const target = this.store.getThread(targetId);
+    if (!target) return 'missing';
+    if (target.doneAt) return 'done';
+    if (target.archivedAt) return 'archived';
+    if (target.supervised !== true || !isTopicChild(target)) return 'unsupervised';
+    if (target.status === 'error') return 'error';
+    return 'ok';
+  }
+
+  private quietAutoReviewClosure(reason: ReturnType<TopicSupervision['targetReworkGate']>): boolean {
+    return reason === 'missing' || reason === 'done' || reason === 'archived' || reason === 'unsupervised';
+  }
+
+  private convergeReworkingSkip(targetId: string, reason: string): void {
+    const state = this.autoReviewJournal.get(targetId);
+    if (state?.status !== 'reworking') return;
+    if (reason === 'busy' || reason === 'reviewing' || reason === 'disabled') return;
+    const quiet = reason === 'done' || reason === 'archived' || reason === 'not_supervised'
+      || reason === 'reviewer' || reason === 'not_child';
+    this.interruptAutoReview(targetId, `继续自动复审失败：${reason}`, {
+      wake: !quiet,
+      action: `skip_${reason}`,
+    });
+  }
+
   /**
    * Automatic review entry point. Public for deterministic tests; normal production calls arrive
    * from the target child's `turn.done` event after a short settle delay.
@@ -1368,9 +1493,14 @@ export class TopicSupervision {
     const settings = this.autoReviewSettings();
     if (!settings.enabled) return { started: false, reason: 'disabled' };
     const target = this.store.getThread(targetId);
-    if (!target) return { started: false, reason: 'missing_target' };
     const state = this.autoReviewJournal.get(targetId);
-    const reviewer = this.isReviewer(targetId);
+    if (!target) {
+      if (state?.status === 'reworking' || state?.status === 'reviewing') {
+        this.interruptAutoReview(targetId, '目标分支已不存在', { wake: true, action: 'target_missing' });
+      }
+      return { started: false, reason: 'missing_target' };
+    }
+    const reviewer = this.isReadOnlyChecker(targetId);
     const fact = {
       isChild: isTopicChild(target),
       supervised: target.supervised === true,
@@ -1391,6 +1521,7 @@ export class TopicSupervision {
       return { started: false, reason: 'max_rounds', round: plan.round };
     }
     if (plan.action === 'skip') {
+      this.convergeReworkingSkip(targetId, plan.reason);
       if (plan.reason === 'busy' && !this.autoReviewRetried.has(targetId)) {
         this.autoReviewRetried.add(targetId);
         this.scheduleAutoReview(targetId, 1_000);
@@ -1403,6 +1534,7 @@ export class TopicSupervision {
     const owner = this.supervisorOf(targetId)
       ?? (target.forkGroup ? this.store.getThread(target.forkGroup) : null);
     if (!owner || owner.archivedAt || isPureWorkerBranch(owner)) {
+      this.convergeReworkingSkip(targetId, 'no_supervisor');
       return { started: false, reason: 'no_supervisor' };
     }
 
@@ -1413,13 +1545,29 @@ export class TopicSupervision {
         const snapshot = await collectGitReviewSnapshot(target.cwd, { mainDir: target.worktree?.of ?? null });
         const hasChanges = snapshot.available
           && ((snapshot.files?.length ?? 0) > 0 || Boolean(snapshot.status?.trim()));
-        if (!hasChanges) return { started: false, reason: 'no_changes' };
+        if (!hasChanges) {
+          this.convergeReworkingSkip(targetId, 'no_changes');
+          return { started: false, reason: 'no_changes' };
+        }
       }
+      if (!this.autoReviewSettings().enabled) return { started: false, reason: 'disabled' };
 
-      // The branch may have resumed while git was being collected.
+      // The branch may have resumed, been accepted or archived while git was being collected.
       const fresh = this.store.getThread(targetId);
-      if (!fresh || fresh.archivedAt || fresh.doneAt || fresh.status === 'error'
-        || fresh.status === 'running' || this.manager.hasActiveTurn(targetId)) {
+      if (!fresh) {
+        this.interruptAutoReview(targetId, '目标分支已不存在', { wake: true, action: 'target_missing' });
+        return { started: false, reason: 'missing_target' };
+      }
+      if (fresh.archivedAt || fresh.doneAt || fresh.supervised !== true || !isTopicChild(fresh)) {
+        const reason = fresh.doneAt ? 'done' : fresh.archivedAt ? 'archived' : 'not_supervised';
+        this.convergeReworkingSkip(targetId, reason);
+        return { started: false, reason };
+      }
+      if (fresh.status === 'error') {
+        this.convergeReworkingSkip(targetId, 'error');
+        return { started: false, reason: 'error' };
+      }
+      if (fresh.status === 'running' || this.manager.hasActiveTurn(targetId)) {
         return { started: false, reason: 'busy' };
       }
       const current = this.autoReviewJournal.get(targetId);
@@ -1485,6 +1633,11 @@ export class TopicSupervision {
             at: next.updatedAt,
           });
         }
+      } else if (this.autoReviewJournal.get(targetId)?.status === 'reworking') {
+        this.interruptAutoReview(targetId, `发起下一轮盲审失败：${error instanceof Error ? error.message : String(error)}`, {
+          wake: true,
+          action: 'start_failed',
+        });
       }
       return { started: false, reason: 'start_failed' };
     } finally {
@@ -1514,11 +1667,30 @@ export class TopicSupervision {
     // Turning the feature off must not cause a new automatic kickback. The manual review verdict
     // remains visible in the review journal.
     if (!settings.enabled) {
-      this.autoReviewJournal.save({ ...base, status: 'idle' });
+      this.autoReviewJournal.save({ ...base, status: 'inconclusive', lastVerdict: 'INCONCLUSIVE' });
+      this.clearAutoReviewTimer(review.targetId);
       return;
     }
 
-    const outcome = classifyAutoReviewVerdict({ ...review, verdict }, settings);
+    // Re-read the target before any PASS handback or rework: a human may have accepted, archived
+    // or taken over the branch while the reviewer was running. Never reactivate it from stale data.
+    const targetGate = this.targetReworkGate(review.targetId);
+    if (targetGate !== 'ok') {
+      const next: AutoReviewState = { ...base, status: 'inconclusive', lastVerdict: 'INCONCLUSIVE' };
+      this.autoReviewJournal.save(next);
+      this.recordAutoAction('target_closed', next, { gate: targetGate });
+      if (!this.quietAutoReviewClosure(targetGate)) {
+        this.queueAutoWake(next.ownerId, {
+          targetId: next.targetId,
+          kind: 'inconclusive',
+          text: `自动盲审结束时目标分支已出错，已停止自动收口：${autoReviewStatusLabel(next)}`,
+          at: now,
+        });
+      }
+      return;
+    }
+
+    const outcome = classifyAutoReviewVerdict({ ...review, verdict, answer }, settings, answer);
     if (outcome === 'inconclusive') {
       const next: AutoReviewState = { ...base, status: 'inconclusive' };
       this.autoReviewJournal.save(next);
@@ -1581,12 +1753,15 @@ export class TopicSupervision {
       this.recordAutoAction('rework_failed', failed, {
         error: clip(error instanceof Error ? error.message : String(error), 300),
       });
-      this.queueAutoWake(failed.ownerId, {
-        targetId: failed.targetId,
-        kind: 'inconclusive',
-        text: `自动打回失败，已停止自动收口：${clip(error instanceof Error ? error.message : String(error), 220)}`,
-        at: failed.updatedAt,
-      });
+      const gate = this.targetReworkGate(failed.targetId);
+      if (!this.quietAutoReviewClosure(gate)) {
+        this.queueAutoWake(failed.ownerId, {
+          targetId: failed.targetId,
+          kind: 'inconclusive',
+          text: `自动打回失败，已停止自动收口：${clip(error instanceof Error ? error.message : String(error), 220)}`,
+          at: failed.updatedAt,
+        });
+      }
     }
   }
 
@@ -1714,10 +1889,13 @@ export class TopicSupervision {
   }
 
   /** True while automatic review/rework owns the branch's convergence and the watch must not wake early. */
-  private autoReviewHoldsAcceptance(targetId: string): boolean {
-    if (this.autoReviewTimers.has(targetId) || this.autoReviewStarting.has(targetId)) return true;
+  autoReviewHoldsAcceptance(targetId: string): boolean {
+    if (!this.autoReviewSettings().enabled) return false;
     const status = this.autoReviewJournal.get(targetId)?.status;
-    return status === 'reviewing' || status === 'reworking';
+    if (status === 'reviewing' || status === 'reworking') return true;
+    if (status === 'passed' || status === 'exhausted' || status === 'inconclusive') return false;
+    // Before the durable reviewing state is written, a git snapshot/start is still in flight.
+    return this.autoReviewTimers.has(targetId) || this.autoReviewStarting.has(targetId);
   }
 
   /** A terminal result already delivered to the owner is treated as settled to avoid a second wake. */
@@ -1727,16 +1905,94 @@ export class TopicSupervision {
     return status === 'passed' || status === 'exhausted' || status === 'inconclusive';
   }
 
-  private async recoverAutoReviews(): Promise<void> {
+  /** Periodic bounded timeout for reviewers that never emit a terminal event. */
+  async expireStaleAutoReviews(now = Date.now()): Promise<void> {
     if (this.closed) return;
     for (const state of this.autoReviewJournal.list()) {
-      if (state.status !== 'reviewing') continue;
+      if (state.status !== 'reviewing' || !this.autoReviewTimedOut(state, now)) continue;
+      const gate = this.targetReworkGate(state.targetId);
+      this.interruptAutoReview(
+        state.targetId,
+        `盲审超过 ${Math.round(this.autoReviewTimeoutMs / 60_000)} 分钟未返回结论`,
+        {
+          wake: !this.quietAutoReviewClosure(gate),
+          action: 'timeout',
+          cancelReviewer: true,
+        },
+      );
+    }
+  }
+
+  /**
+   * Startup reconciliation. A reviewing state without a journal/thread is an orphan and cannot be
+   * allowed to hold acceptance; a residual reworking state either resumes with the next clean
+   * review or converges to inconclusive. User-closed targets stay silent.
+   */
+  async recoverAutoReviews(): Promise<void> {
+    if (this.closed) return;
+    for (const state of this.autoReviewJournal.list()) {
+      if (state.status !== 'reviewing' && state.status !== 'reworking') continue;
+      if (!this.autoReviewSettings().enabled) {
+        this.interruptAutoReview(state.targetId, '自动盲审处于关闭状态', {
+          wake: false,
+          action: 'recover_disabled',
+          cancelReviewer: true,
+        });
+        continue;
+      }
+
+      const gate = this.targetReworkGate(state.targetId);
+      if (gate !== 'ok') {
+        this.interruptAutoReview(state.targetId, `重启恢复时目标分支不可继续（${gate}）`, {
+          wake: !this.quietAutoReviewClosure(gate),
+          action: `recover_${gate}`,
+          cancelReviewer: true,
+        });
+        continue;
+      }
+
+      if (state.status === 'reworking') {
+        if (this.manager.hasActiveTurn(state.targetId)) continue;
+        if (this.store.getThread(state.targetId)?.status === 'running') {
+          this.interruptAutoReview(state.targetId, '重启后分支仍标记运行中，但已没有本 hub 在途轮次', {
+            wake: true,
+            action: 'recover_stale_running',
+          });
+          continue;
+        }
+        await this.maybeStartAutoReview(state.targetId).catch(() => undefined);
+        continue;
+      }
+
       const record = this.reviewJournal.get(state.targetId);
-      if (!record) continue;
+      if (!record) {
+        this.interruptAutoReview(state.targetId, '重启后找不到对应盲审记录', {
+          wake: true,
+          action: 'orphan_reviewing',
+        });
+        continue;
+      }
+      if (!this.store.getThread(record.reviewerThreadId)) {
+        this.interruptAutoReview(state.targetId, '盲审分支已不存在', {
+          wake: true,
+          action: 'reviewer_missing',
+          cancelReviewer: false,
+        });
+        continue;
+      }
       let current = record;
       if (current.status === 'running') {
         current = this.settleReview(current);
-        if (current.status === 'running') continue;
+        if (current.status === 'running') {
+          if (this.autoReviewTimedOut(state)) {
+            this.interruptAutoReview(state.targetId, '盲审超过时限仍未返回结论', {
+              wake: true,
+              action: 'timeout',
+              cancelReviewer: true,
+            });
+          }
+          continue;
+        }
       }
       const answer = this.latestFinishedAnswer(current.reviewerThreadId)?.answer ?? null;
       await this.settleAutoReview(current, answer);
@@ -1772,8 +2028,8 @@ export class TopicSupervision {
   answer(owner: string, input: Record<string, unknown>): Record<string, unknown> {
     const targetId = String(input.target ?? '').trim();
     const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
-    if (this.isReviewer(targetId)) {
-      throw new HttpError(403, '盲审员没有主对话代答或自动放行通道；请由本人处理其权限请求');
+    if (this.isReadOnlyChecker(targetId)) {
+      throw new HttpError(403, '盲审员没有主对话代答或自动放行通道；其他只读检查分支同样如此，请由本人处理其权限请求');
     }
     const requestId = String(input.requestId ?? '').trim();
     if (!requestId) throw new HttpError(400, '--request-id is required');
@@ -1938,6 +2194,9 @@ export class TopicSupervision {
   async say(owner: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
     const targetId = String(input.target ?? '').trim();
     const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
+    if (this.isReadOnlyChecker(targetId)) {
+      throw new HttpError(403, '只读检查分支只输出裁决，不接受主对话推进、打回或其他指令');
+    }
     const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (!text) throw new HttpError(400, '--text-file with non-empty text is required');
     if (text.length > 16_000) throw new HttpError(400, 'instruction exceeds 16000 characters');
@@ -1994,6 +2253,11 @@ export class TopicSupervision {
     this.pendingChildNotices.delete(targetId);
     this.autoTerminalAnnounced.delete(targetId);
     this.clearAutoReviewWake(owner, targetId);
+    this.interruptAutoReview(targetId, '分支已由主对话验收，自动审查终止', {
+      wake: false,
+      action: 'accepted',
+      cancelReviewer: true,
+    });
     const now = new Date().toISOString();
     this.emitAction(owner, {
       action: 'accept',
@@ -2713,6 +2977,11 @@ export class TopicSupervision {
       this.setCriterion(event.threadId, null);
       this.clearThreadFallbackTimers(event.threadId);
       this.clearOwnerFallbackTimers(event.threadId);
+      this.interruptAutoReview(event.threadId, '分支已归档，自动审查终止', {
+        wake: false,
+        action: 'archived',
+        cancelReviewer: true,
+      });
       const autoTimer = this.autoReviewTimers.get(event.threadId);
       if (autoTimer) clearTimeout(autoTimer);
       this.autoReviewTimers.delete(event.threadId);
@@ -2724,6 +2993,11 @@ export class TopicSupervision {
     if (event.type === 'thread.updated' && event.data.supervised === false) {
       this.clearThreadFallbackTimers(event.threadId);
       this.pendingChildNotices.delete(event.threadId);
+      this.interruptAutoReview(event.threadId, '分支已取消督办，自动审查终止', {
+        wake: false,
+        action: 'supervision_off',
+        cancelReviewer: true,
+      });
       return;
     }
     if (event.type === 'turn.done' || event.type === 'turn.error') {
@@ -2735,7 +3009,20 @@ export class TopicSupervision {
     const eventThread = this.store.getThread(event.threadId);
     // Reviewer threads are read-only one-shot jobs: never auto-answer, nudge or summarize them as
     // ordinary implementation branches. Their structured verdict is announced on the owner.
-    if (this.isReviewer(event.threadId)) return;
+    if (this.isReadOnlyChecker(event.threadId)) return;
+    if (event.type === 'turn.error'
+      || (event.type === 'turn.done' && event.data.stopReason === 'cancelled')) {
+      const autoState = this.autoReviewJournal.get(event.threadId);
+      if (autoState?.status === 'reworking') {
+        const detail = event.type === 'turn.error'
+          ? `返工分支出错：${typeof event.data.message === 'string' ? clip(event.data.message, 180) : 'turn error'}`
+          : '返工分支被取消';
+        this.interruptAutoReview(event.threadId, detail, {
+          wake: true,
+          action: event.type === 'turn.error' ? 'rework_error' : 'rework_cancelled',
+        });
+      }
+    }
     if (event.type === 'turn.done' && event.data.stopReason !== 'cancelled'
       && eventThread?.supervised && isTopicChild(eventThread)) {
       this.scheduleAutoReview(event.threadId);
@@ -2797,6 +3084,7 @@ export class TopicSupervision {
   async tick(): Promise<void> {
     if (this.closed) return;
     const now = Date.now();
+    await this.expireStaleAutoReviews(now);
     for (const watch of Object.values(this.watches())) {
       if (watch.exhausted) continue;
       if (now - Date.parse(watch.createdAt) > MAX_AGE_MS) {
