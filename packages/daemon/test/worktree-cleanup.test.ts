@@ -1,9 +1,9 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createHttpServer } from '../src/http.js';
 import { Store } from '../src/store.js';
@@ -13,6 +13,7 @@ import {
   pruneWorktrees,
   restoreWorktree,
   scanWorktrees,
+  type CleanupHistoryStore,
   type WorktreeCleanupRecord,
   type WorktreeThreadInput,
 } from '../src/worktree-cleanup.js';
@@ -63,6 +64,7 @@ function fixture(t: TestContext): Fixture {
   git(repo, ['config', 'user.name', 'Calli Test']);
   git(repo, ['config', 'user.email', 'test@example.com']);
   writeFileSync(join(repo, 'README.md'), 'initial\n');
+  writeFileSync(join(repo, '.gitignore'), '.env\n');
   git(repo, ['add', '.']);
   git(repo, ['commit', '-m', 'initial'], oldCommitEnv());
 
@@ -91,6 +93,15 @@ function commitInside(path: string, file: string, text: string, message: string)
   writeFileSync(join(path, file), text);
   git(path, ['add', file]);
   git(path, ['commit', '-m', message], oldCommitEnv());
+}
+
+async function removeMergedTree(f: Fixture, name: string): Promise<{ path: string; recordId: string; headSha: string }> {
+  const tree = addWorktree(f, name);
+  const result = await pruneWorktrees(f.repo, {
+    paths: [tree.path], minAgeDays: 3, dryRun: false, store: f.store, ...noDaemon,
+  });
+  assert.equal(result.removedCount, 1, JSON.stringify(result.results));
+  return { path: tree.path, recordId: result.removed[0].recordId!, headSha: result.removed[0].headSha };
 }
 
 const noDaemon = { daemonCwd: null as const };
@@ -293,6 +304,188 @@ test('8. TOCTOU dirty write blocks the second check, then the record restores th
   assert.ok(record.restoredAt);
 });
 
+test('10. ignored local files such as .env protect a worktree from deletion', async (t) => {
+  const f = fixture(t);
+  const tree = addWorktree(f, 'ignored-env');
+  writeFileSync(join(tree.path, '.env'), 'LOCAL_ONLY_VALUE=do-not-lose\n');
+
+  const scan = await scanWorktrees(f.repo, { minAgeDays: 3, ...noDaemon });
+  const row = scan.protected.find((item) => item.path === tree.path);
+  assert.ok(row, JSON.stringify(scan.safe.map((item) => item.path)));
+  assert.ok(row.reasons.includes('ignored-files'), JSON.stringify(row.reasons));
+
+  const applied = await pruneWorktrees(f.repo, {
+    paths: [tree.path], minAgeDays: 3, dryRun: false, store: f.store, ...noDaemon,
+  });
+  assert.equal(applied.removedCount, 0);
+  assert.ok(applied.protected[0].reasons.includes('ignored-files'));
+  assert.equal(existsSync(tree.path), true);
+  assert.equal(existsSync(join(tree.path, '.env')), true);
+});
+
+test('11. a detached commit created after the worktree-list snapshot blocks apply and uses live HEAD', async (t) => {
+  const f = fixture(t);
+  const tree = addWorktree(f, 'late-detached');
+  const before = await scanWorktrees(f.repo, { minAgeDays: 3, ...noDaemon });
+  const oldHead = before.safe.find((item) => item.path === tree.path)?.headSha;
+  assert.ok(oldHead);
+
+  let created = false;
+  const activeThreads = () => {
+    if (!created) {
+      created = true;
+      git(tree.path, ['checkout', '--quiet', '--detach', 'HEAD']);
+      git(tree.path, ['commit', '--allow-empty', '-m', 'late detached commit'], oldCommitEnv());
+    }
+    return [];
+  };
+  const result = await pruneWorktrees(f.repo, {
+    paths: [tree.path], minAgeDays: 3, dryRun: false, activeThreads, store: f.store, ...noDaemon,
+  });
+  const newHead = git(tree.path, ['rev-parse', 'HEAD']).trim();
+  assert.notEqual(newHead, oldHead);
+  assert.equal(result.removedCount, 0);
+  assert.equal(result.protectedCount, 1);
+  assert.ok(result.protected[0].reasons.includes('unmerged'));
+  assert.equal(result.protected[0].headSha, newHead, 'ancestry and result use the live HEAD');
+  assert.equal(existsSync(tree.path), true);
+  assert.equal(listCleanupHistory(f.store, 200).length, 0, 'a blocked path writes no removal record');
+});
+
+test('12. HEAD changing after the audit write is caught immediately before git remove', async (t) => {
+  const f = fixture(t);
+  const tree = addWorktree(f, 'head-changed');
+  let commitOnPendingAudit = true;
+  const store: CleanupHistoryStore = {
+    hubSetting<T>(key: string, fallback: T): T {
+      return f.store.hubSetting<T>(key, fallback);
+    },
+    saveHubSetting(key: string, value: unknown): void {
+      if (commitOnPendingAudit && key === CLEANUP_HISTORY_KEY) {
+        const rows = value as WorktreeCleanupRecord[];
+        if (rows[0]?.status === 'pending') {
+          commitOnPendingAudit = false;
+          git(tree.path, ['commit', '--allow-empty', '-m', 'commit during audit'], oldCommitEnv());
+        }
+      }
+      f.store.saveHubSetting(key, value);
+    },
+  };
+
+  const result = await pruneWorktrees(f.repo, {
+    paths: [tree.path], minAgeDays: 3, dryRun: false, store, ...noDaemon,
+  });
+  assert.equal(result.removedCount, 0);
+  assert.equal(result.protectedCount, 1);
+  assert.deepEqual(result.protected[0].reasons, ['head-changed']);
+  assert.equal(existsSync(tree.path), true);
+
+  const record = f.store.hubSetting<WorktreeCleanupRecord[]>(CLEANUP_HISTORY_KEY, [])[0];
+  assert.equal(record.status, 'failed');
+  assert.match(record.error ?? '', /HEAD or branch changed/);
+});
+
+test('13. restore rejects symlinked .worktrees, restored and dangling final destinations', async (t) => {
+  const f = fixture(t);
+  const removed = await removeMergedTree(f, 'symlinks');
+  const outside = join(f.root, 'outside-restore');
+  mkdirSync(outside, { recursive: true });
+
+  const worktreesLink = join(f.repo, '.worktrees');
+  symlinkSync(outside, worktreesLink, 'dir');
+  await assert.rejects(restoreWorktree(removed.recordId, { store: f.store }), /symbolic link/);
+  unlinkSync(worktreesLink);
+
+  mkdirSync(worktreesLink);
+  const restoredLink = join(worktreesLink, 'restored');
+  symlinkSync(outside, restoredLink, 'dir');
+  await assert.rejects(restoreWorktree(removed.recordId, { store: f.store }), /symbolic link/);
+  unlinkSync(restoredLink);
+
+  mkdirSync(join(worktreesLink, 'restored'));
+  const record = f.store.hubSetting<WorktreeCleanupRecord[]>(CLEANUP_HISTORY_KEY, [])
+    .find((row) => row.id === removed.recordId)!;
+  const dangling = join(
+    worktreesLink,
+    'restored',
+    `${basename(record.path)}-${record.id.slice(3, 11)}`,
+  );
+  symlinkSync(join(f.root, 'missing-target'), dangling, 'file');
+  await assert.rejects(restoreWorktree(removed.recordId, { store: f.store }), /symbolic link/);
+  assert.deepEqual(readdirSync(outside), [], 'nothing was created through the symlink');
+
+  unlinkSync(dangling);
+  const restored = await restoreWorktree(removed.recordId, { store: f.store });
+  assert.equal(existsSync(restored.path), true);
+  assert.equal(git(restored.path, ['rev-parse', 'HEAD']).trim(), removed.headSha);
+});
+
+test('14. restore rejects malformed record ids and ledger HEAD values with HTTP 400', async (t) => {
+  const f = fixture(t);
+  const removed = await removeMergedTree(f, 'invalid-record');
+
+  await assert.rejects(
+    restoreWorktree('../../etc/passwd', { store: f.store }),
+    (error: any) => error.status === 400 && /record id/.test(error.message),
+  );
+  await assert.rejects(
+    restoreWorktree('wt_000000000000000', { store: f.store }),
+    (error: any) => error.status === 400,
+  );
+
+  const rows = f.store.hubSetting<WorktreeCleanupRecord[]>(CLEANUP_HISTORY_KEY, []);
+  rows[0].headSha = 'not-a-full-sha';
+  f.store.saveHubSetting(CLEANUP_HISTORY_KEY, rows);
+  await assert.rejects(
+    restoreWorktree(removed.recordId, { store: f.store }),
+    (error: any) => error.status === 400 && /head SHA/.test(error.message),
+  );
+  assert.equal(existsSync(join(f.repo, '.worktrees')), false, 'invalid records stop before creating a restore directory');
+});
+
+test('15. an audit ledger write failure prevents git remove', async (t) => {
+  const f = fixture(t);
+  const tree = addWorktree(f, 'audit-failure');
+  const brokenStore: CleanupHistoryStore = {
+    hubSetting<T>(_key: string, fallback: T): T { return fallback; },
+    saveHubSetting(): void { throw new Error('ledger unavailable'); },
+  };
+
+  const result = await pruneWorktrees(f.repo, {
+    paths: [tree.path], minAgeDays: 3, dryRun: false, store: brokenStore, ...noDaemon,
+  });
+  assert.equal(result.removedCount, 0);
+  assert.equal(result.failedCount, 1);
+  assert.match(result.failed[0].error ?? '', /could not write cleanup audit record/);
+  assert.equal(existsSync(tree.path), true);
+});
+
+test('16. an ignored file appearing after the audit write blocks the final status check', async (t) => {
+  const f = fixture(t);
+  const tree = addWorktree(f, 'ignored-after-audit');
+  let writeOnPendingAudit = true;
+  const store: CleanupHistoryStore = {
+    hubSetting<T>(key: string, fallback: T): T { return f.store.hubSetting<T>(key, fallback); },
+    saveHubSetting(key: string, value: unknown): void {
+      if (writeOnPendingAudit && key === CLEANUP_HISTORY_KEY) {
+        const rows = value as WorktreeCleanupRecord[];
+        if (rows[0]?.status === 'pending') {
+          writeOnPendingAudit = false;
+          writeFileSync(join(tree.path, '.env'), 'appeared after validation\n');
+        }
+      }
+      f.store.saveHubSetting(key, value);
+    },
+  };
+
+  const result = await pruneWorktrees(f.repo, {
+    paths: [tree.path], minAgeDays: 3, dryRun: false, store, ...noDaemon,
+  });
+  assert.equal(result.removedCount, 0);
+  assert.ok(result.protected[0].reasons.includes('ignored-files'));
+  assert.equal(existsSync(join(tree.path, '.env')), true);
+});
+
 test('HTTP endpoints validate confirmation, paths, age and allowed repositories', async (t) => {
   const f = fixture(t);
   const tree = addWorktree(f, 'http');
@@ -357,7 +550,7 @@ test('HTTP endpoints validate confirmation, paths, age and allowed repositories'
   assert.equal(existsSync(restored.body.path), true);
 
   const missing = await request('/api/worktrees/restore', {
-    method: 'POST', body: JSON.stringify({ recordId: 'wt_does_not_exist' }),
+    method: 'POST', body: JSON.stringify({ recordId: 'wt_0000000000000000' }),
   });
   assert.equal(missing.status, 404);
 });

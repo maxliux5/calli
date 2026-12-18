@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HttpError } from './errors.js';
@@ -8,9 +8,9 @@ import { ensureWorktreesDirIgnored, findCheckout } from './worktrees.js';
 /**
  * Safe removal of linked git worktrees. A checkout is eligible only when every guard below is
  * green: it is not the main checkout or the daemon's own directory, no live conversation uses it,
- * it is clean in `git status`, its HEAD is already contained in the default base branch, and its
- * newest activity is older than the retention window. Removal itself is always plain
- * `git worktree remove`; `--force` is never used.
+ * it has neither tracked/untracked changes nor ignored local files, its HEAD is already contained
+ * in the default base branch, and its newest activity is older than the retention window. Removal
+ * itself is always plain `git worktree remove`; `--force` is never used.
  *
  * The audit ledger stores the full HEAD before removal, so a deleted checkout can be re-created
  * later as a detached worktree even though its local branch is intentionally left untouched.
@@ -22,6 +22,8 @@ export const CLEANUP_HISTORY_KEY = 'worktree.cleanupHistory';
 export const CLEANUP_HISTORY_LIMIT = 200;
 export const CLEANUP_HISTORY_PREVIEW = 50;
 const DAY_MS = 86_400_000;
+const RECORD_ID_PATTERN = /^wt_[a-f0-9]{16}$/;
+const FULL_SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 export interface WorktreeThreadInput {
   id: string;
@@ -327,6 +329,25 @@ function readActiveThreads(source: ActiveWorktreeThreads | undefined): readonly 
   return typeof source === 'function' ? source() : source;
 }
 
+/**
+ * Reads HEAD and the branch from the checkout itself. `git worktree list --porcelain` is only a
+ * snapshot: a detached commit made after it must be visible to the apply-time ancestry check and
+ * to the audit record.
+ */
+async function refreshEntryHead(entry: GitWorktreeEntry): Promise<GitWorktreeEntry> {
+  const headSha = await git(entry.path, ['rev-parse', '--verify', '--quiet', 'HEAD']).then(
+    (value) => value.trim(),
+    () => '',
+  );
+  const branch = headSha
+    ? await git(entry.path, ['symbolic-ref', '--quiet', '--short', 'HEAD']).then(
+      (value) => value.trim() || null,
+      () => null,
+    )
+    : null;
+  return { ...entry, headSha, branch };
+}
+
 function threadState(thread: WorktreeThreadInput): WorktreeThreadState | null {
   if (thread.status === 'running' || thread.runningSince) return 'running';
   if (thread.waiting === true || Boolean(thread.waitingReason)) return 'waiting';
@@ -401,6 +422,26 @@ function groupThreads(entries: GitWorktreeEntry[], threads: readonly WorktreeThr
   return groups;
 }
 
+interface WorktreeStatus {
+  dirty: boolean;
+  ignoredFiles: boolean;
+}
+
+/** Ordinary changes and ignored local data are separate: both make removal unsafe. */
+async function readWorktreeStatus(path: string): Promise<WorktreeStatus | null> {
+  const [status, ignored] = await Promise.all([
+    git(path, ['status', '--porcelain=v1', '--untracked-files=all']).catch(() => null),
+    // Ordinary status hides ignored files, but plain `git worktree remove` still deletes them.
+    // Treat every ignored entry as unsafe rather than classifying caches versus local data.
+    git(path, ['status', '--porcelain=v1', '--ignored=matching', '-z']).catch(() => null),
+  ]);
+  if (status === null || ignored === null) return null;
+  return {
+    dirty: status.trim().length > 0,
+    ignoredFiles: ignored.split('\0').some((entry) => entry.startsWith('!! ')),
+  };
+}
+
 async function inspectEntry(
   entry: GitWorktreeEntry,
   ctx: ScanContext,
@@ -445,10 +486,13 @@ async function inspectEntry(
     addReason('unknown-head');
   }
 
-  if (isDirectory && !reasons.includes('missing')) {
-    const status = await git(path, ['status', '--porcelain=v1', '--untracked-files=all']).catch(() => null);
-    if (status === null) addReason('status-unknown');
-    else if (status.trim().length > 0) addReason('dirty');
+  if (isDirectory) {
+    const status = await readWorktreeStatus(path);
+    if (!status) addReason('status-unknown');
+    else {
+      if (status.dirty) addReason('dirty');
+      if (status.ignoredFiles) addReason('ignored-files');
+    }
   }
 
   if (!ctx.baseBranch) {
@@ -552,8 +596,7 @@ function historyFrom(store: CleanupHistoryStore, limit: number, strict: boolean)
 export function listCleanupHistory(store?: CleanupHistoryStore | null, limit = CLEANUP_HISTORY_PREVIEW): WorktreeCleanupRecord[] {
   const resolved = resolveStore(store);
   const rows = historyFrom(resolved, Math.max(1, Math.min(CLEANUP_HISTORY_LIMIT, limit)), false);
-  // Overlay the latest in-process status (for example `restoredAt`) on records this process wrote.
-  return rows.map((row) => recordsById.get(row.id) ?? row);
+  return rows;
 }
 
 function saveRecord(store: CleanupHistoryStore, record: WorktreeCleanupRecord): void {
@@ -572,22 +615,27 @@ function allKnownRecords(store: CleanupHistoryStore): WorktreeCleanupRecord[] {
   return [...merged.values()];
 }
 
-/** Resolves a full id or a unique id prefix, throwing the HTTP error the API should return. */
+function assertValidRecordIdentity(record: WorktreeCleanupRecord): void {
+  if (!RECORD_ID_PATTERN.test(record.id)) throw new HttpError(400, 'invalid cleanup record id');
+  if (!FULL_SHA_PATTERN.test(record.headSha)) throw new HttpError(400, 'invalid cleanup record head SHA');
+}
+
+/** Resolves a full record id, rejecting malformed ledger references before touching git. */
 export function findCleanupRecord(recordId: string, store?: CleanupHistoryStore | null): WorktreeCleanupRecord {
-  const id = typeof recordId === 'string' ? recordId.trim() : '';
+  const id = typeof recordId === 'string' ? recordId : '';
   if (!id) throw new HttpError(400, 'recordId is required');
+  if (!RECORD_ID_PATTERN.test(id)) throw new HttpError(400, 'invalid cleanup record id');
   const resolved = resolveStore(store);
   // With an explicit ledger (the hub's SQLite store) only that ledger is authoritative. The
   // process-wide index is a fallback for direct one-argument calls after a test or CLI-style use.
   const all = store === undefined || store === null
     ? allKnownRecords(resolved)
-    : historyFrom(resolved, CLEANUP_HISTORY_LIMIT, false).map((row) => recordsById.get(row.id) ?? row);
+    : historyFrom(resolved, CLEANUP_HISTORY_LIMIT, false);
   const exact = all.find((record) => record.id === id);
-  if (exact) return recordsById.get(exact.id) ?? exact;
-  const matches = all.filter((record) => record.id.startsWith(id));
-  if (matches.length === 1) return recordsById.get(matches[0].id) ?? matches[0];
-  if (matches.length > 1) throw new HttpError(400, 'recordId prefix is ambiguous');
-  throw new HttpError(404, 'cleanup record not found');
+  if (!exact) throw new HttpError(404, 'cleanup record not found');
+  const record = store === undefined || store === null ? recordsById.get(exact.id) ?? exact : exact;
+  assertValidRecordIdentity(record);
+  return record;
 }
 
 function resultFor(candidate: WorktreeCandidate, status: PruneItemStatus, extra: Partial<PruneItemResult> = {}): PruneItemResult {
@@ -644,7 +692,10 @@ export async function pruneWorktrees(repoRoot: string, options: PruneWorktreesOp
       continue;
     }
 
-    const candidate = await inspectEntry(entry, ctx, group);
+    // Read HEAD only after the thread provider has run: a callback or another process may have
+    // created a detached commit while this path was being prepared.
+    const liveEntry = await refreshEntryHead(entry);
+    const candidate = await inspectEntry(liveEntry, ctx, group);
     if (candidate.reasons.length > 0) {
       results.push(resultFor(candidate, 'protected'));
       continue;
@@ -658,9 +709,9 @@ export async function pruneWorktrees(repoRoot: string, options: PruneWorktreesOp
     const record: WorktreeCleanupRecord = {
       id,
       repoRoot: ctx.main,
-      path: entry.path,
-      branch: entry.branch,
-      headSha: entry.headSha,
+      path: liveEntry.path,
+      branch: liveEntry.branch,
+      headSha: liveEntry.headSha,
       baseBranch: ctx.baseBranch,
       removedAt: new Date(ctx.nowMs).toISOString(),
       ...(candidate.threadId ? { threadId: candidate.threadId } : {}),
@@ -674,6 +725,35 @@ export async function pruneWorktrees(repoRoot: string, options: PruneWorktreesOp
     } catch (err) {
       results.push(resultFor(candidate, 'failed', {
         error: `could not write cleanup audit record: ${err instanceof Error ? err.message : String(err)}`,
+      }));
+      continue;
+    }
+
+    // The audit write is synchronous, but a commit can still land between inspection and removal.
+    // Compare both HEAD and branch once more; any difference aborts without touching the folder.
+    const beforeRemove = await refreshEntryHead(entry);
+    const finalStatus = await readWorktreeStatus(entry.path);
+    const finalReasons: string[] = [];
+    const headChanged = beforeRemove.headSha !== candidate.headSha || beforeRemove.branch !== candidate.branch;
+    if (headChanged) finalReasons.push('head-changed');
+    if (!finalStatus) finalReasons.push('status-unknown');
+    else {
+      if (finalStatus.dirty) finalReasons.push('dirty');
+      if (finalStatus.ignoredFiles) finalReasons.push('ignored-files');
+    }
+    if (finalReasons.length > 0) {
+      record.status = 'failed';
+      record.error = headChanged
+        ? 'HEAD or branch changed after validation; removal aborted'
+        : 'working tree changed after validation; removal aborted';
+      try {
+        saveRecord(store, record);
+      } catch {
+        recordsById.set(record.id, record);
+      }
+      results.push(resultFor({ ...candidate, reasons: finalReasons }, 'protected', {
+        recordId: record.id,
+        error: record.error,
       }));
       continue;
     }
@@ -737,6 +817,36 @@ async function registeredHead(main: string, path: string): Promise<string | null
   return entry?.headSha ?? null;
 }
 
+function lstatIfExists(path: string) {
+  try {
+    return lstatSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function requireRealDirectory(path: string, label: string): void {
+  const stat = lstatIfExists(path);
+  if (stat?.isSymbolicLink()) throw new HttpError(400, `${label} must not be a symbolic link`);
+  if (stat && !stat.isDirectory()) throw new HttpError(400, `${label} is not a directory`);
+}
+
+/** Re-checks both path components after mkdir, so a swapped symlink cannot escape the repository. */
+function verifyRestoreRoot(main: string): string {
+  const worktrees = join(main, '.worktrees');
+  const root = join(worktrees, 'restored');
+  requireRealDirectory(worktrees, '.worktrees');
+  requireRealDirectory(root, 'restored');
+  const realMain = realpathSync(main);
+  const realWorktrees = realpathSync(worktrees);
+  const realRoot = realpathSync(root);
+  if (realWorktrees !== join(realMain, '.worktrees') || realRoot !== join(realWorktrees, 'restored')) {
+    throw new HttpError(400, 'restore directory escapes the repository');
+  }
+  return realRoot;
+}
+
 /**
  * Recreates a removed checkout at the recorded HEAD. The destination is a new folder under the
  * repository's ignored `.worktrees/restored/` area, never the deleted path, and HEAD is detached so
@@ -748,7 +858,6 @@ export async function restoreWorktree(recordId: string, options: RestoreWorktree
   const store = resolveStore(normalized.store);
   const record = findCleanupRecord(recordId, hasExplicitStore ? store : undefined);
   if (record.status === 'failed') throw new HttpError(409, 'this record belongs to a failed removal');
-  if (!record.headSha) throw new HttpError(409, 'the cleanup record has no HEAD to restore');
 
   const checkout = await findCheckout(record.repoRoot).catch(() => null);
   if (!checkout) throw new HttpError(409, 'the repository no longer exists or has no commits');
@@ -758,23 +867,45 @@ export async function restoreWorktree(recordId: string, options: RestoreWorktree
     throw new HttpError(409, `HEAD ${record.headSha.slice(0, 12)} is no longer available in this repository`);
   }
 
-  if (record.restorePath && existsSync(record.restorePath)) {
-    const head = await registeredHead(main, record.restorePath);
-    if (head === record.headSha) return { record, path: record.restorePath, alreadyRestored: true };
+  // Reject symlinked parents before creating anything, then verify their real locations again.
+  requireRealDirectory(join(main, '.worktrees'), '.worktrees');
+  requireRealDirectory(join(main, '.worktrees', 'restored'), 'restored');
+  await ensureWorktreesDirIgnored(main);
+  mkdirSync(join(main, '.worktrees', 'restored'), { recursive: true });
+  const restoreRoot = verifyRestoreRoot(main);
+
+  if (record.restorePath) {
+    const previous = resolve(record.restorePath);
+    if (dirname(previous) !== restoreRoot) throw new HttpError(400, 'restore record path is outside the restore directory');
+    const previousStat = lstatIfExists(previous);
+    if (previousStat?.isSymbolicLink()) throw new HttpError(400, 'restore destination must not be a symbolic link');
+    if (previousStat?.isDirectory()) {
+      const head = await registeredHead(main, previous);
+      if (head === record.headSha) return { record, path: previous, alreadyRestored: true };
+    }
   }
 
-  const root = join(main, '.worktrees', 'restored');
-  await ensureWorktreesDirIgnored(main);
-  mkdirSync(root, { recursive: true });
-  const idPart = record.id.replace(/^wt_/, '').slice(0, 8) || 'restore';
-  const base = join(root, `${safeLeaf(record.path)}-${idPart}`);
+  const idPart = record.id.slice(3, 11);
+  const base = join(restoreRoot, `${safeLeaf(record.path)}-${idPart}`);
   let destination = base;
   let suffix = 2;
-  while (existsSync(destination)) destination = `${base}-${suffix++}`;
+  for (;;) {
+    const stat = lstatIfExists(destination);
+    // existsSync() misses dangling symlinks; lstat does not, and neither may be followed.
+    if (stat?.isSymbolicLink()) throw new HttpError(400, 'restore destination must not be a symbolic link');
+    if (!stat) break;
+    destination = `${base}-${suffix++}`;
+  }
 
   try {
+    verifyRestoreRoot(main);
+    if (realpathSync(dirname(destination)) !== restoreRoot) throw new HttpError(400, 'restore parent escapes the repository');
+    const raced = lstatIfExists(destination);
+    if (raced?.isSymbolicLink()) throw new HttpError(400, 'restore destination must not be a symbolic link');
+    if (raced) throw new HttpError(409, 'restore destination already exists');
     await git(main, ['worktree', 'add', '--detach', '--quiet', destination, record.headSha]);
   } catch (err) {
+    if (err instanceof HttpError) throw err;
     throw new HttpError(409, `could not restore worktree: ${err instanceof Error ? err.message : String(err)}`);
   }
 
