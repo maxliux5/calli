@@ -3,6 +3,7 @@ import type { AgentInfo, Api, AdvanceSettings, HandoverSettings, HandoverTarget,
 import { t } from '../i18n';
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { Popover } from './Popover';
+import { ResilienceSettings } from './ResilienceSettings';
 import { AgentPicker } from './Pickers';
 import { AgentMark, IconChevron, IconFork, IconGrip, IconMore } from './icons';
 
@@ -17,7 +18,7 @@ export function AutoHandoverNotice({ api, thread, agents, onOpenThread }: { api:
   const text = state.state === 'forking'
     ? t('auto.forking', label)
     : state.state === 'forked'
-      ? t('auto.forked', label)
+      ? (state.reason === 'transient' ? t('auto.forkedTransient', label) : t('auto.forked', label))
       : state.state === 'stopped'
         ? (label ? t('auto.targetGone', label) : t('auto.stopped'))
         : t('auto.failed');
@@ -132,6 +133,7 @@ export function HandoverSettingsDialog({ api, agents, onClose: _onClose }: { api
       <p className="auto-setting-hint">{t('auto.globalHint')}</p>
       <div className="auto-setting-line"><span>{t('auto.resume')}</span><button aria-label={t('auto.resume')} className="auto-toggle" role="switch" aria-checked={value.resume === true} onClick={() => setValue({ ...value, resume: value.resume !== true })}>{t(value.resume === true ? 'auto.on' : 'auto.off')}</button></div>
       <p className="auto-setting-hint">{t('auto.resumeHint')}</p>
+      <ResilienceSettings api={api} />
       {advance && <>
         <div className="auto-setting-line"><span>{t('auto.advance')}</span><button aria-label={t('auto.advance')} className="auto-toggle" role="switch" aria-checked={advance.enabled || superagent?.enabled === true} disabled={advanceBusy || superagent?.enabled === true} onClick={() => {
           setAdvanceBusy(true); setAdvanceError('');

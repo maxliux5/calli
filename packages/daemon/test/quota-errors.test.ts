@@ -82,10 +82,17 @@ test('a gateway tells its model pools apart by provider prefix', () => {
   const pools = claude.separateModelPools!.bind(claude);
   // zcode/... rides the Coding Plan; deepseek/..., relay/... and the bridges bill elsewhere.
   assert.equal(pools('zcode/GLM-5.3', 'deepseek/deepseek-flash'), true);
-  assert.equal(pools('zcode/GLM-5.3', 'relay/opensource/deepseek_v4_1_flash'), true);
+  assert.equal(pools('zcode/GLM-5.3', 'relay/provider-a/model-1'), true);
   assert.equal(pools('zcode/GLM-5.3', 'traex-bridge/GPT-6.1-Sol'), true);
-  // Two plan models share one pool; ids without a prefix say nothing about pools.
+  // A relay's second path segment names the upstream channel: independently routed/billed
+  // channels are separate pools, while models inside one channel share its capacity.
+  assert.equal(pools('relay/provider-a/model-1', 'relay/provider-b/model-2'), true);
+  assert.equal(pools('relay/provider-a/model-1', 'relay/provider-a/model-2'), false);
+  assert.equal(pools('relay/provider-a/model-1', 'relay/provider-a/nested/model-2'), false);
+  // Two-segment gateway ids keep their existing whole-prefix meaning.
   assert.equal(pools('zcode/GLM-5.3', 'zcode/GLM-5.3-Flash'), false);
+  assert.equal(pools('zcode/model-a', 'zcode/model-b'), false);
   assert.equal(pools('default', 'big'), false);
   assert.equal(pools('zcode/GLM-5.3', 'default'), false);
+  assert.equal(pools('relay/provider-a/model-1', 'default'), false);
 });

@@ -94,6 +94,7 @@ const { DatabaseSync } = await import('node:sqlite');
 let conversation = 'agy-conv-1', model = 'default', effort, mode = 'default';
 let fullAccess = false, pending, waiting = false;
 let stepIndex = 0;
+let transientThenAuthSeen = false;
 const out = obj => process.stdout.write(JSON.stringify(obj) + '\n');
 const update = u => out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: conversation, update: u } });
 const reply = (id, result) => out({ jsonrpc: '2.0', id, result });
@@ -276,6 +277,15 @@ function runTurn(text) {
       transientFail();
       return;
     }
+  }
+  if (body === 'transient-then-401') {
+    if (!transientThenAuthSeen) {
+      transientThenAuthSeen = true;
+      result({ status: 'ERROR', error: 'API error (attempt 2): UNAVAILABLE (code 503): No capacity available for model gemini-3.8-flash-high on the server' });
+    } else {
+      result({ status: 'ERROR', error: '401 Unauthorized: invalid credentials' });
+    }
+    return;
   }
   if ((body === 'quota-near' || body.startsWith('[协作消息') && body.endsWith('quota-near')) && process.env.FAKE_HANDOVER_QUOTA) writeFileSync(process.env.FAKE_HANDOVER_QUOTA, JSON.stringify({ 'Gemini Models': 95, 'Claude Models': 20 }));
   if (text.startsWith('请写一份交接摘要') && process.env.FAKE_HANDOVER_SUMMARY_FAIL) return result({ status: 'ERROR', error: 'summary failed' });

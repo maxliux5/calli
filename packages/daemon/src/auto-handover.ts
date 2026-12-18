@@ -18,7 +18,7 @@ export interface AutoHandoverView {
   override: boolean | null;
   state?: 'checking' | 'forking' | 'forked' | 'stopped' | 'failed';
   target?: HandoverTarget;
-  reason?: 'exhausted';
+  reason?: 'exhausted' | 'transient';
   /** New grouped lightweight fork created automatically when plan quota ran out. */
   forkedThreadId?: string;
   error?: string;
@@ -211,7 +211,11 @@ export class AutoHandover {
     const kind = agents.find(a => a.id === thread.agent)?.adapter;
     const listed = this.settings().orders[thread.agent];
     const order = listed ?? agents.filter(a => a.id !== thread.agent && a.adapter === kind).map(a => ({ agent: a.id }));
-    const model = await this.manager.handoverModel(thread.agent, thread.model);
+    const listedModel = await this.manager.handoverModel(thread.agent, thread.model);
+    // Keep a stored model id even when the live catalog temporarily omits it: pool prefixes are
+    // still valid evidence, and an explicit same-instance order must not be skipped just because
+    // the source id could not be refreshed from the gateway.
+    const model = listedModel ?? thread.model ?? undefined;
     const viaGateway = this.manager.handoverViaGateway(thread.agent);
     const out: HandoverTarget[] = [];
     for (const target of order) {
@@ -240,6 +244,77 @@ export class AutoHandover {
       break;
     }
     return out;
+  }
+
+  /** One transient-exhaustion fork per fork family per cooldown: a fallback can never loop. */
+  private failoverRoot(id: string): string {
+    let root = id;
+    const seen = new Set<string>();
+    for (;;) {
+      if (seen.has(root)) return root;
+      seen.add(root);
+      const parent = this.store.getThread(root)?.forkedFrom;
+      if (!parent) return root;
+      root = parent;
+    }
+  }
+
+  private recentTransientFailover(root: string): boolean {
+    const all = this.store.hubSetting<Record<string, string>>('resilience.failovers', {});
+    const cutoff = Date.now() - 3600_000;
+    let changed = false;
+    for (const [id, at] of Object.entries(all)) {
+      if (!Number.isFinite(Date.parse(at)) || Date.parse(at) < cutoff) { delete all[id]; changed = true; }
+    }
+    if (changed) this.store.saveHubSetting('resilience.failovers', all);
+    const at = Date.parse(all[root] ?? '');
+    return Number.isFinite(at) && at >= cutoff;
+  }
+
+  private markTransientFailover(root: string): void {
+    const all = this.store.hubSetting<Record<string, string>>('resilience.failovers', {});
+    all[root] = new Date().toISOString();
+    this.store.saveHubSetting('resilience.failovers', all);
+  }
+
+  /**
+   * Called after all transient retries on one turn are spent. Unlike plan exhaustion this does not
+   * require the global handover switch: the resilience panel's own failover switch authorizes it.
+   * Target lookup and the fork are both re-checked after awaits so a new message or cancel wins.
+   */
+  async failoverTransient(id: string, failedTurnId: string, cancelled?: () => boolean): Promise<boolean> {
+    if (this.closed || this.held(id) || cancelled?.()) return false;
+    const initialSettings = this.manager.resilience.settings();
+    if (!initialSettings.enabled || !initialSettings.failoverOnExhausted) return false;
+    const thread = this.store.getThread(id);
+    if (!thread || thread.archivedAt) return false;
+    if (this.manager.hasActiveTurn(id) || this.manager.isTurnStarting(id) || this.manager.threadView(id).waiting) return false;
+    if (this.store.listTurns(id).at(-1)?.turnId !== failedTurnId) return false;
+    const root = this.failoverRoot(id);
+    if (this.recentTransientFailover(root)) return false;
+    try {
+      const target = (await this.targets(id))[0];
+      // A settings change during the async quota/target probe wins even though the watch itself
+      // was already removed before failover started.
+      const latestSettings = this.manager.resilience.settings();
+      if (!latestSettings.enabled || !latestSettings.failoverOnExhausted
+        || !target || cancelled?.() || this.closed || this.held(id)) return false;
+      const current = this.store.getThread(id);
+      if (!current || current.archivedAt || this.manager.hasActiveTurn(id) || this.manager.isTurnStarting(id)
+        || this.manager.threadView(id).waiting || this.store.listTurns(id).at(-1)?.turnId !== failedTurnId) return false;
+      this.notices.set(id, { state: 'forking', target, reason: 'transient' });
+      this.manager.notifyHandover(id);
+      const fork = await this.manager.executeAutoFork(id, target, failedTurnId);
+      this.markTransientFailover(root);
+      this.notices.set(id, { state: 'forked', target, reason: 'transient', forkedThreadId: fork.id });
+      this.manager.recordTurnFailover(id, failedTurnId, target, fork.id);
+      return true;
+    } catch (error) {
+      this.notices.set(id, { state: 'failed', reason: 'transient', error: error instanceof Error ? error.message : String(error) });
+      return false;
+    } finally {
+      this.manager.notifyHandover(id);
+    }
   }
 
   async settled(id: string, turnId: string): Promise<SettledOutcome> {

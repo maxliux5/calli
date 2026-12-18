@@ -26,6 +26,8 @@ export type EventType =
   | 'turn.interrupted'
   /** The daemon resent the last failed turn by itself after a transient provider error. */
   | 'turn.retry'
+  /** Exhausted transient retries were continued by one automatic fallback fork. */
+  | 'turn.failover'
   | 'message.delta'
   /** Authoritative item text correcting its already-streamed tail. */
   | 'message.replace'

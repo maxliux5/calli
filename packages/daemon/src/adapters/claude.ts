@@ -358,7 +358,14 @@ export class ClaudeAcpAdapter extends AcpAdapter {
   }
 
   separateModelPools(from: string, to: string): boolean {
-    const pool = (id: string) => (id.includes('/') ? id.slice(0, id.indexOf('/')) : '');
+    // A gateway id is `<gateway>/<model>` at the top level, and `<gateway>/<channel>/<model>`
+    // when one gateway fronts several independently billed/routed upstreams. The second segment
+    // is the capacity pool there: relay/ark and relay/model_api must not look like one `relay` pool.
+    const pool = (id: string) => {
+      const parts = id.split('/').filter(Boolean);
+      if (parts.length >= 3) return parts.slice(0, 2).join('/');
+      return parts.length === 2 ? parts[0] : '';
+    };
     const a = pool(from), b = pool(to);
     return Boolean(a && b && a !== b);
   }

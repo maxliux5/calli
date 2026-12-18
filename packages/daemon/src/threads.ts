@@ -12,7 +12,7 @@ import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledO
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import { AutoRetry, type RetryView } from './auto-retry.js';
 import { AutoAdvance, type AdvanceState, type AdvanceView } from './auto-advance.js';
-import { transientError } from './proactive-advance.js';
+import { TurnResilience, isTransientTurnError } from './turn-resilience.js';
 import type { VoiceTransport } from './voice-sessions.js';
 import { VoiceConversation } from './voice-conversation.js';
 import { turnOutcome } from './lifecycle.js';
@@ -574,6 +574,7 @@ export class ThreadManager {
     this.autoCompact = new AutoCompactGovernor(store);
     this.autoHandover = new AutoHandover(store, this);
     this.quotaResume = new QuotaResume(store, this, this.autoHandover);
+    this.resilience = new TurnResilience(store, this);
     this.autoRetry = new AutoRetry(store, this);
     this.autoAdvance = new AutoAdvance(store, this);
     this.projectLessons = new ProjectLessons(store, this);
@@ -582,6 +583,7 @@ export class ThreadManager {
     for (const [id, adapter] of adapters) adapter.onQuotaObserved = quota => this.observeQuota(id, quota);
     this.startQuotaWatch();
     this.quotaResume.start();
+    this.resilience.start();
     this.autoRetry.start();
     this.autoAdvance.start();
     this.topicSupervision.start();
@@ -599,6 +601,9 @@ export class ThreadManager {
 
   /** Resends turns that died of transient provider errors. Owned here so the HTTP layer can reach it. */
   readonly autoRetry: AutoRetry;
+
+  /** Persistent retry/failover settings and the stalled-turn sweep. */
+  readonly resilience: TurnResilience;
 
   /** Moves threads on by themselves after an `等外部` or `进行中` report. Owned here so the HTTP layer can reach it. */
   readonly autoAdvance: AutoAdvance;
@@ -631,6 +636,45 @@ export class ThreadManager {
     if (enabled !== false) throw new HttpError(400, 'arming the automatic retry is not manual');
     this.autoRetry.drop(id);
     return this.threadView(id);
+  }
+
+  /** Whether this thread has an executing turn or a native turn still owned by the hub. */
+  hasActiveTurn(id: string): boolean {
+    return this.running.has(id) || (this.nativeTurns.get(id)?.size ?? 0) > 0;
+  }
+
+  /** A send is between validation and claiming the running map; never retry or repair into it. */
+  isTurnStarting(id: string): boolean { return this.startingTurns.has(id); }
+
+  /** Audit marker on the source thread when its exhausted retries become one fallback fork. */
+  recordTurnFailover(id: string, failedTurnId: string, target: HandoverTarget, forkedThreadId: string): void {
+    this.emitThreadEvent(id, null, 'turn.failover', { failedTurnId, target, forkedThreadId });
+  }
+
+  /**
+   * Repair a thread whose stored status says running although no execution exists. A still-live
+   * run, a pending approval/question and a send in setup all return false untouched.
+   */
+  async repairStalledTurn(id: string): Promise<boolean> {
+    const thread = this.store.getThread(id);
+    if (!thread || thread.archivedAt || thread.status !== 'running' || this.hasActiveTurn(id) || this.isTurnStarting(id)) return false;
+    if (this.threadView(id).waiting) return false;
+    const last = this.store.listTurns(id).at(-1);
+    const events = last ? this.store.listTurnEvents(id, last.turnId) : [];
+    const start = events.find(e => e.type === 'turn.started');
+    const ended = events.find(e => e.type === 'turn.done' || e.type === 'turn.error');
+    if (start && !ended && last) {
+      this.emitThreadEvent(id, last.turnId, 'turn.error', {
+        message: 'The turn stopped because no active agent process remained.',
+        code: 'stalled_turn',
+      });
+    }
+    const status = (Boolean(start) && !ended || ended?.type === 'turn.error') ? 'error' : 'idle';
+    this.autoRetry.drop(id);
+    this.autoHandover.cancel(id);
+    this.store.updateThread(id, { status, unread: status === 'error' ? true : thread.unread }, { touch: true });
+    this.emitThreadEvent(id, null, 'thread.updated', {});
+    return true;
   }
 
   /** The auto-advance watch's own message: a wakeup asking after a wait, or a plain 「继续」. */
@@ -2685,7 +2729,10 @@ export class ThreadManager {
         throw new HttpError(409, 'stop the running turn before archiving this thread');
       }
       // Archiving stops the agent process. The record and the agent's session stay, so it can come back.
-      if (updates.archived) await this.dropSession(id, 'archived');
+      if (updates.archived) {
+        this.autoRetry.drop(id);
+        await this.dropSession(id, 'archived');
+      }
       patch.archivedAt = updates.archived ? (thread.archivedAt ?? new Date().toISOString()) : null;
     }
     if (updates.unread !== undefined) {
@@ -3642,6 +3689,9 @@ export class ThreadManager {
     beforeStart?: (turnId: string) => void,
     personalControl?: { assistantSay: string; authorize?: () => void },
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
+    // Any new send or internal continuation takes precedence over a pending transient retry.
+    // Only the retry's own resend carries its source and keeps the chain alive.
+    if (typeof delivery?.source?.retry !== 'string') this.autoRetry.drop(threadId);
     // Record receipt before the per-thread setup chain. A human message queued behind a running
     // turn resets the idle clock now; the unattended turns it waits behind do not.
     if (!fromQueue && isHumanTurnInput(input, delivery)) {
@@ -4216,6 +4266,9 @@ export class ThreadManager {
    */
   async cancelTurn(threadId: string, opts: { keepQueue?: boolean; authorize?: () => void } = {}): Promise<{ dropped: string[]; mentions?: unknown[] }> {
     this.getThread(threadId);
+    // Stopping or cancelling a thread also revokes a retry waiting in its backoff. During shutdown
+    // the durable watches are intentionally left for the next daemon start.
+    if (!this.stopping) this.autoRetry.drop(threadId);
     if (!opts.keepQueue) await this.coordination?.beforeStop(threadId);
     opts.authorize?.();
     const mentions = opts.keepQueue ? [] : (this.queues.get(threadId) ?? []).flatMap(q => q.mentions ?? []);
@@ -4287,6 +4340,7 @@ export class ThreadManager {
     this.autoHandover.close();
     if (this.quotaWatch) clearInterval(this.quotaWatch);
     this.quotaResume.dispose();
+    this.resilience.dispose();
     this.autoRetry.dispose();
     this.autoAdvance.dispose();
     this.topicSupervision.dispose();
@@ -4504,15 +4558,26 @@ export class ThreadManager {
         // The turn died of plan exhaustion and the handover did not move the work away: a spot
         // where the resume watch belongs (armed here when the global setting is on, by the
         // exhausted turn's card otherwise).
-        const failed = this.store.listTurnEvents(thread.id, turnId).find(e => e.type === 'turn.error');
+        const failedEvents = this.store.listTurnEvents(thread.id, turnId);
+        const failed = failedEvents.find(e => e.type === 'turn.error');
+        const retrySource = start?.data.coordination as { retry?: unknown } | undefined;
         if (failed?.data.code === 'plan_exhausted' && settled !== 'moved'
           && !this.running.has(thread.id) && !this.threadView(thread.id).waiting) this.quotaResume.parked(thread.id);
-        // A transient failure instead — the server out of capacity, a dropped connection: the hub
-        // retries the ask itself, visibly and a few times, before leaving the thread to the person.
-        // Coded failures (quota, permission, interruption) take their own paths above and elsewhere.
-        if (failed && !failed.data.code && settled !== 'moved' && !this.running.has(thread.id) && !this.threadView(thread.id).waiting
+        // A transient failure instead — rate limit, no capacity, a dropped connection: with the
+        // resilience switch on the hub retries the ask itself, then may fail over once. Auth,
+        // context overflow, plan exhaustion and user interruption are hard exits, not retries.
+        const failureCode = typeof failed?.data.code === 'string' ? failed.data.code : null;
+        const retryRearmed = Boolean(failed && this.resilience.settings().enabled && settled !== 'moved'
+          && !this.running.has(thread.id) && !this.threadView(thread.id).waiting
           && start && !start.data.handover && !start.data.control && !start.data.imported && !start.data.fromTerminal
-          && transientError(null, String(failed.data.message ?? ''))) this.autoRetry.parked(thread.id, turnId);
+          && isTransientTurnError(failureCode, String(failed.data.message ?? '')));
+        if (retryRearmed) this.autoRetry.parked(thread.id, turnId);
+        else if (!this.stopping && typeof retrySource?.retry === 'string') {
+          // The resend succeeded or turned into a hard failure: do not leave the previous watch
+          // advertising another retry until the next periodic sweep. A transient failure that
+          // just rearmed/exhausted the chain keeps its watch/failover path untouched.
+          this.autoRetry.drop(thread.id);
+        }
         // The agent said where the work stands: with auto-advance on, an external wait or unfinished
         // work arms the hub to nudge the thread on by itself (it re-checks all facts itself).
         this.autoAdvance.settled(thread.id, turnId);

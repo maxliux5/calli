@@ -36,6 +36,7 @@ test('all provider failures use quiet expandable notices in the assistant and th
     const { threadId } = await request('/api/personal/say', 'POST', { text: '整理今天的待办' });
     await wait(async () => (await request(`/api/threads/${threadId}`)).status === 'idle');
     await request('/api/handover-settings', 'PUT', { enabled: false, resume: false, threshold: 90, orders: {} });
+    await request('/api/settings/resilience', 'PUT', { enabled: true, maxRetries: 3, baseDelaySeconds: 10, failoverOnExhausted: false });
     // The fake provider returns real errors through the adapter and daemon, with no live database writes.
     for (const [index, sample] of samples.entries()) {
       await request(`/api/threads/${threadId}/turns`, 'POST', {

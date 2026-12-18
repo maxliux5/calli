@@ -241,6 +241,13 @@ export interface CoordinationMessage {
 }
 export interface HandoverTarget { agent: string; model?: string }
 export interface HandoverSettings { enabled: boolean; threshold: number; orders: Record<string, HandoverTarget[]>; resume?: boolean }
+/** Bounded retries for 429/capacity/disconnect failures, plus one optional fallback fork. */
+export interface ResilienceSettings {
+  enabled: boolean;
+  maxRetries: 1 | 2 | 3;
+  baseDelaySeconds: 10 | 15 | 30 | 60;
+  failoverOnExhausted: boolean;
+}
 /** A watch waiting for the thread's agent quota to reset; the daemon then resends the failed turn. */
 export interface ResumeView { origin: 'user' | 'global'; resetsAt: string | null; nextCheckAt: string; lastError?: string }
 /** A transient failure the daemon is retrying by itself (`turn.retry` marks each attempt). */
@@ -325,7 +332,7 @@ export interface SupervisorAttribution {
 export interface AutoHandoverView {
   enabled: boolean; source: 'thread' | 'collaboration' | 'global'; override: boolean | null;
   state?: 'checking' | 'forking' | 'forked' | 'preparing' | 'countdown' | 'stopped' | 'failed';
-  target?: HandoverTarget; deadline?: string; reason?: 'near' | 'exhausted'; forkedThreadId?: string; error?: string;
+  target?: HandoverTarget; deadline?: string; reason?: 'near' | 'exhausted' | 'transient'; forkedThreadId?: string; error?: string;
   /** Present when this thread waits for its quota to come back; absent on older daemons. */
   resume?: ResumeView | null;
 }
@@ -2176,6 +2183,8 @@ export class Api {
 
   handoverSettings(): Promise<HandoverSettings> { return this.request('GET', '/api/handover-settings'); }
   saveHandoverSettings(value: HandoverSettings): Promise<HandoverSettings> { return this.request('PUT', '/api/handover-settings', value); }
+  resilienceSettings(): Promise<ResilienceSettings> { return this.request('GET', '/api/settings/resilience'); }
+  saveResilienceSettings(value: ResilienceSettings): Promise<ResilienceSettings> { return this.request('PUT', '/api/settings/resilience', value); }
   autoHandover(id: string): Promise<AutoHandoverView & { targets: HandoverTarget[] }> { return this.request('GET', `/api/threads/${id}/auto-handover`); }
   /** The thread's native goal, for the goal card above the input. */
   threadGoal(id: string): Promise<{ goal: GoalView | null }> { return this.request('GET', `/api/threads/${id}/goal`); }

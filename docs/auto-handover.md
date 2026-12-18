@@ -99,7 +99,7 @@ Claude/Codex 原有匹配保留。不把普通 429、磁盘 quota exceeded 或�
 
 ## 网关的模型池
 
-claude 走网关时，模型 id 带 provider 前缀：`zcode/GLM-5.3` 与 `zcode/GLM-5.3-Flash` 共用 Coding Plan 套餐窗口，`deepseek/deepseek-flash`、`relay/…`、`traex-bridge/…` 分别计费。`ClaudeAcpAdapter.separateModelPools(from, to)` 据此回答两个模型是否独立池；配额窗口没有模型归属时，这是同实例换模型的唯一证据。
+claude 走网关时，模型 id 带 provider 前缀：`zcode/GLM-5.3` 与 `zcode/GLM-5.3-Flash` 共用 Coding Plan 套餐窗口，`deepseek/deepseek-flash`、`relay/…`、`traex-bridge/…` 分别计费。`relay/<channel>/<model>` 这类三段 id 以 `relay/<channel>` 为池键，因此 `relay/ark/…` 与 `relay/model_api/…` 是两个独立池，同一 channel 内的不同模型仍共享容量。`ClaudeAcpAdapter.separateModelPools(from, to)` 据此回答两个模型是否独立池；配额窗口没有模型归属时，这是同实例换模型的唯一证据。
 
 - **选目标**：同实例目标要么窗口点名两个模型（原有规则），要么适配器说两者独立池；后者不受套餐窗口已用百分比阻挡（套餐耗尽不代表独立计费的 provider 也耗尽）。
 - **拉黑精确到池**：套餐耗尽后只拉黑出事的模型（`handover.blocks` 带 model），不连坐整个实例。摘掉整个实例会让换池的目标下一轮也进不来——这正是「GLM 超限后原地切 deepseek」此前不可用的第二处原因。

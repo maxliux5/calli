@@ -11,6 +11,7 @@ import { AttachmentStore } from '../src/attachments.js';
 import { Workdirs } from '../src/workdirs.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { TraexAcpAdapter } from '../src/adapters/traex.js';
+import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import type { AgentAdapter, PlanQuota } from '../src/adapters/types.js';
 import { CoordinationManager } from '../src/coordination.js';
 import { createHttpServer } from '../src/http.js';
@@ -290,6 +291,37 @@ test('a gateway adapter isolates failed model pools and auto-forks to a separate
     const blocks = h.store.hubSetting<Array<{ agent: string; model?: string }>>('handover.blocks', []);
     assert.ok(blocks.some(b => b.model === 'zcode/GLM-5.3'), 'the failed pool is what got blocked');
     assert.ok(!blocks.some(b => b.model === undefined), 'the whole instance is not blocked');
+  } finally { await h.close(); }
+});
+
+test('explicit same-instance targets distinguish relay sub-channels without external quota windows', async () => {
+  const h = await setup();
+  try {
+    const claude = new ClaudeAcpAdapter(['nonexistent-acp-for-pool-test']);
+    const separate = claude.separateModelPools!.bind(claude);
+    h.adapters.get('agy')!.models = async () => [
+      { id: 'relay/provider-a/model-1', label: 'provider-a model-1' },
+      { id: 'relay/provider-a/model-2', label: 'provider-a model-2' },
+      { id: 'relay/provider-b/model-1', label: 'provider-b model-1' },
+    ];
+    h.adapters.get('agy')!.separateModelPools = (from, to) => separate(from, to);
+    await h.manager.updateThread(h.thread.id, { model: 'relay/provider-a/model-1' });
+    // An empty quota document has no model-scoped windows at all. An explicit order must still
+    // be enough evidence when the adapter can tell the pools apart by their ids.
+    writeFileSync(join(h.dir, 'agy.json'), '{}');
+
+    h.manager.autoHandover.configure({
+      enabled: false, threshold: 90,
+      orders: { agy: [{ agent: 'agy', model: 'relay/provider-a/model-2' }] },
+    });
+    assert.deepEqual(await h.manager.autoHandover.targets(h.thread.id), [], 'same sub-channel shares capacity');
+
+    h.manager.autoHandover.configure({
+      enabled: false, threshold: 90,
+      orders: { agy: [{ agent: 'agy', model: 'relay/provider-b/model-1' }] },
+    });
+    assert.deepEqual(await h.manager.autoHandover.targets(h.thread.id),
+      [{ agent: 'agy', model: 'relay/provider-b/model-1' }]);
   } finally { await h.close(); }
 });
 

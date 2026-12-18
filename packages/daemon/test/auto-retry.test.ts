@@ -26,6 +26,7 @@ async function setup(opts: { once?: boolean } = {}) {
   adapters.set('agy', new AgyAdapter([process.execPath, join(fixtures, 'fake-agy.mjs')],
     opts.once ? { FAKE_TRANSIENT_ONCE: join(dir, 'transient-once') } : {}));
   const manager = new ThreadManager(store, adapters, [dir], new AttachmentStore(dir), () => [{ id: 'agy', adapter: 'agy' }]);
+  manager.resilience.configure({ enabled: true, maxRetries: 3, baseDelaySeconds: 10, failoverOnExhausted: false });
   Object.defineProperty(manager.autoRetry, 'backoffMs', { value: [10, 10, 10] });
   const server = createHttpServer({ manager, token: 'test-token', webDir: null, version: 'test' });
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
@@ -68,10 +69,30 @@ test('a transient failure is retried by the daemon and the thread goes on', asyn
     const answer = h.store.listTurnEvents(h.thread.id, turns[1].turnId).filter(e => e.type === 'message.delta').map(e => e.data.text).join('');
     assert.match(answer, /echo:no-capacity/);
     assert.equal(h.manager.threadView(h.thread.id).status, 'idle');
+    assert.equal(h.manager.autoRetryView(h.thread.id), null, 'success clears the retry budget immediately');
     // The watch retires on the next pass, as the daemon's interval would: the last turn no
     // longer fails, so there is nothing left to retry.
     await h.manager.autoRetry.check();
     assert.equal(h.manager.autoRetryView(h.thread.id), null, 'the watch retires with the thread back on its feet');
+  } finally { await h.close(); }
+});
+
+test('a retry that fails with a hard 401 clears the old watch at once', async () => {
+  const h = await setup();
+  try {
+    // This test drives every sweep explicitly; the background interval must not mask a linger.
+    const retry = h.manager.autoRetry as unknown as { timer: ReturnType<typeof setInterval> | null };
+    if (retry.timer) clearInterval(retry.timer);
+    retry.timer = null;
+    await h.manager.startTurn(h.thread.id, { text: 'transient-then-401' });
+    await h.idle();
+    await h.armed();
+    await h.resend();
+    await h.idle();
+    await wait(() => h.manager.autoRetryView(h.thread.id) === null, 1500);
+    assert.match(h.store.lastTurnFailure(h.thread.id)!.message, /401 Unauthorized/);
+    await h.manager.autoRetry.check();
+    assert.equal(h.store.listTurns(h.thread.id).length, 2, 'no third attempt after the hard error');
   } finally { await h.close(); }
 });
 

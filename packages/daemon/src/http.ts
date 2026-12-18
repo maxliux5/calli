@@ -767,6 +767,12 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'PUT') return sendJson(res, 200, manager.autoHandover.configure(await readJson(req)));
     }
 
+    // GET/PUT /api/settings/resilience: bounded transient retries and fallback-on-exhaustion.
+    if (parts.join('/') === 'api/settings/resilience') {
+      if (method === 'GET') return sendJson(res, 200, manager.resilience.settings());
+      if (method === 'PUT') return sendJson(res, 200, manager.resilience.configure(await readJson(req)));
+    }
+
     // Auto-advance: the hub moving threads on by themselves after an `等外部` or `进行中` report.
     if (parts[0] === 'api' && parts[1] === 'advance' && parts[2] === 'settings' && !parts[3]) {
       if (method === 'GET') return sendJson(res, 200, manager.autoAdvance.settings());

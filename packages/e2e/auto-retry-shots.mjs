@@ -29,6 +29,7 @@ const daemon = await startDaemon(
 
 const browser = await launchBrowser();
 try {
+  await request(daemon, '/api/settings/resilience', 'PUT', { enabled: true, maxRetries: 3, baseDelaySeconds: 10, failoverOnExhausted: false });
   const thread = await request(daemon, '/api/threads', 'POST', { agent: 'agy', cwd: daemon.workdir, title: '容量不足自动重试' });
   await request(daemon, `/api/threads/${thread.id}/turns`, 'POST', { text: 'no-capacity' });
   await wait(async () => (await request(daemon, `/api/threads/${thread.id}`)).autoRetry !== undefined
