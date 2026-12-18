@@ -418,6 +418,18 @@ export function resolveReviewPermission(input: {
 }
 
 /**
+ * Broad CLI family used to avoid reviewing code with the same agent family that wrote it.
+ * Instance ids commonly carry a suffix (`claude-magpie`, `agy2`, `codex-work`); the configured
+ * adapter is stronger evidence when the id itself is arbitrary.
+ */
+export function agentFamily(id: string, adapter?: string | null): string {
+  const provider = adapter?.trim().toLowerCase();
+  if (provider) return provider;
+  const match = /^[a-z]+/i.exec(id.trim());
+  return (match?.[0] ?? id.trim()).toLowerCase();
+}
+
+/**
  * Topic main-chat supervision: gives any conversation with fork/handoff branches Persona-like
  * inspection, safe auto-answering, quiet nudging/interrupting, event-driven watching, and
  * recurring wakeups — strictly scoped to its own topic fork family.
@@ -1314,6 +1326,7 @@ export class TopicSupervision {
   private async selectCheckerAgent(
     owner: string,
     ownerThread: ThreadRecord,
+    target: ThreadRecord,
     input: Record<string, unknown>,
     options: { strictReadOnly?: boolean } = {},
   ): Promise<{
@@ -1379,10 +1392,30 @@ export class TopicSupervision {
       })();
     }
     const selectable = preferred.length ? preferred : agents;
+    const targetInfo = agents.find((candidate) => candidate.id === target.agent);
+    const targetFamily = agentFamily(target.agent, targetInfo?.adapter);
+    const familyOf = (candidate: AgentInfo) => agentFamily(candidate.id, candidate.adapter);
+    const hetero = selectable.filter((candidate) =>
+      candidate.id !== target.agent && familyOf(candidate) !== targetFamily);
+    const ownerCandidate = selectable.find((candidate) => candidate.id === ownerThread.agent) ?? null;
+    const policyCandidate = policy
+      ? selectable.find((candidate) => candidate.id === policy.choice.agent) ?? null
+      : null;
+
     let agent = requestedAgent;
-    if (!agent && policy && selectable.some((candidate) => candidate.id === policy.choice.agent)) agent = policy.choice.agent;
-    if (!agent && selectable.some((candidate) => candidate.id === ownerThread.agent)) agent = ownerThread.agent;
-    if (!agent) agent = selectable[0]?.id ?? null;
+    if (!agent && ownerCandidate && hetero.includes(ownerCandidate)) agent = ownerCandidate.id;
+    if (!agent) {
+      // Prefer any other family over the saved coding default, which usually belongs to the
+      // branch being reviewed. The policy candidate is still acceptable when it is the only
+      // heterogeneous choice.
+      const alternatives = hetero.filter((candidate) => candidate.id !== ownerCandidate?.id);
+      const nonPolicy = alternatives.filter((candidate) => candidate.id !== policy?.choice.agent);
+      agent = (nonPolicy[0] ?? alternatives[0])?.id ?? null;
+    }
+    if (!agent) {
+      // One family only: keep the review working instead of failing or demanding --agent.
+      agent = ownerCandidate?.id ?? policyCandidate?.id ?? selectable[0]?.id ?? null;
+    }
     if (!agent) throw new HttpError(400, 'no available agent to run the read-only check; specify --agent');
     const agentInfo = agents.find((candidate) => candidate.id === agent)!;
     const permission = resolveReviewPermission({
@@ -1392,6 +1425,9 @@ export class TopicSupervision {
       allowFallback,
     });
     const choice = policy?.choice.agent === agent ? policy.choice : null;
+    // Never apply the coding agent's saved model/effort to a different checker. Without explicit
+    // values, spawn() applies the checker's own draft preferences; for the owner agent the
+    // same-agent fork path also inherits the owner thread's current model/effort.
     const model = requestedModel ?? choice?.model ?? undefined;
     const effort = requestedEffort ?? (requestedModel === undefined ? choice?.effort ?? undefined : undefined);
     return { agent, permission, model, effort };
@@ -1421,7 +1457,7 @@ export class TopicSupervision {
     const snapshot = await collectGitReviewSnapshot(target.cwd, { mainDir: target.worktree?.of ?? null });
     const uiRequired = reviewNeedsUiChecks(snapshot);
 
-    const { agent, permission, model, effort } = await this.selectCheckerAgent(owner, ownerThread, input);
+    const { agent, permission, model, effort } = await this.selectCheckerAgent(owner, ownerThread, target, input);
 
     const prompt = buildReviewPrompt({
       targetId,
@@ -2120,7 +2156,7 @@ export class TopicSupervision {
     }
 
     const first = this.firstTaskForReview(target);
-    const { agent, permission, model, effort } = await this.selectCheckerAgent(owner, ownerThread, input, { strictReadOnly: true });
+    const { agent, permission, model, effort } = await this.selectCheckerAgent(owner, ownerThread, target, input, { strictReadOnly: true });
     const snapshot = await collectGitReviewSnapshot(target.cwd, { mainDir: target.worktree?.of ?? null });
     const finished = this.latestFinishedAnswer(targetId);
     const thinResult = finished ? parseThinResult(finished.answer) : null;
