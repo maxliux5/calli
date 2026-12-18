@@ -1279,6 +1279,8 @@ export function createHttpServer(deps: HttpDeps): Server {
             scratch: body.scratch === true,
             ...(typeof body.besideThread === 'string' ? { besideThread: body.besideThread } : {}),
             ...(typeof body.forkGroup === 'string' && body.forkGroup ? { forkGroup: body.forkGroup } : {}),
+            ...(body.forkGroup === null ? { forkGroup: null } : {}),
+            ...(body.researchTrigger !== undefined ? { researchTrigger: body.researchTrigger } : {}),
             ...(body.forkKind === 'fork' || body.forkKind === 'handoff' || body.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
             ...(body.supervised === true ? { supervised: true } : {}),
           }),

@@ -65,6 +65,7 @@ import { ProjectLessons } from './project-lessons.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
 import { urgencyOf } from './store.js';
+import { parseResearchTrigger, type ResearchTrigger } from './research-trigger.js';
 import { todoStages } from './todo-stage.js';
 import { batchShape, mergeBatches, type TurnBatch } from './turn-batch.js';
 import { buildTrace, type TurnTrace } from './trace.js';
@@ -3568,6 +3569,8 @@ export class ThreadManager {
     scratchCategory?: ScratchCategory;
     /** The scheduled task that starts this thread, if any: shown as its badge. */
     schedule?: { id: string; name: string } | null;
+    /** Lark research grouping metadata. Invalid input is rejected by the same rule as the HTTP route. */
+    researchTrigger?: unknown;
     /** A fresh conversation where this thread works: its exact directory, sharing its worktree. */
     besideThread?: string;
     /** Inherited lineage, grouped fork family, kind & tag (e.g. side-chat asks or assistant switches). */
@@ -3579,6 +3582,9 @@ export class ThreadManager {
   }, inheritedWorktree?: ThreadWorktree | null, handover?: ThreadRecord['handover']): Promise<ThreadView> {
     const adapter = this.adapters.get(input.agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${input.agent}`);
+    let researchTrigger: ResearchTrigger | null = null;
+    try { researchTrigger = parseResearchTrigger(input.researchTrigger) ?? null; }
+    catch (error) { throw new HttpError(400, error instanceof Error ? error.message : 'invalid researchTrigger'); }
     if (input.besideThread !== undefined) {
       if (input.worktree || input.scratch) throw new HttpError(400, 'besideThread starts where that thread works, not in a new worktree or scratch folder');
       const beside = this.getThread(input.besideThread);
@@ -3666,6 +3672,7 @@ export class ThreadManager {
         forkTag: input.forkTag ?? null,
         supervised: Boolean(input.supervised === true && resolvedForkGroup),
         schedule: input.schedule ?? null,
+        researchTrigger,
         ...(input.sectionId ? { sectionId: input.sectionId } : {}),
         ...(added ? { worktree: { root: added.tree.root, branch: added.tree.branch, of: cwd } } : inheritedWorktree ? { worktree: inheritedWorktree } : {}),
       });

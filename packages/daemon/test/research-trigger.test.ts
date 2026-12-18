@@ -1,0 +1,92 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Store } from '../src/store.js';
+import { parseResearchTrigger } from '../src/research-trigger.js';
+
+const rootOf = () => mkdtempSync(join(tmpdir(), 'calli-research-trigger-'));
+
+function create(store: Store, id: string, title: string, extra: Record<string, unknown> = {}) {
+  return store.createThread({
+    id,
+    cwd: '/project',
+    agent: 'test',
+    title,
+    permissionMode: 'auto_edit',
+    model: null,
+    effort: null,
+    ...extra,
+  });
+}
+
+test('researchTrigger validates and persists as JSON without assigning a fork group', () => {
+  assert.deepEqual(parseResearchTrigger({ phrase: '  严肃学习  ', kind: 'self_trigger', ignored: true }), { phrase: '严肃学习', kind: 'self_trigger' });
+  assert.deepEqual(parseResearchTrigger(null), null);
+  assert.equal(parseResearchTrigger(undefined), undefined);
+  assert.throws(() => parseResearchTrigger({ phrase: '' }), /1\.\.40/);
+  assert.throws(() => parseResearchTrigger({ phrase: 'x'.repeat(41) }), /1\.\.40/);
+  assert.throws(() => parseResearchTrigger({ phrase: '我看看\n第二行' }), /1\.\.40/);
+  assert.throws(() => parseResearchTrigger({ phrase: '我看看', kind: 'other' }), /kind/);
+
+  const root = rootOf();
+  const store = new Store(root);
+  try {
+    create(store, 'research', '[调研] 某个问题', { researchTrigger: { phrase: '严肃学习', kind: 'self_trigger' } });
+    const thread = store.getThread('research')!;
+    assert.deepEqual(thread.researchTrigger, { phrase: '严肃学习', kind: 'self_trigger' });
+    assert.equal(thread.forkGroup, null);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('startup backfill reads only the first turn start of a bounded active research candidate', () => {
+  const root = rootOf();
+  let store = new Store(root);
+  try {
+    create(store, 'attached', '[调研] 某文章');
+    store.appendEvent('attached', 'turn-1', 'turn.started', {
+      displayText: '严肃学习',
+      text: 'long hidden research prompt',
+      attachedContext: [{ kind: 'lark_research', text: 'source' }],
+    });
+    store.appendEvent('attached', 'turn-2', 'turn.started', { displayText: '第二次' });
+
+    create(store, 'origin', '[调研] 我看看');
+    store.appendEvent('origin', 'turn-1', 'turn.started', { displayText: '我看看', origin: { kind: 'lark' } });
+
+    create(store, 'not-lark', '[调研] 普通会话');
+    store.appendEvent('not-lark', 'turn-1', 'turn.started', { displayText: '普通问题', origin: { kind: 'terminal' } });
+
+    create(store, 'too-long', '[调研] 长触发词');
+    store.appendEvent('too-long', 'turn-1', 'turn.started', { displayText: '长'.repeat(41), origin: { kind: 'lark' } });
+
+    create(store, 'multiline', '[调研] 多行触发词');
+    store.appendEvent('multiline', 'turn-1', 'turn.started', { displayText: '我看看\n第二行', origin: { kind: 'lark' } });
+
+    create(store, 'archived', '[调研] 已归档');
+    store.appendEvent('archived', 'turn-1', 'turn.started', { displayText: '我看看', origin: { kind: 'lark' } });
+    store.updateThread('archived', { archivedAt: '2026-12-01T00:00:00.000Z' });
+
+    store.close();
+    // Reopening runs the same bounded startup backfill used by the real daemon.
+    store = new Store(root);
+
+    assert.deepEqual(store.getThread('attached')!.researchTrigger, { phrase: '严肃学习' });
+    assert.deepEqual(store.getThread('origin')!.researchTrigger, { phrase: '我看看' });
+    assert.equal(store.getThread('attached')!.forkGroup, null);
+    assert.equal(store.getThread('not-lark')!.researchTrigger, null);
+    assert.equal(store.getThread('too-long')!.researchTrigger, null);
+    assert.equal(store.getThread('multiline')!.researchTrigger, null);
+    assert.equal(store.getThread('archived')!.researchTrigger, null);
+    // A second startup does not rewrite the value or add a kind that history cannot prove.
+    assert.equal(store.backfillResearchTriggers(), 0);
+    assert.deepEqual(store.getThread('attached')!.researchTrigger, { phrase: '严肃学习' });
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -19,6 +19,7 @@ import { MessageEdits } from './message-edits.js';
 import { ToolHistory } from './tool-history.js';
 import type { MeetingReference, SignalMaterial, SignalMaterialRead } from './channels/lark-material.js';
 import type { ConfirmedReplyRecord } from './lark/confirmed-reply.js';
+import { researchPhrase, type ResearchTrigger } from './research-trigger.js';
 
 /** Storage cap for one tool snapshot's output; see docs/tool-output-storage-design.md. */
 // The hub keeps a preview of a tool's output, not the output: the agent's own session file is the
@@ -92,6 +93,8 @@ export interface ThreadRecord {
   preview: string | null;
   /** The schedule that started this thread, if any: what ran it, for the sidebar's badge. */
   schedule: { id: string; name: string } | null;
+  /** The Lark phrase that started this research thread, used to fold repeated triggers. */
+  researchTrigger: ResearchTrigger | null;
   /** When the person marked the thread done. Cleared when they send it new work. */
   doneAt: string | null;
   /** The agent's `[进度]` line from its last turn that was asked for one. */
@@ -486,6 +489,7 @@ interface ThreadRow {
   external_at: string | null;
   preview: string | null;
   schedule: string | null;
+  research_trigger: string | null;
   done_at: string | null;
   report: string | null;
   writing: string | null;
@@ -530,6 +534,7 @@ const toThread = (r: ThreadRow): ThreadRecord => ({
   externalAt: r.external_at,
   preview: r.preview,
   schedule: r.schedule ? (JSON.parse(r.schedule) as ThreadRecord['schedule']) : null,
+  researchTrigger: r.research_trigger ? (JSON.parse(r.research_trigger) as ResearchTrigger) : null,
   doneAt: r.done_at ?? null,
   report: r.report ? (JSON.parse(r.report) as ProgressReport) : null,
   writing: r.writing ? (JSON.parse(r.writing) as WritingState) : null,
@@ -783,6 +788,8 @@ export class Store {
     if (!cols.some(c => c.name === 'speed')) this.db.exec('ALTER TABLE threads ADD COLUMN speed TEXT');
     // Migration: the schedule a thread was started by, if any, as JSON { id, name }.
     if (!cols.some((c) => c.name === 'schedule')) this.db.exec('ALTER TABLE threads ADD COLUMN schedule TEXT');
+    // Migration: the Lark trigger phrase that started a research thread, as JSON { phrase, kind }.
+    if (!cols.some((c) => c.name === 'research_trigger')) this.db.exec('ALTER TABLE threads ADD COLUMN research_trigger TEXT');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sections (
         id TEXT PRIMARY KEY,
@@ -922,6 +929,38 @@ export class Store {
     this.toolHistory = new ToolHistory(this.db);
     this.toolJobs = new ToolJobs(this.db);
     this.messageEdits = new MessageEdits(this.db, this.toolHistory);
+    this.backfillResearchTriggers();
+  }
+
+  /**
+   * Fill the sidebar grouping key for old Lark research threads. Only a small set of active
+   * candidates is considered, and each is read through the partial turn-start index; this must
+   * stay a bounded startup task rather than a scan of the events table.
+   */
+  backfillResearchTriggers(limit = 200): number {
+    const candidates = this.db.prepare(`SELECT id FROM threads
+      WHERE archived_at IS NULL AND research_trigger IS NULL AND title LIKE '[调研] %'
+      LIMIT ?`).all(limit) as Array<{ id: string }>;
+    const firstStart = this.db.prepare(`SELECT data FROM events INDEXED BY idx_events_turn_starts
+      WHERE thread_id = ? AND type = 'turn.started' ORDER BY seq ASC LIMIT 1`);
+    const write = this.db.prepare('UPDATE threads SET research_trigger = ? WHERE id = ? AND research_trigger IS NULL');
+    let filled = 0;
+    for (const candidate of candidates) {
+      const row = firstStart.get(candidate.id) as { data: string } | undefined;
+      if (!row) continue;
+      let data: Record<string, unknown>;
+      try { data = JSON.parse(row.data) as Record<string, unknown>; }
+      catch { continue; }
+      const origin = data.origin && typeof data.origin === 'object' ? data.origin as { kind?: unknown } : null;
+      const attached = Array.isArray(data.attachedContext) ? data.attachedContext : [];
+      const larkResearch = attached.some(item => item && typeof item === 'object' && (item as { kind?: unknown }).kind === 'lark_research');
+      if (origin?.kind !== 'lark' && !larkResearch) continue;
+      const phrase = researchPhrase(data.displayText);
+      if (!phrase) continue;
+      const result = write.run(JSON.stringify({ phrase }), candidate.id);
+      if (result.changes > 0) filled += 1;
+    }
+    return filled;
   }
 
   /** The MCP registry: business line and purpose notes, plus manually registered servers. */
@@ -1524,6 +1563,7 @@ export class Store {
       | 'externalAt'
       | 'preview'
       | 'schedule'
+      | 'researchTrigger'
     > & {
       forkedFrom?: string | null;
       forkGroup?: string | null;
@@ -1533,12 +1573,13 @@ export class Store {
       worktree?: ThreadWorktree | null;
       sectionId?: string | null;
       schedule?: { id: string; name: string } | null;
+      researchTrigger?: ResearchTrigger | null;
     },
   ): ThreadRecord {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        'INSERT INTO threads (id, agent, cwd, title, status, pinned, permission_mode, model, effort, forked_from, fork_group, fork_kind, fork_tag, supervised, worktree, section_id, created_at, updated_at, handover, schedule, work_mode, speed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO threads (id, agent, cwd, title, status, pinned, permission_mode, model, effort, forked_from, fork_group, fork_kind, fork_tag, supervised, worktree, section_id, created_at, updated_at, handover, schedule, research_trigger, work_mode, speed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
         t.id,
@@ -1561,6 +1602,7 @@ export class Store {
         now,
         t.handover ? JSON.stringify(t.handover) : null,
         t.schedule ? JSON.stringify(t.schedule) : null,
+        t.researchTrigger ? JSON.stringify(t.researchTrigger) : null,
         t.workMode ?? 'execute',
         t.speed ?? null,
       );

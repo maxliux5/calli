@@ -489,6 +489,8 @@ export interface Thread {
   preview: string | null;
   /** The scheduled task that started this thread, if any. Missing from older daemons. */
   schedule?: { id: string; name: string } | null;
+  /** The Lark phrase that started this research thread. Missing from older daemons. */
+  researchTrigger?: { phrase: string; kind?: 'self_trigger' | 'mention_draft' } | null;
   /** When the person marked the thread done on the board. Missing from older daemons. */
   doneAt?: string | null;
   /** The agent's latest progress line, kept while the board holds `progress.report`. */
@@ -1999,6 +2001,8 @@ export class Api {
     forkKind?: 'fork' | 'handoff' | 'ask' | null;
     /** Explicitly mark a child branch as supervised by its topic root. */
     supervised?: boolean;
+    /** Lark research grouping metadata, stored without nesting the conversation. */
+    researchTrigger?: { phrase: string; kind?: 'self_trigger' | 'mention_draft' } | null;
   }): Promise<Thread> {
     return this.request('POST', '/api/threads', input);
   }

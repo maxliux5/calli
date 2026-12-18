@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, focusChildThreads, focusRootIds, focusThreadTree, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, partitionWorkspaceStrip, defaultSidebarWidth, resolveWorkspaceRows, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadNeedsFocus, withExternalSessions, type HostSource, type WorkspaceFilterItem } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, focusChildThreads, focusRootIds, focusThreadTree, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, partitionWorkspaceStrip, defaultSidebarWidth, researchRowTitle, researchTriggerGroupOf, RESEARCH_FALLBACK_KEY, resolveWorkspaceRows, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, sliceResearchGroup, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadNeedsFocus, withExternalSessions, type HostSource, type WorkspaceFilterItem } from '../src/sidebar.js';
 import { threadMark } from '../src/notices.js';
 
 let clock = 0;
@@ -647,4 +647,147 @@ test('focus stays inside the selected workspace when that project has no attenti
 
   const allProjects = resolveWorkspaceRows(all, focused, null, '');
   assert.deepEqual(ids(allProjects.rows), ['beta-pinned'], 'beta appears only when All projects is explicitly selected');
+});
+
+function research(id: string, over: Partial<Thread> = {}): Thread {
+  return thread(id, { title: `[调研] 主题 ${id}`, preview: '我看看', ...over });
+}
+
+const storedPhrase = (phrase = '严肃学习') => ({ researchTrigger: { phrase, kind: 'self_trigger' as const } });
+
+test('research group attribution prefers the stored phrase and excludes done, pinned, archived and nested threads', () => {
+  assert.equal(researchTriggerGroupOf(research('a', storedPhrase())), '严肃学习');
+  assert.equal(researchTriggerGroupOf(research('a', { researchTrigger: { phrase: '  我看看  ' } })), '我看看');
+  assert.equal(researchTriggerGroupOf(thread('ordinary', { title: '普通会话' })), null);
+
+  for (const over of [
+    { archivedAt: '2026-12-01T00:00:00Z' },
+    { doneAt: '2026-12-01T00:00:00Z' },
+    { pinned: true },
+    { forkGroup: 'root' },
+    { coordination: { rootId: 'lead', children: 1, paused: false } },
+  ]) {
+    assert.equal(researchTriggerGroupOf(research('a', { ...storedPhrase(), ...over })), null, JSON.stringify(over));
+  }
+});
+
+test('legacy research rows group by a short clean preview or title, with one bounded fallback bucket', () => {
+  const legacy = (over: Partial<Thread>) => research('old', { researchTrigger: null, title: '[调研] 这是一个很长的研究主题标题', ...over });
+  assert.equal(researchTriggerGroupOf(legacy({ preview: ' 严肃学习 ' })), '严肃学习');
+  assert.equal(researchTriggerGroupOf(legacy({ preview: '我看看\n第二行' })), RESEARCH_FALLBACK_KEY);
+  assert.equal(researchTriggerGroupOf(legacy({ preview: 'https://example.com/owner/repo' })), RESEARCH_FALLBACK_KEY);
+  assert.equal(researchTriggerGroupOf(legacy({ preview: '这是一个超过十六个字的很长预览句子' })), RESEARCH_FALLBACK_KEY);
+  assert.equal(researchTriggerGroupOf(legacy({ preview: null, title: '[调研] 严肃学习' })), '严肃学习');
+  assert.equal(researchTriggerGroupOf(legacy({ preview: null, title: '[调研] https://example.com/owner/repo' })), RESEARCH_FALLBACK_KEY);
+  assert.equal(researchRowTitle('[调研] 某篇文章'), '某篇文章');
+});
+
+test('project, section and scratch lists fold only two or more same-phrase research rows in that list', () => {
+  const a = research('a', { ...storedPhrase(), cwd: '/work/alpha', cwdReal: '/work/alpha', updatedAt: '2026-12-18T10:00:00Z' });
+  const b = research('b', { ...storedPhrase(), cwd: '/work/alpha', cwdReal: '/work/alpha', updatedAt: '2026-12-18T09:00:00Z' });
+  const single = research('single', { ...storedPhrase('我看看'), cwd: '/work/alpha', cwdReal: '/work/alpha' });
+  const model = buildSidebar([a, b, single], [], '');
+  const project = model.projects[0];
+  assert.equal(project.threads.length, 3, 'the original thread list remains available for counts and locate');
+  assert.deepEqual(project.rows.map((row) => row.kind), ['research', 'thread']);
+  assert.equal(project.researchGroups.length, 1);
+  assert.deepEqual(project.researchGroups[0].threads.map((t) => t.id), ['a', 'b']);
+  assert.equal(project.researchGroups[0].latest.id, 'a');
+
+  const onlyOne = buildSidebar([a], [], '');
+  assert.deepEqual(onlyOne.projects[0].rows.map((row) => row.kind), ['thread']);
+
+  const sectionA = research('sa', { ...storedPhrase(), sectionId: 's1' });
+  const sectionB = research('sb', { ...storedPhrase(), sectionId: 's1' });
+  const sectionModel = buildSidebar([sectionA, sectionB], sections, '');
+  assert.equal(sectionModel.sections[0].researchGroups.length, 1);
+  assert.equal(sectionModel.sections[0].rows[0].kind, 'research');
+
+  const scratchA = research('ca', { ...storedPhrase(), scratch: true, cwd: '/scratch/a' });
+  const scratchB = research('cb', { ...storedPhrase(), scratch: true, cwd: '/scratch/b' });
+  const scratchModel = buildSidebar([scratchA, scratchB], [], '');
+  assert.equal(scratchModel.scratchResearchGroups.length, 1);
+  assert.equal(scratchModel.scratchRows[0].kind, 'research');
+
+  // Pinned rows stay independent even when they share a phrase.
+  const pinned = buildSidebar([
+    research('pa', { ...storedPhrase(), pinned: true }),
+    research('pb', { ...storedPhrase(), pinned: true }),
+  ], [], '');
+  assert.equal(pinned.pinned.length, 2);
+  assert.equal(pinned.researchGroups.length, 0);
+});
+
+test('activity treats a research parent as one unit with inherited urgency and latest activity', () => {
+  const now = new Date(2026, 11, 18, 15, 0);
+  const quiet = research('quiet', { ...storedPhrase(), updatedAt: '2026-12-18T10:00:00Z' });
+  const unread = research('unread', { ...storedPhrase(), unread: true, updatedAt: '2026-12-18T11:00:00Z' });
+  const running = research('running', { ...storedPhrase('我看看'), status: 'running', updatedAt: '2026-12-18T09:30:00Z' });
+  const model = buildActivity([quiet, unread, running], '', now, null);
+  const priority = model.groups.find((g) => g.key === 'priority')!;
+  assert.deepEqual(priority.rows.map((row) => row.kind), ['research', 'thread']);
+  const group = priority.researchGroups[0];
+  assert.equal(group.key, '严肃学习');
+  assert.equal(group.urgent, 1, 'unread outranks the running group of the other phrase');
+  assert.equal(group.activityAt, unread.updatedAt);
+  assert.equal(group.latest.id, 'unread');
+  assert.equal(model.count, 3);
+
+  // Search matches the stored trigger even when the titles describe different subjects.
+  const found = buildActivity([quiet, unread, running], '严肃学习', now, null);
+  assert.equal(found.groups.length, 1);
+  assert.equal(found.groups[0].researchGroups[0].threads.length, 2);
+});
+
+test('research drawer peeks only selected, running or waiting rows; unread stays folded into the parent', () => {
+  const quiet = research('quiet', { updatedAt: '2026-12-18T10:00:00Z' });
+  const unread = research('unread', { unread: true, updatedAt: '2026-12-18T11:00:00Z' });
+  const running = research('running', { status: 'running', updatedAt: '2026-12-18T09:00:00Z' });
+  const waiting = research('waiting', { waiting: true, waitingReason: 'approval', status: 'running' });
+  const selected = research('selected', {});
+  const group = buildSidebar([quiet, unread, running, waiting, selected], [], '').researchGroups[0];
+
+  const folded = sliceResearchGroup(group, null);
+  assert.deepEqual(folded.threads.map((t) => t.id), ['waiting', 'running']);
+  assert.equal(folded.hiddenCount, 3, 'quiet, unread and selected are not auto-expanded');
+  assert.equal(folded.allOpen, false);
+
+  const unreadOnly = buildSidebar([quiet, unread], [], '').researchGroups[0];
+  assert.deepEqual(sliceResearchGroup(unreadOnly, null).threads, []);
+
+  const selecting = sliceResearchGroup(group, 'selected');
+  assert.ok(selecting.threads.some((t) => t.id === 'selected'));
+  const opened = sliceResearchGroup(group, null, { manualOpen: true });
+  assert.equal(opened.threads.length, 5);
+  assert.equal(opened.hiddenCount, 0);
+  assert.equal(sliceResearchGroup(group, null, { manualOpen: false }).threads.length, 0);
+  const searching = sliceResearchGroup(group, null, { search: true });
+  assert.equal(searching.threads.length, 5);
+  assert.equal(searching.allOpen, true);
+
+  const focused = sliceResearchGroup(group, null, { manualOpen: true, focusing: true });
+  assert.deepEqual(new Set(focused.threads.map((t) => t.id)), new Set(['unread', 'waiting']), 'running-only and quiet rows stay out of focus');
+  assert.equal(sidebarAttentionCount(group.threads, null), 2, 'waiting and unread both count even while their children are folded');
+  assert.equal(sidebarAttentionCount(group.threads, 'unread'), 1, 'the open unread thread is being read');
+});
+
+test('merged research groups stay per host and locate reveals the selected child group', () => {
+  const now = new Date('2026-12-18T12:00:00Z');
+  const a = research('a', { ...storedPhrase(), cwd: '/work/a' });
+  const b = research('b', { ...storedPhrase(), cwd: '/work/a' });
+  const c = research('c', { ...storedPhrase(), cwd: '/work/a' });
+  const d = research('d', { ...storedPhrase(), cwd: '/work/a' });
+  const merged = buildMerged([
+    { hostId: null, label: 'local', state: 'live', at: null, threads: [a, b] },
+    { hostId: 'devbox', label: 'devbox', state: 'live', at: null, threads: [c, d] },
+  ], '', now, null);
+  const groups = merged.groups.flatMap((g) => g.researchGroups);
+  assert.equal(groups.length, 2, 'same phrase on two machines never mixes');
+  assert.deepEqual(groups.map((g) => g.hostId), [null, 'devbox']);
+  assert.ok(merged.groups.every((g) => g.rowItems.some((row) => row.kind === 'research')));
+
+  const model = buildSidebar([a, b], [], '', 'b');
+  const location = locateThreadInSidebar(model, 'b');
+  assert.equal(location?.groupKey, 'project:/work/a');
+  assert.equal(location?.researchGroupKey, '严肃学习');
 });

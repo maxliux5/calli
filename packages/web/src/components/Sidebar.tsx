@@ -6,7 +6,7 @@ import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, focusChildThreads, focusRootIds, focusThreadTree, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, partitionWorkspaceStrip, projectDir, resolveWorkspaceRows, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadNeedsFocus, withExternalSessions, type ForkSubchatItem, type HostSource, type WorkspaceFilterItem } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, focusChildThreads, focusRootIds, focusThreadTree, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, partitionWorkspaceStrip, projectDir, researchGroupIdentityOf, researchRowTitle, resolveWorkspaceRows, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, sliceResearchGroup, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadNeedsFocus, withExternalSessions, type ForkSubchatItem, type HostSource, type ResearchGroup, type SidebarRow, type WorkspaceFilterItem } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
@@ -19,6 +19,7 @@ import { HostIcon } from '../extensions/ui';
 import { AgentMark, IconAgents, IconBell, IconCheck, IconCheckCircle, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, IconTarget } from './icons';
 import { t } from '../i18n';
 import './fork-subchat.css';
+import './research-group.css';
 import './done-fold.css';
 
 export { folderName } from '../paths';
@@ -133,7 +134,10 @@ interface Props {
 
 /** In the merged list, the machine a row's thread is on when that is not the hub's own, and how to open it if it is not the one on screen. */
 /** `agents`: that machine's, by id, when the row is another machine's; null while not known. */
-interface Elsewhere { hostId?: string | null; label?: string; offline?: string; open?: () => void; agents?: Map<string, AgentMarkInfo> | null }
+interface Elsewhere { hostId?: string | null; label?: string; offline?: string; open?: (threadId: string) => void; agents?: Map<string, AgentMarkInfo> | null }
+
+/** Manual expand/collapse choice for one trigger group inside one sidebar list. */
+const researchStateKey = (scope: string, identity: string) => `${scope}\u0000${identity}`;
 
 /** Where a menu opened from a "more" button should appear: just under the button. */
 function below(e: MouseEvent<HTMLElement>): [number, number] {
@@ -224,6 +228,8 @@ export function Sidebar({
   }, [query]);
   // A team is open on its own while a member works or waits, or is the one on screen; a click overrides that.
   const [teamOpen, setTeamOpen] = useState<Map<string, boolean>>(new Map());
+  // Research trigger groups: an explicit click overrides the default "peek only hot rows" state.
+  const [researchOpen, setResearchOpen] = useState<Map<string, boolean>>(new Map());
   // Topics whose auto-peeked activity drawer was explicitly expanded to show all quiet branches.
   const [peekOpen, setPeekOpen] = useState<Set<string>>(() => new Set());
   // The search field is put away behind a button until it is asked for.
@@ -365,7 +371,29 @@ export function Sidebar({
   const focusing = focusOnly && !query;
   const focusNow = Date.now();
   const focusIds = focusing ? focusRootIds(threads, { members: allMembers, forks: allForks }, focusNow) : null;
-  const focusedThreads = focusIds ? threads.filter((thread) => focusIds.has(thread.id)) : threads;
+  // A research parent stays if any member needs attention. Quiet siblings are retained in the
+  // model so the parent can aggregate them, and the drawer itself filters to attention rows.
+  const focusedThreads = (() => {
+    if (!focusIds) return threads;
+    const sectionIds = new Set(sections.map((section) => section.id));
+    const scopeOf = (thread: Thread) => {
+      if (byActivity) return 'activity';
+      if (thread.sectionId && sectionIds.has(thread.sectionId)) return `section:${thread.sectionId}`;
+      if (thread.scratch) return 'scratch';
+      return `project:${projectDir(thread).real}`;
+    };
+    const hotGroups = new Set<string>();
+    for (const thread of threads) {
+      if (!focusIds.has(thread.id)) continue;
+      const identity = researchGroupIdentityOf(thread);
+      if (identity) hotGroups.add(researchStateKey(scopeOf(thread), identity));
+    }
+    return threads.filter((thread) => {
+      if (focusIds.has(thread.id)) return true;
+      const identity = researchGroupIdentityOf(thread);
+      return Boolean(identity && hotGroups.has(researchStateKey(scopeOf(thread), identity)));
+    });
+  })();
   // Drawers inherit the same filter, so a kept parent never reveals a list of quiet children.
   const members = (() => {
     if (!focusing) return allMembers;
@@ -457,7 +485,7 @@ export function Sidebar({
     fallbackSlots: compact ? 3 : 2,
   });
   const visibleExternal = workspaceView.rows;
-  const model = buildSidebar(visibleExternal, sections, search);
+  const model = buildSidebar(visibleExternal, sections, search, selectedId);
   const focusedMerged = focusing && merged ? merged.map((source) => ({ ...source, threads: focusThreadTree(source.threads, focusNow) })) : merged;
   const mergedModel = focusedMerged ? buildMerged(focusedMerged, search, new Date(), selectedId) : null;
   const activity = byActivity && !mergedModel ? buildActivity(visibleExternal, search, new Date(), selectedId, { forks, members }) : null;
@@ -487,6 +515,9 @@ export function Sidebar({
         if (loc.parallelParentId && teamOpen.get(loc.parallelParentId) === false) {
           setTeamOpen((old) => new Map(old).set(loc.parallelParentId!, true));
         }
+        if (loc.researchGroupKey) {
+          setResearchOpen((old) => new Map(old).set(researchStateKey(loc.groupKey ?? '', loc.researchGroupKey!), true));
+        }
         if (loc.inDone) setDoneOpen(true);
         pendingRevealRef.current = { threadId: selectedId, inDone: loc.inDone };
       }
@@ -508,7 +539,7 @@ export function Sidebar({
     const tRect = target.getBoundingClientRect();
     const top = container.scrollTop + (tRect.top - cRect.top) - (cRect.height - tRect.height) / 2;
     container.scrollTop = Math.max(0, Math.min(container.scrollHeight - container.clientHeight, top));
-  }, [byActivity, doneOpen, collapsed, teamOpen]);
+  }, [byActivity, doneOpen, collapsed, teamOpen, researchOpen]);
 
   const MARK_LABELS = { waiting: t('notices.unknown.label'), running: t('status.running'), error: t('status.error'), unread: t('sidebar.unread'), draft: t('sidebar.draft') } as const;
   const hasDraft = (threadId: string, onHost: string | null = hostId) => Boolean(draftKeys?.has(onHost ? `host:${onHost}:${threadId}` : threadId));
@@ -519,7 +550,7 @@ export function Sidebar({
    * `on`: in the merged list, the other machine the thread is on (named on the row), and how to open
    * it there. The host routes menu actions to that same machine.
    */
-  const row = (thread: Thread, title = thread.title, preview = thread.preview, on?: Elsewhere, inDone = false) => {
+  const row = (thread: Thread, title = thread.title, preview = thread.preview, on?: Elsewhere, inDone = false, researchChild = false) => {
     const open = on?.open;
     const mark = threadMark(thread, thread.id === selectedId, hasDraft(thread.id, on ? (on.hostId ?? null) : hostId));
     const offline = on?.offline ?? (!on && hostDown ? t('sidebar.hostDown') : undefined);
@@ -543,7 +574,7 @@ export function Sidebar({
     <div
       key={thread.id}
       data-thread-id={thread.id}
-      className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || mark === 'waiting' ? ' attention' : ''}${activeSwipe ? ' swiping' : ''}`}
+      className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || mark === 'waiting' ? ' attention' : ''}${activeSwipe ? ' swiping' : ''}${researchChild ? ' research-child' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
         onThreadMenu(thread, e.clientX, e.clientY);
@@ -567,7 +598,7 @@ export function Sidebar({
       <button
         className="thread-item"
         style={activeSwipe ? { transform: `translateX(${activeSwipe.dx}px)` } : undefined}
-        onClick={() => (open ? open() : onSelect(thread.id))}
+        onClick={() => (open ? open(thread.id) : onSelect(thread.id))}
         title={[on?.label && open ? t('sidebar.merged.openOn', on.label) : null, hint].filter(Boolean).join(' · ') || undefined}
       >
         <span className="thread-text">
@@ -583,6 +614,7 @@ export function Sidebar({
           {detail && <span className="thread-preview">{detail}</span>}
         </span>
         <span className="thread-meta">
+          {researchChild && <time className="research-row-time" dateTime={thread.updatedAt}>{timeAgo(thread.updatedAt, now)}</time>}
           {agent?.icon ? (
             <span className="agent-mark" role="img" aria-label={agent.label} title={agent.label}>
               <AgentMark path={agent.icon} size={compact ? 13 : 12} />
@@ -636,6 +668,74 @@ export function Sidebar({
     const marks = [...new Set(list.map((m) => threadMark(m, m.id === selectedId, hasDraft(m.id, draftHost))).filter(Boolean))] as ThreadMark[];
     const mark = (['waiting', 'error', 'unread', 'running', 'draft'] as const).find((m) => marks.includes(m));
     return mark ? <span className={`dot ${mark}`} role="img" aria-label={MARK_LABELS[mark]} title={MARK_LABELS[mark]} /> : null;
+  };
+
+  /**
+   * One trigger word's independent research threads. Quiet unread results stay folded into the
+   * parent dot; only the selected, running or waiting conversations peek out by themselves.
+   */
+  const researchGroupRow = (group: ResearchGroup, scope: string, on?: Elsewhere) => {
+    const stateKey = researchStateKey(scope, group.identity);
+    const manual = researchOpen.get(stateKey);
+    const searching = query.length > 0;
+    const sliced = sliceResearchGroup(group, selectedId, { search: searching, manualOpen: manual, focusing });
+    const { allOpen, closed, hiddenCount } = sliced;
+    const children = sliced.threads;
+    const label = group.fallback ? t('sidebar.research.fallback') : group.key;
+    const unread = group.threads.filter((thread) => thread.unread && thread.id !== selectedId && !snoozed(thread)).length;
+    const hasSelected = group.threads.some((thread) => thread.id === selectedId);
+    const groupLabel = t('sidebar.research.group', label, group.threads.length);
+    const action = allOpen ? t('sidebar.research.collapse', label) : t('sidebar.research.expand', label);
+    const setOpen = (open: boolean) => setResearchOpen((old) => new Map(old).set(stateKey, open));
+    return (
+      <div
+        key={`research:${group.scope}:${group.identity}`}
+        className={`research-group${hasSelected ? ' has-selected' : ''}${allOpen ? ' open' : ''}`}
+        data-research-group={group.identity}
+      >
+        <div className="thread-row research-group-row">
+          <button
+            type="button"
+            className="thread-item research-group-item"
+            aria-expanded={allOpen}
+            aria-label={`${groupLabel} · ${action}`}
+            title={action}
+            onClick={() => setOpen(!allOpen)}
+          >
+            <span className="thread-text">
+              <span className="thread-head">
+                <span className="thread-title">{label}</span>
+                <span className="research-kind">{t('sidebar.research.badge')}</span>
+                <span className="research-count">{group.threads.length}</span>
+                {on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
+              </span>
+              {flat && <span className="thread-preview research-latest">{researchRowTitle(group.latest.title)}</span>}
+            </span>
+            <span className="thread-meta research-group-meta">
+              {unread > 0 && (
+                <span className="research-unread-count" title={t('sidebar.research.unread', unread)} aria-label={t('sidebar.research.unread', unread)}>
+                  {unread}
+                </span>
+              )}
+              {runDot(group.threads, on)}
+              {stackLine(group.threads, true, on)}
+              <IconChevron size={13} open={allOpen} />
+            </span>
+          </button>
+        </div>
+        {!closed && children.length > 0 && (
+          <div className="research-children">
+            {children.map((thread) => row(thread, researchRowTitle(thread.title), null, on, false, true))}
+            {hiddenCount > 0 && children.length > 0 && (
+              <button type="button" className="research-more" onClick={() => setOpen(true)}>
+                <span>{t('sidebar.research.expandMore', hiddenCount)}</span>
+                <IconChevron size={12} open={false} />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
   };
 
   /**
@@ -864,7 +964,11 @@ export function Sidebar({
 
   const groupedRows = (list: Thread[], inDone = false) => list.map((thread) => entry(thread, undefined, inDone));
 
-  const group = (key: string, head: React.ReactNode, list: Thread[], extra?: React.ReactNode, emptyHint?: string) => (
+  const sidebarRows = (rows: SidebarRow[], scope: string, on?: Elsewhere) => rows.map((item) => item.kind === 'thread'
+    ? entry(item.thread, on)
+    : researchGroupRow(item.group, scope, on));
+
+  const group = (key: string, head: React.ReactNode, list: Thread[], extra?: React.ReactNode, emptyHint?: string, rows?: SidebarRow[]) => (
     <section key={key} className="thread-group">
       <div className="group-head-row">
         <button className="group-head" aria-expanded={isOpen(key)} onClick={() => toggle(key)}>
@@ -875,7 +979,7 @@ export function Sidebar({
         </button>
         {extra}
       </div>
-      {isOpen(key) && (list.length ? groupedRows(list) : emptyHint ? <p className="group-empty">{emptyHint}</p> : null)}
+      {isOpen(key) && (list.length ? (rows ? sidebarRows(rows, key) : groupedRows(list)) : emptyHint ? <p className="group-empty">{emptyHint}</p> : null)}
     </section>
   );
 
@@ -921,18 +1025,25 @@ export function Sidebar({
       {mergedModel.groups.map((g) => (
         <section key={g.key} className="thread-group" aria-label={g.label}>
           <div className="group-label">{g.label}</div>
-          {g.items.map(({ thread, hostId: on }) => (
-            <Fragment key={`${on ?? ''}:${thread.id}`}>
-              {entry(thread, {
-                hostId: on,
-                // The hub's own machine is the usual one; only threads elsewhere are named.
-                label: on === null ? undefined : labelOf.get(on),
-                offline: unavailableOf.get(on),
-                open: on === hostId ? undefined : () => onOpenElsewhere?.(on, thread.id),
-                agents: on === hostId ? undefined : agentsOf.get(on) ?? null,
-              })}
-            </Fragment>
-          ))}
+          {g.rowItems.map((item) => {
+            const on = item.hostId;
+            const elsewhere: Elsewhere = {
+              hostId: on,
+              // The hub's own machine is the usual one; only threads elsewhere are named.
+              label: on === null ? undefined : labelOf.get(on),
+              offline: unavailableOf.get(on),
+              open: on === hostId ? undefined : (threadId) => onOpenElsewhere?.(on, threadId),
+              agents: on === hostId ? undefined : agentsOf.get(on) ?? null,
+            };
+            const key = item.kind === 'thread' ? item.thread.id : `research:${item.group.identity}`;
+            return (
+              <Fragment key={`${on ?? ''}:${key}`}>
+                {item.kind === 'thread'
+                  ? entry(item.thread, elsewhere)
+                  : researchGroupRow(item.group, `merged:${on ?? 'local'}`, elsewhere)}
+              </Fragment>
+            );
+          })}
         </section>
       ))}
     </nav>
@@ -946,7 +1057,7 @@ export function Sidebar({
       {activity.groups.map((g) => (
         <section key={g.key} className="thread-group" aria-label={g.label}>
           <div className="group-label">{g.label}</div>
-          {groupedRows(g.threads)}
+          {sidebarRows(g.rows, 'activity')}
         </section>
       ))}
     </nav>
@@ -972,7 +1083,7 @@ export function Sidebar({
           </button>
         </div>
       )}
-      {model.sections.map(({ section, threads: list }) =>
+      {model.sections.map(({ section, threads: list, rows }) =>
         group(
           `section:${section.id}`,
           <span className="group-name">{section.name}</span>,
@@ -988,6 +1099,7 @@ export function Sidebar({
             </button>
           </span>,
           compact ? t('sidebar.sectionHintPhone') : t('sidebar.sectionHint'),
+          rows,
         ),
       )}
       {showEmptySections && model.sections.length === 0 && !search.trim() && <p className="group-empty">{t('sidebar.noSections')}</p>}
@@ -1004,6 +1116,8 @@ export function Sidebar({
           </>,
           p.threads,
           <GroupAdd label={t('sidebar.newInProject', p.name)} onClick={() => onNewIn({ cwd: p.cwd })} />,
+          undefined,
+          p.rows,
         ),
       )}
       {model.scratch.length > 0 &&
@@ -1012,6 +1126,8 @@ export function Sidebar({
           <span className="group-name">{t('projects.none')}</span>,
           model.scratch,
           <GroupAdd label={t('sidebar.newScratch')} onClick={() => onNewIn({ scratch: true })} />,
+          undefined,
+          model.scratchRows,
         )}
     </nav>
   );
@@ -1036,7 +1152,7 @@ export function Sidebar({
             hostId: on,
             label: on === null ? undefined : labelOf.get(on),
             offline: unavailableOf.get(on),
-            open: on === hostId ? undefined : () => onOpenElsewhere?.(on, thread.id),
+            open: on === hostId ? undefined : (threadId) => onOpenElsewhere?.(on, threadId),
             agents: on === hostId ? undefined : agentsOf.get(on) ?? null,
           }, true)}
         </Fragment>

@@ -11,6 +11,7 @@ import {
   buildResearchPrompt,
   defaultSelfTriggerSettings,
   formatResearchDisplayText,
+  researchContextTrigger,
   researchTriggerText,
   type LarkResearchContext,
   type LarkResearchImage,
@@ -204,6 +205,9 @@ export class LarkResearchCoordinator {
       ...(useScratch ? { scratch: true } : {}),
       title: context.title,
       model,
+      forkGroup: null,
+      sectionId: null,
+      researchTrigger: researchContextTrigger(context),
       ...safety,
     });
     const job: Job = { context, threadId: thread.id, turnId: null, settled: false };
@@ -270,6 +274,9 @@ export class LarkResearchCoordinator {
       cwd,
       ...(useScratch ? { scratch: true } : {}),
       title: context.title,
+      forkGroup: null,
+      sectionId: null,
+      researchTrigger: researchContextTrigger(context),
       ...safety,
     });
     if (!thread?.id) throw new Error('research_start_failed');

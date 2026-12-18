@@ -9,6 +9,7 @@ import {
   formatResearchDisplayText,
   matchSelfTriggerPhrase,
   normalizeSelfTriggerSettings,
+  researchContextTrigger,
   researchThreadTitle,
   type LarkResearchContext,
 } from '../src/channels/lark-self-trigger.js';
@@ -585,6 +586,9 @@ test('research coordinator inherits global permission, shows source messages vis
   const result = await h.coordinator.start(context);
   assert.deepEqual(result, { threadId: 'research-1', turnId: 'turn-1' });
   assert.equal(h.creates[0].title, context.title);
+  assert.deepEqual(h.creates[0].researchTrigger, { phrase: '我看看', kind: 'self_trigger' });
+  assert.equal(h.creates[0].forkGroup, null, 'research stays a top-level independent conversation');
+  assert.equal(h.creates[0].sectionId, null);
   assert.equal(h.creates[0].model, 'model-a');
   assert.equal(h.creates[0].permissionMode, undefined, 'inherits global permission instead of forcing ask');
   assert.equal(h.creates[0].scratch, true, 'opens an independent scratch thread outside personal');
@@ -693,6 +697,9 @@ test('remote research creates an independent thread, sends visible context witho
   assert.equal(create.body.scratch, true);
   assert.equal(create.body.permissionMode, undefined);
   assert.equal(create.body.title, context.title);
+  assert.deepEqual(create.body.researchTrigger, { phrase: '我看看', kind: 'self_trigger' });
+  assert.equal(create.body.forkGroup, null);
+  assert.equal(create.body.sectionId, null);
   const turn = hosts.calls.find(call => call.method === 'POST' && call.path === '/api/threads/remote-1/turns')!;
   assert.equal(turn.body.proactive, true);
   assert.equal(turn.body.channel, undefined);
@@ -937,6 +944,37 @@ test('research prompt notes partial image downloads and title stays bounded', ()
   const context = researchContext({ imageCount: 3, images: [] });
   assert.match(buildResearchPrompt(context, true), /Only 0 of 3 image\(s\)/);
   assert.ok([...researchThreadTitle({ ...context, parent: { ...context.parent!, text: '很'.repeat(100) } })].length <= 40);
+});
+
+test('research titles replace bare links, images and repeated trigger words with readable subjects', () => {
+  const base = researchContext({ links: [], imageCount: 0 });
+  const fromParent = (text: string) => ({ ...base, parent: { ...base.parent!, text }, before: [] });
+
+  const repo = researchThreadTitle(fromParent('https://example.com/owner/repo?token=super-secret&ticket=abc'));
+  assert.equal(repo, '[调研] example.com/owner/repo');
+  assert.ok(!/super-secret|ticket|abc/.test(repo), 'query and ticket values never enter the title');
+
+  const doc = researchThreadTitle(fromParent('https://docs.example.cn/docx/AbCdEf1234567890?ticket=do-not-show'));
+  assert.equal(doc, '[调研] docs.example.cn 文档');
+  assert.ok(!doc.includes('AbCdEf1234567890') && !doc.includes('do-not-show'));
+
+  const image = researchThreadTitle({ ...fromParent('[图片]'), imageCount: 1 });
+  assert.equal(image, '[调研] 测试群 · 图片');
+
+  const repeatedTrigger = researchThreadTitle(fromParent('我看看'));
+  assert.equal(repeatedTrigger, '[调研] 「测试群」消息');
+
+  const caption = researchThreadTitle(fromParent('这个报错怎么解释'));
+  assert.equal(caption, '[调研] 这个报错怎么解释');
+});
+
+test('research trigger metadata prefers the matched phrase and records the draft kind', () => {
+  assert.deepEqual(researchContextTrigger(researchContext({ triggerPhrase: '严肃学习' })), { phrase: '严肃学习', kind: 'self_trigger' });
+  assert.deepEqual(researchContextTrigger(researchContext({ kind: 'mention_draft', trigger: { ...researchContext().trigger, text: '  帮忙查一下  ' } })), {
+    phrase: '帮忙查一下',
+    kind: 'mention_draft',
+  });
+  assert.equal(researchContextTrigger(researchContext({ trigger: { ...researchContext().trigger, text: 'x'.repeat(80) } })), null);
 });
 
 test('topic triggers recover missing root_id via raw message API, drop post-trigger replies, and clean card tags from titles', async () => {

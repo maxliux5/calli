@@ -1,0 +1,181 @@
+/* Repeated Lark research threads, folded by trigger word. All colour/radius tokens come from styles.css. */
+
+.research-group {
+  margin: 1px 0;
+}
+
+.research-group-row .thread-item {
+  min-height: 34px;
+}
+
+.research-group-row .thread-title {
+  font-weight: 500;
+}
+
+.research-group.has-selected > .thread-row .thread-title {
+  color: var(--text);
+}
+
+.research-kind,
+.research-count,
+.research-unread-count {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  font-size: 0.78em;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.research-kind {
+  background: var(--hover);
+  color: var(--faint);
+}
+
+.research-count {
+  background: var(--hover);
+  color: var(--muted);
+}
+
+.research-unread-count {
+  background: var(--text);
+  color: var(--surface);
+  font-weight: 600;
+}
+
+.research-group-meta {
+  gap: 6px;
+}
+
+.research-group-meta > svg {
+  flex: none;
+  color: var(--faint);
+}
+
+/* This parent has no row-more button, so its status stack stays visible on hover. */
+.research-group-row:hover .thread-meta,
+.research-group-row:focus-within .thread-meta {
+  visibility: visible;
+}
+
+.research-latest {
+  color: var(--muted);
+}
+
+.research-children {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding-left: 10px;
+}
+
+.research-children::before {
+  content: '';
+  position: absolute;
+  left: 19px;
+  top: 2px;
+  bottom: 6px;
+  width: 1px;
+  background: var(--border);
+  pointer-events: none;
+}
+
+.research-children .thread-row {
+  margin-left: 8px;
+}
+
+.thread-groups.activity .research-children .thread-item,
+.research-children .thread-item {
+  align-items: center;
+  min-height: 31px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  padding-left: 18px;
+}
+
+.research-children .thread-title {
+  color: var(--muted);
+  font-size: 0.86em;
+  font-weight: 400;
+}
+
+.research-children .thread-row.active .thread-title {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.research-children .thread-preview,
+.research-children .thread-dir,
+.research-children .thread-host {
+  display: none;
+}
+
+.research-row-time {
+  flex: none;
+  color: var(--faint);
+  font-size: 0.78em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.research-more {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  margin-left: 8px;
+  padding: 0 12px 0 18px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--faint);
+  font: inherit;
+  font-size: 0.78em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.research-more:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.research-more > svg {
+  margin-left: auto;
+  flex: none;
+}
+
+.compact .research-group-row .thread-item {
+  min-height: 46px;
+}
+
+.compact .research-kind,
+.compact .research-count,
+.compact .research-unread-count {
+  line-height: 18px;
+  font-size: 0.76em;
+}
+
+.compact .research-children .thread-item,
+.compact .thread-groups.activity .research-children .thread-item {
+  min-height: 44px;
+}
+
+.compact .research-children .thread-title {
+  font-size: 0.92em;
+}
+
+.compact .research-row-time,
+.compact .research-more {
+  font-size: 0.84em;
+}
+
+.compact .research-more {
+  min-height: 38px;
+}

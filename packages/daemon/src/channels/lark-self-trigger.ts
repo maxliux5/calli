@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { ResolvedLarkChannelSettings } from './lark.js';
 import { localIso } from './lark-time.js';
+import { researchPhrase, type ResearchTrigger } from '../research-trigger.js';
 
 export interface LarkSelfTriggerRouteRule {
   keywords: string[];
@@ -60,6 +61,8 @@ export interface LarkResearchContext {
   imageCount: number;
   images: LarkResearchImage[];
   title: string;
+  /** The configured phrase that matched, when this was a self trigger rather than a mention. */
+  triggerPhrase?: string;
   /** Mention drafts use a different final-answer contract and push metadata. */
   kind?: 'self_trigger' | 'mention_draft';
 }
@@ -345,17 +348,82 @@ function cleanDisplayText(text: string): string {
     .trim();
 }
 
-function subject(context: Pick<LarkResearchContext, 'trigger' | 'parent' | 'before'>): string {
-  const candidates = [context.parent?.text, ...context.before.map(message => message.text), context.trigger.text];
-  for (const raw of candidates) {
-    if (!raw) continue;
-    const clean = clip(cleanDisplayText(raw).replace(/\[图片\]/g, ' ').replace(/https:\/\/\S+/g, ' '), 35);
-    if (clean) return clean;
+type ResearchTitleContext = Pick<LarkResearchContext, 'trigger' | 'parent' | 'before'>
+  & Partial<Pick<LarkResearchContext, 'links' | 'imageCount' | 'triggerPhrase'>>;
+
+function researchChatName(context: ResearchTitleContext): string | null {
+  for (const message of [context.trigger, context.parent, ...context.before]) {
+    const name = message?.chatName?.trim();
+    if (name) return clip(name, 24);
   }
-  return '飞书消息';
+  return null;
 }
 
-export function researchThreadTitle(context: Pick<LarkResearchContext, 'trigger' | 'parent' | 'before'>): string {
+/** Keep only human-readable path pieces; document tokens and opaque ids never become a title. */
+function readableLinkSegment(raw: string): string | null {
+  let segment = raw;
+  try { segment = decodeURIComponent(raw); } catch { /* Keep the encoded segment for the checks below. */ }
+  segment = segment.replace(/\.(?:html?|php|aspx?)$/i, '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (!segment || [...segment].length > 32) return null;
+  if (/^(?:s|docx?|docs?|wiki|file|drive)$/i.test(segment)) return null;
+  if (/^\d+$/.test(segment)) return null;
+  if (/^[0-9a-f]{12,}$/i.test(segment)) return null;
+  if (/^[0-9a-f]{8}-[0-9a-f-]{20,}$/i.test(segment)) return null;
+  if (/^(?:img_|om_|oc_|ou_)/i.test(segment)) return null;
+  // Mixed-case random-looking path ids are tokens too; readable slugs normally contain a hyphen.
+  if (/^[A-Za-z0-9_]{16,}$/.test(segment) && /[a-z]/.test(segment) && /[A-Z]/.test(segment) && /\d/.test(segment)) return null;
+  return segment;
+}
+
+/** A short link label built from the hostname and readable path only — query and fragment are dropped. */
+function readableLinkSubject(raw: string): string | null {
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  const host = url.hostname.replace(/^www\./, '');
+  if (!host) return null;
+  const segments = url.pathname.split('/').filter(Boolean);
+  const readable = segments.map(readableLinkSegment).filter((segment): segment is string => Boolean(segment)).slice(-2);
+  if (readable.length) return [host, ...readable].join('/');
+  const kind = segments[0]?.toLowerCase() ?? '';
+  if (kind === 's') return `${host} 文章`;
+  if (/^(?:docx?|wiki|file|drive)$/.test(kind)) return `${host} 文档`;
+  return `${host} 链接`;
+}
+
+function researchLinks(context: ResearchTitleContext): string[] {
+  const found = new Set<string>(context.links ?? []);
+  for (const message of [context.parent, ...context.before]) {
+    for (const match of message?.text?.matchAll(/https?:\/\/[^\s"'<>]+/g) ?? []) {
+      found.add(match[0].replace(/[.,;:!?)\]}'"，。；！？、]+$/, ''));
+    }
+  }
+  return [...found];
+}
+
+function subject(context: ResearchTitleContext): string {
+  const triggerKey = normalizeTriggerText(context.triggerPhrase ?? context.trigger.text);
+  let sawImage = (context.imageCount ?? 0) > 0;
+  for (const message of [context.parent, ...context.before]) {
+    const raw = message?.text ?? '';
+    if (/\[图片\]|\[Image:\s*img_/i.test(raw)) sawImage = true;
+    const withoutMedia = cleanDisplayText(raw)
+      .replace(/\[图片\]/g, ' ')
+      .replace(/https?:\/\/\S+/gi, ' ');
+    const text = clip(withoutMedia, 35);
+    if (!text) continue;
+    // A quoted copy of the trigger itself says nothing about the subject.
+    if (triggerKey && normalizeTriggerText(text) === triggerKey) continue;
+    return text;
+  }
+  const link = researchLinks(context).map(readableLinkSubject).find(Boolean);
+  if (link) return clip(link, 35);
+  const chat = researchChatName(context);
+  if (sawImage) return chat ? `${chat} · 图片` : '飞书图片';
+  return chat ? `「${chat}」消息` : '飞书消息';
+}
+
+export function researchThreadTitle(context: ResearchTitleContext): string {
   return [...`[调研] ${subject(context)}`].slice(0, 40).join('');
 }
 
@@ -366,8 +434,14 @@ export interface LarkResearchRouteDisplay {
 }
 
 /** The trigger itself stays in the bubble; captured messages and routing details ride in the disclosure. */
-export function researchTriggerText(context: LarkResearchContext): string {
+export function researchTriggerText(context: Pick<LarkResearchContext, 'trigger' | 'title'>): string {
   return cleanDisplayText(context.trigger.text) || context.trigger.text || context.title;
+}
+
+/** Metadata stored on the new thread: the configured phrase first, then the normalized trigger text. */
+export function researchContextTrigger(context: Pick<LarkResearchContext, 'trigger' | 'title' | 'kind' | 'triggerPhrase'>): ResearchTrigger | null {
+  const phrase = researchPhrase(context.triggerPhrase) ?? researchPhrase(researchTriggerText(context));
+  return phrase ? { phrase, kind: context.kind ?? 'self_trigger' } : null;
 }
 
 /** Readable user-bubble view of the captured Lark context so the thread opens with the source messages visible. */
@@ -653,7 +727,7 @@ export class LarkSelfTrigger {
         if (Number.isFinite(cooldownAt) && startedAt.getTime() - cooldownAt < cooldown) {
           this.remember(cursor, id); continue;
         }
-        const context = await this.buildContext(fullRow, message);
+        const context = await this.buildContext(fullRow, message, phrase);
         // Durably claim the message before agent creation so a restart cannot create a duplicate.
         this.remember(cursor, id);
         cursor.cooldowns[contextKey] = started;
@@ -704,7 +778,7 @@ export class LarkSelfTrigger {
     return Number.isInteger(num) ? num : null;
   }
 
-  private async buildContext(triggerRow: ObjectValue, trigger: LarkContextMessage): Promise<LarkResearchContext> {
+  private async buildContext(triggerRow: ObjectValue, trigger: LarkContextMessage, triggerPhrase?: string): Promise<LarkResearchContext> {
     const related: LarkContextMessage[] = [];
     const rawRows = new Map<string, ObjectValue>([[trigger.id, triggerRow]]);
     let parent: LarkContextMessage | null = null;
@@ -828,6 +902,7 @@ export class LarkSelfTrigger {
     const text = [resolvedTrigger.text, parent?.text ?? '', ...before.map(message => message.text)].join('\n');
     const context: LarkResearchContext = {
       trigger: resolvedTrigger, parent, before: bounded, links: extractSelfTriggerLinks(text), imageCount: uniqueImages.length, images, title: '',
+      ...(triggerPhrase ? { triggerPhrase } : {}),
     };
     context.title = researchThreadTitle(context);
     return context;
