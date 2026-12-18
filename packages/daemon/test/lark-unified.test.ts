@@ -11,6 +11,7 @@ import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
 import { FRAME_DATA, FRAME_CONTROL, headerValue, marshalFrame, unmarshalFrame, type Frame } from '../src/lark/frame.js';
 import { PushService, type PushSettings } from '../src/push.js';
+import { parseDmMessage } from '../src/lark/policy.js';
 import { LarkEvents } from '../src/channels/lark-events.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -253,10 +254,17 @@ async function setupHarness(options: {
   (manager.personal.router as any).ensureThread = async () => main.id;
   const calls = options.fakeTurns === false ? [] : installFakeTurns(manager);
 
+  let stopped = false;
+  let closed = false;
   const stop = async () => {
-    push.dispose();
-    await manager.shutdown();
-    store.close();
+    if (stopped) return;
+    stopped = true;
+    try {
+      push.dispose();
+      await manager.shutdown();
+    } finally {
+      store.close();
+    }
   };
   return {
     dir, profilePath, store, manager, push, lark, calls, main,
@@ -272,9 +280,13 @@ async function setupHarness(options: {
     resetBudget() { (push as any).hourly = []; },
     stop,
     async close() {
-      await stop();
-      await lark.close();
-      rmSync(dir, { recursive: true, force: true });
+      if (closed) return;
+      closed = true;
+      try {
+        await stop();
+      } finally {
+        try { await lark.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
+      }
     },
   };
 }
@@ -571,7 +583,7 @@ test('5. running queues; archived offers resume and replays the message; deleted
     assert.equal(h.calls.at(-1)!.threadId, archived.id);
     assert.equal(h.calls.at(-1)!.text, 'restore and run this');
     assert.equal(h.store.getThread(archived.id)!.archivedAt, null);
-    assert.equal(h.store.larkPending('om_archived_reply', APP_ID), null);
+    assert.equal(h.store.larkPending('om_archived_reply', APP_ID)!.status, 'done');
     (h.manager as any).emitThreadEvent(archived.id, h.calls.at(-1)!.turnId, 'turn.started', { text: 'restore and run this', originRef: 'om_archived_reply' });
     (h.manager as any).emitThreadEvent(archived.id, h.calls.at(-1)!.turnId, 'message.delta', { text: 'resumed answer' });
     (h.manager as any).emitThreadEvent(archived.id, h.calls.at(-1)!.turnId, 'turn.done', {});
@@ -714,4 +726,199 @@ test('11. link mappings are app-scoped and capped at 500 newest rows per app', (
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('12. chat_type fails closed for missing or unknown values', () => {
+  const payload = (chatType?: string) => ({
+    header: { event_type: 'im.message.receive_v1' },
+    event: {
+      sender: { sender_type: 'user', sender_id: { open_id: OWNER } },
+      message: {
+        message_id: 'om_chat_type', chat_id: CHAT, message_type: 'text',
+        content: JSON.stringify({ text: 'hello' }), ...(chatType === undefined ? {} : { chat_type: chatType }),
+      },
+    },
+  });
+  assert.equal(parseDmMessage(payload('p2p'))?.chatType, 'p2p');
+  assert.equal(parseDmMessage(payload('group'))?.chatType, 'group');
+  assert.equal(parseDmMessage(payload(undefined)), null);
+  assert.equal(parseDmMessage(payload('unknown')), null);
+});
+
+test('13. same-text web queue cannot claim the Lark route; only B gets its own answer', async () => {
+  const h = await setupHarness({ fakeTurns: false });
+  try {
+    const tid = h.main.id;
+    h.push.putSettings({ done: 'off', waiting: false, failure: false, notice: false, scheduled: false });
+    h.store.larkLink('om_queue_same_card', null, tid, { appId: APP_ID });
+    const starts: Array<{ turnId: string; originRef: string; bound: boolean }> = [];
+    h.manager.subscribe(ev => {
+      if (ev.type === 'turn.started' && ev.turnId) {
+        starts.push({
+          turnId: ev.turnId,
+          originRef: String(ev.data.originRef ?? ''),
+          bound: Boolean((h.push as any).turnRoutes.has(ev.turnId)),
+        });
+      }
+    });
+
+    await h.manager.startTurn(tid, { text: 'approve first' });
+    await waitFor(() => h.manager.pendingApprovals(tid).length === 1, 'initial approval');
+    const webA = await h.manager.startTurn(tid, { text: '继续', human: true, queue: true });
+    assert.equal('queued' in webA, true);
+    await h.send('om_lark_same_text', '继续', { parent_id: 'om_queue_same_card' });
+    await waitFor(() => h.manager.threadView(tid).queued.length === 2, 'web A and Lark B queued');
+
+    const approval = h.manager.pendingApprovals(tid)[0]!;
+    assert.equal(h.manager.resolveApproval(approval.approvalId, { optionId: approval.options[0]!.optionId }), true);
+    await waitFor(() => starts.length >= 3, 'T, web A and Lark B started', 15_000);
+
+    const webStart = starts[1]!;
+    const larkStart = starts[2]!;
+    assert.equal(webStart.originRef, '');
+    assert.equal(webStart.bound, false, 'web A must not claim B by matching text');
+    assert.equal(larkStart.originRef, 'om_lark_same_text');
+    assert.equal(larkStart.bound, true);
+
+    const replies = await h.waitReply('om_lark_same_text');
+    assert.equal(replies.length, 1);
+    await pause(200);
+    assert.equal(h.lark.replies.length, 1, 'web A produced no Lark receipt');
+    assert.equal(h.lark.replies[0]!.parentId, 'om_lark_same_text');
+  } finally { await h.close(); }
+});
+
+test('14. concurrent resume callbacks atomically claim one pending message; done is idempotent', async () => {
+  const h = await setupHarness();
+  let releaseStart: (() => void) | null = null;
+  const gate = new Promise<void>(resolve => { releaseStart = resolve; });
+  let launches = 0;
+  try {
+    const archived = await h.manager.createThread({ agent: 'claude', cwd: h.dir, title: 'Concurrent resume' });
+    await h.manager.updateThread(archived.id, { archived: true });
+    h.store.larkLink('om_concurrent_card', null, archived.id, { appId: APP_ID });
+    await h.send('om_concurrent_user', 'run exactly once', { parent_id: 'om_concurrent_card' });
+    const notice = (await h.waitReply('om_concurrent_user'))[0]!;
+    const resumeValue = findCallbackValue(JSON.parse(notice.content), 'resume')!;
+    assert.ok(resumeValue);
+
+    (h.manager as any).startTurn = async (threadId: string) => {
+      launches++;
+      assert.equal(threadId, archived.id);
+      await gate;
+      return { turnId: `turn_resume_${launches}` };
+    };
+    const action = cardAction(notice.messageId, resumeValue);
+    const [first, second] = await Promise.all([
+      (h.push as any).handleWsCardAction(action),
+      (h.push as any).handleWsCardAction(action),
+    ]);
+    assert.equal([first, second].filter(r => r.toast.type === 'success').length, 1);
+    assert.equal(launches, 1);
+    const during = await (h.push as any).handleWsCardAction(action);
+    assert.equal(during.toast.type, 'info');
+    assert.equal(launches, 1);
+
+    releaseStart!();
+    await waitFor(() => h.store.larkPending('om_concurrent_user', APP_ID)?.status === 'done', 'pending done');
+    const after = await (h.push as any).handleWsCardAction(action);
+    assert.equal(after.toast.type, 'info');
+    assert.equal(launches, 1);
+  } finally {
+    releaseStart?.();
+    await h.close();
+  }
+});
+
+test('15. pending resume survives restart and a stale claimed state is retried once', async () => {
+  const h = await setupHarness();
+  const archived = await h.manager.createThread({ agent: 'claude', cwd: h.dir, title: 'Restart resume' });
+  await h.manager.updateThread(archived.id, { archived: true });
+  h.store.larkLink('om_restart_resume_card', null, archived.id, { appId: APP_ID });
+  await h.send('om_restart_resume_user', 'resume after restart', { parent_id: 'om_restart_resume_card' });
+  const notice = (await h.waitReply('om_restart_resume_user'))[0]!;
+  const resumeValue = findCallbackValue(JSON.parse(notice.content), 'resume')!;
+  // Simulate a process dying after claiming but before launching the turn.
+  assert.equal(h.store.claimLarkPending('om_restart_resume_user', APP_ID).outcome, 'claimed');
+
+  try {
+    await h.stop();
+    const h2 = await setupHarness({ reuse: { dir: h.dir, profilePath: h.profilePath, lark: h.lark } });
+    try {
+      const ack = decodeCardAck(await h2.lark.sendFrame('card', cardAction(notice.messageId, resumeValue)));
+      assert.equal(ack.toast.type, 'success');
+      await waitFor(() => h2.calls.length === 1, 'one launch after restart');
+      assert.equal(h2.calls[0]!.threadId, archived.id);
+      await waitFor(() => h2.store.larkPending('om_restart_resume_user', APP_ID)?.status === 'done', 'done after restart');
+
+      const before = h2.calls.length;
+      await h2.lark.sendFrame('card', cardAction(notice.messageId, resumeValue));
+      await pause(100);
+      assert.equal(h2.calls.length, before);
+    } finally { await h2.close(); }
+  } catch (err) {
+    await h.lark.close();
+    rmSync(h.dir, { recursive: true, force: true });
+    throw err;
+  }
+});
+
+test('16. start errors never expose raw details; deleted group topics are unbound', async () => {
+  const h = await setupHarness();
+  try {
+    h.store.saveLarkPending({
+      messageId: 'om_pending_ttl', appId: APP_ID, chatId: CHAT, threadId: h.main.id,
+      senderOpenId: OWNER, text: 'expire me', replyInThread: false,
+    });
+    h.store.pruneLarkPending(Date.now() + 8 * 86_400_000);
+    assert.equal(h.store.larkPending('om_pending_ttl', APP_ID), null);
+
+    h.store.larkLink('om_secret_error_card', null, h.main.id, { appId: APP_ID });
+    (h.manager as any).startTurn = async () => { throw new Error('private-fixture-detail at /private/fixture/path'); };
+    await h.send('om_secret_error_user', 'trigger failure', { parent_id: 'om_secret_error_card' });
+    const failure = (await h.waitReply('om_secret_error_user'))[0]!;
+    assert.ok(!failure.content.includes('private-fixture-detail'));
+    assert.ok(!failure.content.includes('/private/fixture/path'));
+    assert.ok(failure.content.includes('请稍后重试'));
+
+    const doomed = await h.manager.createThread({ agent: 'claude', cwd: h.dir, title: 'Dead topic' });
+    h.store.saveLarkPending({
+      messageId: 'om_pending_orphan', appId: APP_ID, chatId: TOPIC_CHAT, threadId: doomed.id,
+      senderOpenId: OWNER, text: 'orphan me', replyInThread: true,
+    });
+    h.store.deleteThread(doomed.id);
+    assert.equal(h.store.larkPending('om_pending_orphan', APP_ID), null);
+    h.store.larkBindTopic(APP_ID, TOPIC_CHAT, 'om_dead_topic', doomed.id);
+    await h.send('om_dead_topic_user', 'hello dead topic', {
+      chat_id: TOPIC_CHAT, chat_type: 'group', thread_id: 'om_dead_topic',
+    });
+    const notice = (await h.waitReply('om_dead_topic_user'))[0]!;
+    assert.ok(notice.content.includes('已删除'));
+    assert.equal(notice.inThread, true);
+    assert.equal(h.store.larkTopicThread(APP_ID, TOPIC_CHAT, 'om_dead_topic'), null);
+  } finally { await h.close(); }
+});
+
+test('17. finished turn routes expire from the in-memory dedupe map', async () => {
+  const h = await setupHarness();
+  try {
+    (h.push as any).turnRoutes.set('turn_old', { finishedAt: Date.now() - 11 * 60_000 });
+    (h.push as any).turnRoutes.set('turn_fresh', { finishedAt: Date.now() - 1000 });
+    (h.push as any).pruneRouteState();
+    assert.equal((h.push as any).turnRoutes.has('turn_old'), false);
+    assert.equal((h.push as any).turnRoutes.has('turn_fresh'), true);
+
+    const cancelled = { routeId: 'route_cancelled', threadId: h.main.id, turnId: null, queueId: 'queue_gone' };
+    (h.push as any).inboundRoutes.set(cancelled.routeId, cancelled);
+    (h.manager as any).threadView = () => ({ queued: [], runningSince: null });
+    (h.manager as any).isTurnStarting = () => false;
+    (h.manager as any).activeTurnId = () => null;
+    (h.push as any).sweepPendingRoutes(h.main.id);
+    assert.equal((h.push as any).inboundRoutes.has(cancelled.routeId), false);
+
+    (h.push as any).turnRoutes.set('turn_app_switch', { finishedAt: Date.now() });
+    (h.push as any).resetForAppChange();
+    assert.equal((h.push as any).turnRoutes.size, 0);
+    assert.equal((h.push as any).inboundRoutes.size, 0);
+  } finally { await h.close(); }
 });

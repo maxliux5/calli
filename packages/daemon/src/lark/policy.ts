@@ -106,7 +106,10 @@ export function parseDmMessage(payload: Record<string, unknown>): ParsedDmMessag
   const senderOpenId = String(obj(sender.sender_id).open_id ?? '').trim();
 
   const message = obj(event.message);
-  const chatType = String(message.chat_type ?? '') === 'group' ? 'group' : 'p2p';
+  const rawChatType = String(message.chat_type ?? '');
+  // Fail closed: an unknown or missing chat type must never be treated as a private chat.
+  if (rawChatType !== 'p2p' && rawChatType !== 'group') return null;
+  const chatType = rawChatType;
   const messageId = String(message.message_id ?? '').trim();
   const chatId = String(message.chat_id ?? '').trim();
   if (!messageId || !chatId || !senderOpenId) return null;

@@ -87,7 +87,7 @@ export class FeishuChat {
   private readonly off: () => void;
   private readonly records: FeishuRecord[] = [];
   /** Feishu messages not yet picked up by a turn, per thread (a busy thread queues them). */
-  private readonly awaiting = new Map<string, Array<{ id: string; text: string }>>();
+  private readonly awaiting = new Map<string, string[]>();
   /** Turn -> the Feishu message it answers, bound when the turn starts; a turn started on the web never matches. */
   private readonly bound = new Map<string, string>();
   private readonly told = new Set<string>();
@@ -171,7 +171,13 @@ export class FeishuChat {
 
   async status(summary = false) {
     const id = await this.identity();
+    const previousAppId = this.cliAppId;
     if (id.appId) this.cliAppId = id.appId;
+    if (this.options.native && id.appId && id.appId !== previousAppId) {
+      // status() can be the first place the CLI reveals its app id; reconcile once immediately
+      // so a legacy consumer cannot survive alongside the native connection.
+      void this.configure().catch(() => undefined);
+    }
     const settings = this.getSettings();
     const unified = this.options.native?.unifiedStatus?.();
     return {
@@ -387,15 +393,15 @@ export class FeishuChat {
       this.record(message.messageId, 'in', threadId, title, 'received');
       void this.run(['im', 'reactions', 'create', '--params', JSON.stringify({ message_id: message.messageId }), '--data', JSON.stringify({ reaction_type: { emoji_type: 'OnIt' } }), '--as', 'bot']).catch(() => undefined);
       const list = this.awaiting.get(threadId) ?? [];
-      list.push({ id: message.messageId, text: text.trim() });
+      list.push(message.messageId);
       this.awaiting.set(threadId, list);
       const isRouter = this.manager.personal.router.status().threadId === threadId;
-      await this.manager.startTurn(threadId, { text, human: true, ...(isRouter ? { fromUser: true } : {}), queue: true });
+      await this.manager.startTurn(threadId, { text, human: true, originRef: message.messageId, ...(isRouter ? { fromUser: true } : {}), queue: true });
     } catch (e) {
       const reason = e instanceof HttpError ? e.message : 'failed';
       this.record(message.messageId, 'in', threadId, title, 'failed', reason);
       if (threadId) this.unawait(threadId, message.messageId);
-      await this.reply(message.messageId, `[Calli] 没能开始：${reason}`, `${message.messageId}:error`, threadId, title);
+      await this.reply(message.messageId, '[Calli] 没能开始，请稍后重试，或回到 Calli 查看当前状态。', `${message.messageId}:error`, threadId, title);
     }
   }
 
@@ -405,17 +411,16 @@ export class FeishuChat {
   private link(threadId: string): string { const base = this.baseUrl(); return base ? `\n\n打开：${base}/#/thread/${encodeURIComponent(threadId)}` : ''; }
 
   private unawait(threadId: string, id: string): void {
-    const rest = (this.awaiting.get(threadId) ?? []).filter(m => m.id !== id);
+    const rest = (this.awaiting.get(threadId) ?? []).filter(m => m !== id);
     if (rest.length) this.awaiting.set(threadId, rest); else this.awaiting.delete(threadId);
   }
 
   private onEvent(ev: StoredEvent): void {
     if (!ev.threadId || this.stopped || this.nativeOwnsMessages()) return;
     if (ev.type === 'turn.started' && ev.turnId) {
-      // The words that started the turn say which Feishu message it is for.
-      const asked = String(ev.data.displayText ?? ev.data.text ?? '').trim();
-      const match = this.awaiting.get(ev.threadId)?.find(m => m.text === asked);
-      if (match) { this.bound.set(ev.turnId, match.id); this.unawait(ev.threadId, match.id); }
+      const originRef = String(ev.data.originRef ?? '');
+      const matched = Boolean(originRef && this.awaiting.get(ev.threadId)?.includes(originRef));
+      if (matched) { this.bound.set(ev.turnId, originRef); this.unawait(ev.threadId, originRef); }
       return;
     }
     if (!this.getSettings().enabled) return;
@@ -449,7 +454,7 @@ export class FeishuChat {
       body = (answer || '（没有文字回答）').slice(0, MAX_REPLY);
       if (answer.length > MAX_REPLY) body += `\n\n…（已截断）${this.link(threadId)}`;
     } else if (end.outcome === 'cancelled') body = '[Calli] 已停止。';
-    else body = `[Calli] 这一轮没跑完${end.message ? `：${String(end.message).slice(0, 500)}` : ''}${this.link(threadId)}`;
+    else body = `[Calli] 这一轮没跑完，请稍后重试，或回到 Calli 查看当前状态。${this.link(threadId)}`;
     void this.reply(target, body, `${threadId}:${ev.seq}`, threadId, title);
   }
 

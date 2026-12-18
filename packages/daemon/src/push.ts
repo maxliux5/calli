@@ -202,6 +202,8 @@ const DIGEST_MAX_ENTRIES = 8;
 const PAIRING_TTL_MS = 10 * 60_000;
 const PAIRING_MAX_ATTEMPTS = 5;
 const NON_OWNER_COOLDOWN_MS = 10 * 60_000;
+const TURN_ROUTE_RETAIN_MS = 10 * 60_000;
+const MAX_TURN_ROUTES = 1000;
 
 const labels: Record<PushKind, string> = {
   approval: '等你批准',
@@ -225,8 +227,8 @@ interface FeishuTurnRoute extends ReplyTarget {
   appId: string;
   threadId: string;
   turnId: string | null;
-  /** Original human text, used only as a compatibility fallback for queue implementations without originRef. */
-  text: string;
+  queueId: string | null;
+  finishedAt: number | null;
   finalSent: boolean;
   sentRequests: Set<string>;
   createdAt: number;
@@ -314,6 +316,7 @@ export class PushService {
   /** Inbound message id -> exact reply destination, retained until restart for duplicate events. */
   private readonly inboundRoutes = new Map<string, FeishuTurnRoute>();
   private readonly turnRoutes = new Map<string, FeishuTurnRoute>();
+  private readonly routeSweepTimers = new Map<string, NodeJS.Timeout>();
   private defaultThreadPromise: Promise<string | null> | null = null;
   private nativeConsumer = false;
   private consumerListener: (() => void) | null = null;
@@ -359,6 +362,7 @@ export class PushService {
       timeoutMs: options.timeoutMs,
     });
     this.loadOpenCards();
+    this.store.resetClaimedLarkPending();
     this.off = manager.subscribe((e) => this.onEvent(e));
     manager.topicSupervision.attachPush(this);
   }
@@ -427,6 +431,7 @@ export class PushService {
       const interval = this.options.nudgeSweepMs ?? 60_000;
       this.nudgeTimer = setInterval(() => {
         void this.nudgeSweep();
+        this.sweepPendingRoutes();
       }, interval);
       this.nudgeTimer.unref?.();
     }
@@ -668,6 +673,7 @@ export class PushService {
     if (appChanged) {
       this.pairing = null;
       this.clearOpenCards();
+      this.resetForAppChange();
     }
     this.cancelRegister();
     this.reconcileNativeConnection();
@@ -678,6 +684,7 @@ export class PushService {
     this.cancelRegister();
     this.pairing = null;
     this.clearOpenCards();
+    this.resetForAppChange();
     this.store.saveHubSetting(SECRET_KEY, '');
     this.saveNativeMeta({ botName: '', botOpenId: '', chatId: '', configureNote: null });
     const prev = this.settings();
@@ -774,6 +781,7 @@ export class PushService {
         configureNote: report.skipped || (report.configured && report.published) ? null : report.issue,
       });
       const prev = this.settings();
+      if (prev.appId !== res.appId) this.resetForAppChange();
       this.store.saveHubSetting(SETTINGS_KEY, {
         ...prev,
         enabled: true,
@@ -1114,19 +1122,21 @@ export class PushService {
     if (!ev.threadId || this.stopped) return;
     const threadId = ev.threadId;
 
+    if (ev.type === 'thread.updated') {
+      this.scheduleRouteSweep(threadId);
+      return;
+    }
+
     if (ev.type === 'turn.started') {
       this.waits.delete(threadId);
       this.cancelDoneTimer(threadId);
       const originRef = String(ev.data.originRef ?? '');
-      let inbound = originRef ? this.inboundRoutes.get(originRef) : undefined;
-      if (!inbound && ev.data.human === true) {
-        // Compatibility fallback for queued turns from older queue state or alternate managers.
-        const asked = String(ev.data.displayText ?? ev.data.text ?? '').trim();
-        inbound = [...this.inboundRoutes.values()].find(route =>
-          route.threadId === threadId && !route.turnId && route.text === asked);
-      }
+      // Only an explicit originRef may claim a Feishu receipt. Guessing from text can bind a
+      // same-text web turn that happens to leave the queue first.
+      const inbound = originRef ? this.inboundRoutes.get(originRef) : undefined;
       if (inbound) {
         inbound.turnId = ev.turnId;
+        inbound.queueId = null;
         if (ev.turnId) this.turnRoutes.set(ev.turnId, inbound);
       }
       this.turnStarts.set(threadId, { turnId: ev.turnId, at: this.now() });
@@ -1163,6 +1173,8 @@ export class PushService {
     // state, quiet hours and the ordinary digest so the answer always reaches the original message.
     const unifiedRoute = ev.turnId ? this.turnRoutes.get(ev.turnId) : undefined;
     if (end && unifiedRoute) {
+      unifiedRoute.finishedAt = this.now();
+      this.pruneRouteState();
       void this.deliverUnifiedTurnEnd(ev, end, unifiedRoute);
       return;
     }
@@ -1868,6 +1880,20 @@ export class PushService {
     route.finalSent = false;
   }
 
+  /** Detailed failures stay in the local daemon log; Feishu gets a stable, generic message. */
+  private logTurnFailure(context: string, err: unknown): void {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(`[lark] ${context}: ${redactSensitive(detail).slice(0, 500)}`);
+  }
+
+  private safeFailureBody(): string {
+    return '请稍后重试，或回到 Calli 查看当前状态。';
+  }
+
+  private safeActionToast(): CardCallbackResponse {
+    return { toast: { type: 'error', content: '操作未完成，请稍后重试或到 Calli 查看' } };
+  }
+
   private errorReason(err: unknown): string {
     if (err instanceof LarkApiError) {
       if (isRateLimited(err)) return 'rate_limit';
@@ -2051,33 +2077,66 @@ export class PushService {
       if (!threadId) return { toast: { type: 'error', content: '线程已过期' } };
       const thread = this.store.getThread(threadId);
       if (!thread) return { toast: { type: 'error', content: '原线程已删除' } };
+      const messageId = parsed.value.mid ?? '';
+      if (!messageId) {
+        // Very old cards without a pending payload can still restore the thread once.
+        try {
+          await this.manager.updateThread(threadId, { archived: false });
+        } catch (err) {
+          this.logTurnFailure('resume without pending payload failed', err);
+          return this.safeActionToast();
+        }
+        return greyResponse('success', '已恢复', '线程', '已恢复');
+      }
+
+      const claim = this.store.claimLarkPending(messageId, s.appId);
+      if (claim.outcome === 'missing') {
+        return greyResponse('info', '恢复请求已过期，请重新发送消息', '线程', '请重新发送这条消息');
+      }
+      if (claim.outcome === 'already') {
+        const done = claim.status === 'done';
+        return greyResponse(
+          'info',
+          done ? '已经处理过了' : '正在继续处理，请勿重复点击',
+          '线程',
+          done ? '已恢复，消息已投递' : '正在继续处理',
+        );
+      }
+      const pending = claim.pending;
+      if (pending.threadId !== threadId) {
+        this.store.releaseLarkPending(messageId, s.appId);
+        return { toast: { type: 'error', content: '恢复请求与线程不匹配' } };
+      }
+
       try {
         await this.manager.updateThread(threadId, { archived: false });
       } catch (err) {
-        return { toast: { type: 'error', content: clipRunes(err instanceof Error ? err.message : '恢复失败', 60) } };
+        this.store.releaseLarkPending(messageId, s.appId);
+        this.logTurnFailure('resume unarchive failed', err);
+        return this.safeActionToast();
       }
-      const pending = parsed.value.mid ? this.store.larkPending(parsed.value.mid, s.appId) : null;
-      if (pending && pending.threadId === threadId) {
-        const pendingMsg: ParsedDmMessage = {
-          messageId: pending.messageId,
-          chatId: pending.chatId,
-          chatType: pending.replyInThread ? 'group' : 'p2p',
-          threadId: pending.replyInThread ? 'pending-topic' : null,
-          senderOpenId: pending.senderOpenId,
-          parentId: null,
-          rootId: null,
-          messageType: 'text',
-          text: pending.text,
-        };
-        const route = this.createRoute(pendingMsg, threadId);
-        route.inThread = pending.replyInThread;
-        void this.launchRoute(route, pending.text)
-          .then(() => this.store.deleteLarkPending(pending.messageId, s.appId))
-          .catch(async (err) => {
-            const reason = err instanceof Error ? err.message : 'failed';
-            await this.replySystemCard(pendingMsg, '没能继续该线程', reason.slice(0, 500), { key: 'resume-error', tone: 'warning', threadId });
-          });
-      }
+
+      const pendingMsg: ParsedDmMessage = {
+        messageId: pending.messageId,
+        chatId: pending.chatId,
+        chatType: pending.replyInThread ? 'group' : 'p2p',
+        threadId: pending.replyInThread ? 'pending-topic' : null,
+        senderOpenId: pending.senderOpenId,
+        parentId: null,
+        rootId: null,
+        messageType: 'text',
+        text: pending.text,
+      };
+      const route = this.createRoute(pendingMsg, threadId);
+      route.inThread = pending.replyInThread;
+      void this.launchRoute(route, pending.text)
+        .then(() => this.store.completeLarkPending(pending.messageId, s.appId))
+        .catch(async (err) => {
+          this.dropRoute(route);
+          this.store.releaseLarkPending(pending.messageId, s.appId);
+          this.logTurnFailure('resume turn start failed', err);
+          await this.replySystemCard(pendingMsg, '没能继续该线程', this.safeFailureBody(), { key: 'resume-error', tone: 'warning', threadId });
+        });
       return greyResponse('success', '已恢复，正在继续', '线程', '已恢复，正在继续处理');
     }
 
@@ -2098,8 +2157,8 @@ export class PushService {
         return greyResponse('success', `已选择：${optionName}`, '审批', `已选择：${optionName}`);
       } catch (err) {
         this.inlineResolved.delete(id);
-        const msg = err instanceof Error ? err.message : '处理失败';
-        return { toast: { type: 'error', content: clipRunes(msg, 60) } };
+        this.logTurnFailure('approval callback failed', err);
+        return this.safeActionToast();
       }
     }
 
@@ -2193,8 +2252,8 @@ export class PushService {
         return greyResponse('success', `已回答：${label}`, kindLabel, `已回答：${label}`);
       } catch (err) {
         this.inlineResolved.delete(id);
-        const msg = err instanceof Error ? err.message : '提交失败';
-        return { toast: { type: 'error', content: clipRunes(msg, 60) } };
+        this.logTurnFailure('input callback failed', err);
+        return this.safeActionToast();
       }
     }
 
@@ -2211,6 +2270,76 @@ export class PushService {
     return new Set([s.recipient, this.legacyFeishuSettings().owner].filter((v): v is string => Boolean(v)));
   }
 
+  private pruneRouteState(): void {
+    const now = this.now();
+    for (const [turnId, route] of this.turnRoutes) {
+      if (route.finishedAt && now - route.finishedAt > TURN_ROUTE_RETAIN_MS) this.turnRoutes.delete(turnId);
+    }
+    if (this.turnRoutes.size > MAX_TURN_ROUTES) {
+      for (const [turnId, route] of this.turnRoutes) {
+        if (this.turnRoutes.size <= MAX_TURN_ROUTES) break;
+        if (route.finishedAt) this.turnRoutes.delete(turnId);
+      }
+      for (const turnId of this.turnRoutes.keys()) {
+        if (this.turnRoutes.size <= MAX_TURN_ROUTES) break;
+        this.turnRoutes.delete(turnId);
+      }
+    }
+  }
+
+  private dropRoute(route: FeishuTurnRoute): void {
+    this.inboundRoutes.delete(route.routeId);
+    if (route.turnId) this.turnRoutes.delete(route.turnId);
+  }
+
+  /** Releases queued receipts whose Web queue item was cancelled or failed before a turn started. */
+  private sweepPendingRoutes(threadId?: string): void {
+    if (this.stopped) return;
+    for (const route of [...this.inboundRoutes.values()]) {
+      if (route.turnId || !route.queueId || (threadId && route.threadId !== threadId)) continue;
+      let view;
+      try { view = this.manager.threadView(route.threadId); } catch { this.dropRoute(route); continue; }
+      const queued = view.queued.find(item => item.id === route.queueId);
+      if (queued?.error) { this.dropRoute(route); continue; }
+      if (!queued && !this.manager.isTurnStarting(route.threadId)
+        && !this.manager.activeTurnId(route.threadId) && !view.runningSince) {
+        this.dropRoute(route);
+      }
+    }
+    this.pruneRouteState();
+  }
+
+  private scheduleRouteSweep(threadId: string): void {
+    if (this.stopped) return;
+    const previous = this.routeSweepTimers.get(threadId);
+    if (previous) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      this.routeSweepTimers.delete(threadId);
+      this.sweepPendingRoutes(threadId);
+    }, 75);
+    timer.unref?.();
+    this.routeSweepTimers.set(threadId, timer);
+  }
+
+  private clearInFlightRouteState(): void {
+    for (const timer of this.routeSweepTimers.values()) clearTimeout(timer);
+    this.routeSweepTimers.clear();
+    this.inboundRoutes.clear();
+    this.turnRoutes.clear();
+  }
+
+  private resetDigestState(): void {
+    if (this.digest.flushTimer) clearTimeout(this.digest.flushTimer);
+    this.digest = {
+      openedAt: 0, cardPostedAt: 0, total: 0, messageId: '', entries: [], dirty: false, flushTimer: null,
+    };
+  }
+
+  private resetForAppChange(): void {
+    this.clearInFlightRouteState();
+    this.resetDigestState();
+  }
+
   private createRoute(msg: ParsedDmMessage, threadId: string): FeishuTurnRoute {
     const appId = this.nativeAppId();
     const route: FeishuTurnRoute = {
@@ -2221,7 +2350,8 @@ export class PushService {
       chatId: msg.chatId,
       inThread: msg.chatType === 'group' && Boolean(msg.threadId),
       turnId: null,
-      text: msg.text,
+      queueId: null,
+      finishedAt: null,
       finalSent: false,
       sentRequests: new Set(),
       createdAt: this.now(),
@@ -2249,7 +2379,6 @@ export class PushService {
   }
 
   private async launchRoute(route: FeishuTurnRoute, text: string): Promise<void> {
-    route.text = text;
     const isRouter = this.manager.personal.router.status().threadId === route.threadId;
     const result = await this.manager.startTurn(route.threadId, {
       text,
@@ -2261,6 +2390,8 @@ export class PushService {
     if ('turnId' in result) {
       route.turnId = result.turnId;
       this.turnRoutes.set(result.turnId, route);
+    } else {
+      route.queueId = result.id;
     }
   }
 
@@ -2273,15 +2404,16 @@ export class PushService {
     const s = this.settings();
     const client = this.ensureNativeClient(s);
     if (!client) return;
+    const safeBody = redactSensitive(body);
     const card = new CardBuilder(title, opts.tone === 'warning' ? 'orange' : 'blue', title)
       .tag(opts.tag ?? 'Calli', 'neutral')
-      .markdown(body);
+      .markdown(safeBody);
     if (opts.action) card.buttons(callbackButton(opts.action.label, 'primary', opts.action.value));
     if (opts.openUrl) {
       const open = pageButton('打开会话', opts.openUrl, 'default');
       if (open) card.appendToLinks(open);
     }
-    const built = card.build(body);
+    const built = card.build(safeBody);
     const idem = stableIdempotencyKey(`system:${opts.key}:${msg.messageId}`);
     try {
       const sent = await this.sendCardReplyWithFallback(
@@ -2336,15 +2468,17 @@ export class PushService {
   private async routeToThread(msg: ParsedDmMessage, threadId: string, text = msg.text): Promise<void> {
     const appId = this.nativeAppId();
     this.store.larkLink(msg.messageId, msg.chatId, threadId, { appId });
-    if (msg.chatType === 'group' && msg.threadId) {
-      this.store.larkBindTopic(appId, msg.chatId, msg.threadId, threadId);
-    }
     const thread = this.store.getThread(threadId);
     if (!thread) {
+      // A deleted target must not keep a group topic permanently bound to a dead thread.
+      if (msg.chatType === 'group' && msg.threadId) this.store.larkUnbindTopic(appId, msg.chatId, msg.threadId);
       await this.replySystemCard(msg, '原线程已删除', '这条消息没有转投其他会话。你可以直接发消息进入默认主对话，或发送 `/new` 新开一个线程。', {
         key: 'deleted', tone: 'warning', tag: '线程已删除',
       });
       return;
+    }
+    if (msg.chatType === 'group' && msg.threadId) {
+      this.store.larkBindTopic(appId, msg.chatId, msg.threadId, threadId);
     }
     if (thread.archivedAt) {
       this.store.saveLarkPending({
@@ -2364,10 +2498,9 @@ export class PushService {
     try {
       await this.launchRoute(route, text);
     } catch (err) {
-      this.inboundRoutes.delete(route.routeId);
-      if (route.turnId) this.turnRoutes.delete(route.turnId);
-      const reason = err instanceof Error ? err.message : 'failed';
-      await this.replySystemCard(msg, '没能开始这一轮', reason.slice(0, 500), { key: 'start-error', tone: 'warning', threadId });
+      this.dropRoute(route);
+      this.logTurnFailure('feishu turn start failed', err);
+      await this.replySystemCard(msg, '没能开始这一轮', this.safeFailureBody(), { key: 'start-error', tone: 'warning', threadId });
     }
   }
 
@@ -2674,5 +2807,7 @@ export class PushService {
     for (const timer of this.doneTimers.values()) clearTimeout(timer);
     this.doneTimers.clear();
     if (this.digest.flushTimer) { clearTimeout(this.digest.flushTimer); this.digest.flushTimer = null; }
+    for (const timer of this.routeSweepTimers.values()) clearTimeout(timer);
+    this.routeSweepTimers.clear();
   }
 }

@@ -580,6 +580,8 @@ export interface FeishuLinkInfo {
   at: number;
 }
 
+export type LarkPendingStatus = 'pending' | 'claimed' | 'done';
+
 export interface FeishuPendingMessage {
   messageId: string;
   appId: string;
@@ -588,8 +590,16 @@ export interface FeishuPendingMessage {
   senderOpenId: string;
   text: string;
   replyInThread: boolean;
+  status: LarkPendingStatus;
   at: number;
 }
+
+export type LarkPendingClaim =
+  | { outcome: 'claimed'; pending: FeishuPendingMessage }
+  | { outcome: 'already'; status: LarkPendingStatus }
+  | { outcome: 'missing' };
+
+const LARK_PENDING_TTL_MS = 7 * 86_400_000;
 
 export class Store {
   readonly dataDir: string;
@@ -1038,8 +1048,11 @@ export class Store {
     this.db.exec(`CREATE TABLE IF NOT EXISTS feishu_pending (
       message_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, chat_id TEXT NOT NULL,
       thread_id TEXT NOT NULL, sender_open_id TEXT NOT NULL, text TEXT NOT NULL,
-      reply_in_thread INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL
+      reply_in_thread INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', at INTEGER NOT NULL
     )`);
+    const pendingColumns = new Set((this.db.prepare('PRAGMA table_info(feishu_pending)').all() as Array<{ name: string }>).map(c => c.name));
+    if (!pendingColumns.has('status')) this.db.exec("ALTER TABLE feishu_pending ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'");
+    this.db.exec('CREATE INDEX IF NOT EXISTS feishu_pending_thread ON feishu_pending (thread_id, at)');
   }
   /** True the first time a message id is seen; Feishu redelivers events, and each message is handled once. */
   larkSeen(messageId: string): boolean {
@@ -1053,6 +1066,7 @@ export class Store {
     this.db.prepare(`DELETE FROM feishu_links WHERE app_id = ? AND message_id IN (
       SELECT message_id FROM feishu_links WHERE app_id = ? ORDER BY at DESC, rowid DESC LIMIT -1 OFFSET 500
     )`).run(appId, appId);
+    this.pruneLarkPending(now);
   }
   larkLink(
     messageId: string,
@@ -1120,6 +1134,10 @@ export class Store {
       .get(appId, chatId, topicId, Date.now() - 30 * 86_400_000) as { thread_id: string } | undefined;
     return row?.thread_id ?? null;
   }
+  larkUnbindTopic(appId: string, chatId: string, topicId: string): void {
+    this.feishuTables();
+    this.db.prepare('DELETE FROM feishu_topics WHERE app_id = ? AND chat_id = ? AND topic_id = ?').run(appId, chatId, topicId);
+  }
   larkDefaultThread(appId: string): string | null {
     const map = this.hubSetting<Record<string, string>>('feishu.defaultThreads', {});
     return typeof map[appId] === 'string' ? map[appId]! : null;
@@ -1128,26 +1146,71 @@ export class Store {
     const map = this.hubSetting<Record<string, string>>('feishu.defaultThreads', {});
     this.saveHubSetting('feishu.defaultThreads', { ...map, [appId]: threadId });
   }
-  saveLarkPending(message: Omit<FeishuPendingMessage, 'at'>): void {
+  saveLarkPending(message: Omit<FeishuPendingMessage, 'at' | 'status'> & { status?: LarkPendingStatus }): void {
     this.feishuTables();
+    const now = Date.now();
     this.db.prepare(`INSERT OR REPLACE INTO feishu_pending
-      (message_id, app_id, chat_id, thread_id, sender_open_id, text, reply_in_thread, at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      (message_id, app_id, chat_id, thread_id, sender_open_id, text, reply_in_thread, status, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(message.messageId, message.appId, message.chatId, message.threadId, message.senderOpenId,
-        message.text, message.replyInThread ? 1 : 0, Date.now());
+        message.text, message.replyInThread ? 1 : 0, message.status ?? 'pending', now);
+    this.pruneLarkPending(now);
   }
-  larkPending(messageId: string, appId = ''): FeishuPendingMessage | null {
+  /** Expired and deleted-thread pending rows never remain eligible for a resume click. */
+  pruneLarkPending(now = Date.now()): void {
     this.feishuTables();
+    this.db.prepare('DELETE FROM feishu_pending WHERE at < ?').run(now - LARK_PENDING_TTL_MS);
+    this.db.prepare(`DELETE FROM feishu_pending
+      WHERE NOT EXISTS (SELECT 1 FROM threads t WHERE t.id = feishu_pending.thread_id)`).run();
+  }
+  private larkPendingRow(messageId: string, appId: string): FeishuPendingMessage | null {
     const row = this.db.prepare('SELECT * FROM feishu_pending WHERE message_id = ? AND app_id = ?')
       .get(messageId, appId) as {
         message_id: string; app_id: string; chat_id: string; thread_id: string;
-        sender_open_id: string; text: string; reply_in_thread: number; at: number;
+        sender_open_id: string; text: string; reply_in_thread: number; status: string; at: number;
       } | undefined;
     if (!row) return null;
     return {
       messageId: row.message_id, appId: row.app_id, chatId: row.chat_id, threadId: row.thread_id,
-      senderOpenId: row.sender_open_id, text: row.text, replyInThread: row.reply_in_thread === 1, at: row.at,
+      senderOpenId: row.sender_open_id, text: row.text, replyInThread: row.reply_in_thread === 1,
+      status: row.status === 'claimed' || row.status === 'done' ? row.status : 'pending', at: row.at,
     };
+  }
+  larkPending(messageId: string, appId = ''): FeishuPendingMessage | null {
+    this.feishuTables();
+    this.pruneLarkPending();
+    return this.larkPendingRow(messageId, appId);
+  }
+  /** Atomic compare-and-set: exactly one concurrent callback can claim a pending message. */
+  claimLarkPending(messageId: string, appId = ''): LarkPendingClaim {
+    this.feishuTables();
+    this.pruneLarkPending();
+    const result = this.db.prepare(`UPDATE feishu_pending SET status = 'claimed'
+      WHERE message_id = ? AND app_id = ? AND status = 'pending' AND at >= ?`)
+      .run(messageId, appId, Date.now() - LARK_PENDING_TTL_MS);
+    if (result.changes === 1) {
+      const pending = this.larkPendingRow(messageId, appId);
+      return pending ? { outcome: 'claimed', pending } : { outcome: 'missing' };
+    }
+    const existing = this.larkPendingRow(messageId, appId);
+    return existing ? { outcome: 'already', status: existing.status } : { outcome: 'missing' };
+  }
+  completeLarkPending(messageId: string, appId = ''): void {
+    this.feishuTables();
+    this.db.prepare("UPDATE feishu_pending SET status = 'done' WHERE message_id = ? AND app_id = ?")
+      .run(messageId, appId);
+  }
+  /** A failed start can be retried by clicking again; a successful start never returns to pending. */
+  releaseLarkPending(messageId: string, appId = ''): void {
+    this.feishuTables();
+    this.db.prepare("UPDATE feishu_pending SET status = 'pending' WHERE message_id = ? AND app_id = ? AND status = 'claimed'")
+      .run(messageId, appId);
+  }
+  /** A process restart means no in-process launch is still running, so claimed rows are retryable. */
+  resetClaimedLarkPending(appId?: string): void {
+    this.feishuTables();
+    if (appId) this.db.prepare("UPDATE feishu_pending SET status = 'pending' WHERE app_id = ? AND status = 'claimed'").run(appId);
+    else this.db.prepare("UPDATE feishu_pending SET status = 'pending' WHERE status = 'claimed'").run();
   }
   deleteLarkPending(messageId: string, appId = ''): void {
     this.feishuTables();
@@ -1336,6 +1399,11 @@ export class Store {
   /** Removes a thread and, through the foreign key, its event log. */
   deleteThread(id: string): void {
     this.db.prepare('DELETE FROM threads WHERE id = ?').run(id);
+    // Message links stay so a reply can report that the original thread was deleted; transient
+    // resume claims and topic bindings must not outlive the thread.
+    this.feishuTables();
+    this.db.prepare('DELETE FROM feishu_pending WHERE thread_id = ?').run(id);
+    this.db.prepare('DELETE FROM feishu_topics WHERE thread_id = ?').run(id);
   }
 
   /** Active threads by default; pass `archived: true` for the archive instead. */

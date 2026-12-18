@@ -165,12 +165,60 @@ test('web turn ahead of a queued Feishu message cannot consume its reply target'
   } finally { await h.close(); }
 });
 
-test('failed turns send an explanation; repeated approval requests only notify once', async () => {
+test('a same-text web turn cannot claim the CLI reply target without originRef', async () => {
   const h = await setup(); try {
-    h.settings(); h.deliver(event('om_failure', 'flaky')); await h.sent(1); assert.match(h.replies()[0].input, /这一轮没跑完/); assert.equal(flag(h.replies()[0], '--message-id'), 'om_failure');
-    h.deliver(event('om_approval', 'approve')); await h.sent(2); const threadId = h.store.feishuThreadOf('om_approval')!, approval = h.store.listEventsOfType(threadId, 'approval.request')[0];
+    h.settings();
+    let startInput: Record<string, unknown> = {};
+    (h.manager as any).startTurn = async (_threadId: string, input: Record<string, unknown>) => {
+      startInput = input;
+      return { turnId: 'stub-turn' };
+    };
+    h.deliver(event('om_same_lark', 'same text'));
+    await wait(() => (h.chat as any).awaiting.get(h.store.larkThreadOf('om_same_lark')!)?.includes('om_same_lark'), 'pending originRef route');
+    assert.equal(startInput.originRef, 'om_same_lark');
+
+    const threadId = h.store.larkThreadOf('om_same_lark')!;
+    h.emitted(threadId, 'turn.started', { text: 'same text', displayText: 'same text', human: true }, 'web-a');
+    h.emitted(threadId, 'message.delta', { messageId: 'web-a-message', role: 'assistant', text: 'web-a-answer' }, 'web-a');
+    h.emitted(threadId, 'turn.done', {}, 'web-a');
+    await pause(200);
+    assert.equal(h.replies().length, 0);
+
+    h.emitted(threadId, 'turn.started', { text: 'same text', displayText: 'same text', human: true, originRef: 'om_same_lark' }, 'lark-b');
+    h.emitted(threadId, 'message.delta', { messageId: 'lark-b-message', role: 'assistant', text: 'lark-b-answer' }, 'lark-b');
+    h.emitted(threadId, 'turn.done', {}, 'lark-b');
+    await h.sent(1);
+    assert.equal(h.replies().length, 1);
+    assert.equal(flag(h.replies()[0], '--message-id'), 'om_same_lark');
+    assert.match(h.replies()[0].input, /lark-b-answer/);
+    assert.ok(!h.replies()[0].input.includes('web-a-answer'));
+  } finally { await h.close(); }
+});
+
+test('failed turns send a safe explanation without provider error details; repeated approval requests only notify once', async () => {
+  const h = await setup(); try {
+    h.settings(); h.deliver(event('om_failure', 'flaky')); await h.sent(1);
+    const failure = h.replies()[0].input;
+    assert.match(failure, /这一轮没跑完/);
+    assert.ok(!failure.includes('upstream connection reset'));
+    assert.equal(flag(h.replies()[0], '--message-id'), 'om_failure');
+    h.deliver(event('om_approval', 'approve')); await h.sent(2); const threadId = h.store.larkThreadOf('om_approval')!, approval = h.store.listEventsOfType(threadId, 'approval.request')[0];
     h.emitted(threadId, 'approval.request', { ...approval.data, title: 'private command must not leave Calli' }, approval.turnId!); await pause(150);
     const waiting = h.replies().filter(call => call.input.includes('等你批准')); assert.equal(waiting.length, 1); assert.ok(!waiting[0].input.includes('private command'));
+  } finally { await h.close(); }
+});
+
+test('turn start failures send a safe explanation without internal error details', async () => {
+  const h = await setup(); try {
+    h.settings();
+    const original = h.manager.startTurn.bind(h.manager);
+    (h.manager as any).startTurn = async () => { throw new Error('private-fixture-detail at /private/fixture/path'); };
+    h.deliver(event('om_start_failure', 'start please')); await h.sent(1);
+    const failure = h.replies()[0].input;
+    assert.match(failure, /没能开始/);
+    assert.ok(!failure.includes('private-fixture-detail'));
+    assert.ok(!failure.includes('/private/fixture/path'));
+    (h.manager as any).startTurn = original;
   } finally { await h.close(); }
 });
 
@@ -417,5 +465,33 @@ test('native consumer for the same app makes the legacy CLI consumer yield; anot
     const separate = await h.chat.status();
     assert.equal(separate.activeEventConsumer, 'feishu-chat');
     assert.equal(separate.unifiedMode, false);
+  } finally { await h.close(); }
+});
+
+test('status discovering the native app id reconciles and stops a late legacy consumer', async () => {
+  let nativeActive = false;
+  let launches = 0;
+  const h = await setup({}, {
+    native: {
+      isActive: () => nativeActive,
+      handlesAppId: (id: string) => id === 'cli_test_app',
+      unifiedStatus: () => ({ defaultThreadId: null, conflictWarning: null }),
+    },
+  });
+  try {
+    (h.chat as any).identity = async () => ({
+      cli: true, configured: true, botReady: true, user: 'ou_owner', appId: 'cli_test_app', reason: null,
+    });
+    (h.chat as any).launch = () => { launches++; };
+    h.settings();
+    await h.chat.configure();
+    assert.equal((h.chat as any).yielded, false);
+    const before = launches;
+
+    nativeActive = true;
+    await h.chat.status();
+    await wait(() => (h.chat as any).yielded === true, 'late app id reconcile');
+    assert.equal(launches, before);
+    assert.equal((await h.chat.status()).activeEventConsumer, 'push-native');
   } finally { await h.close(); }
 });
