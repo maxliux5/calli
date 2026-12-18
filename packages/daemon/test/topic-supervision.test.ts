@@ -2326,3 +2326,41 @@ test('concurrent drift starts for one target create exactly one checker', async 
     await h.close();
   }
 });
+
+test('branch quota ignores done children while unfinished branches still count toward 12', async () => {
+  const h = await setupHarness({});
+  try {
+    const makeFamily = async (title: string, done: boolean) => {
+      const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title });
+      for (let i = 0; i < 12; i++) {
+        const child = await h.manager.createThread({
+          agent: 'fake',
+          cwd: h.dir,
+          title: `${title}-${i}`,
+          forkGroup: main.id,
+          forkKind: 'fork',
+          supervised: true,
+        });
+        if (done) await h.manager.updateThread(child.id, { done: true });
+      }
+      return main;
+    };
+
+    const doneOwner = await makeFamily('已完成分支主对话', true);
+    const spawned = await h.manager.topicSupervision.spawn(doneOwner.id, {
+      agent: 'fake',
+      text: 'continue with a new task after all previous branches were accepted',
+    });
+    assert.ok(spawned.id, '12 done branches must not occupy the active quota');
+
+    const activeOwner = await makeFamily('未完成分支主对话', false);
+    await assert.rejects(
+      h.manager.topicSupervision.spawn(activeOwner.id, { agent: 'fake', text: 'one branch too many' }),
+      /已达上限/,
+    );
+    const children = h.manager.forkFamilyList(activeOwner.id).threads.filter((t) => t.kind !== 'root');
+    assert.equal(children.length, 12, 'rejected spawn creates no thirteenth branch');
+  } finally {
+    await h.close();
+  }
+});
