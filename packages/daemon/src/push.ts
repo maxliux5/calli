@@ -6,7 +6,7 @@ import { turnAnswer } from './coordination.js';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import { attentionOf, turnOrigin, turnOutcome } from './lifecycle.js';
-import type { Store } from './store.js';
+import type { FeishuLinkInfo, Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 import {
   buildAgentDigestCard,
@@ -20,9 +20,12 @@ import {
   buildResolvedCard,
   buildSuperagentBatchCard,
   buildTestCard,
+  callbackButton,
+  CardBuilder,
   clipRunes,
   deskWebUrl,
   oneLine,
+  pageButton,
   redactSensitive,
   threadWebUrl,
   toCliCard as renderCliCard,
@@ -38,6 +41,7 @@ import {
   LarkClient,
   LarkLongConn,
   LarkRegistrar,
+  extractSentMessageId,
   type CardCallbackResponse,
   type LongConnState,
 } from './lark/client.js';
@@ -48,9 +52,12 @@ import {
   matchTextReplyToQuestion,
   parseCardAction,
   parseDmMessage,
+  parseSlashCommand,
+  type ParsedDmMessage,
   type QuietHours,
 } from './lark/policy.js';
 import { SecretBox } from './lark/secret.js';
+import { larkCliProfile, readLarkCliProfiles, type LarkCliProfiles } from './lark/cli-profiles.js';
 
 export type PushTransport = 'native' | 'cli';
 export type DonePushMode = 'off' | 'long' | 'always';
@@ -61,6 +68,8 @@ export interface PushSettings {
   transport: PushTransport;
   appId: string;
   domain: string;
+  /** Optional lark-cli profile used by the legacy transport (for example `calli`). */
+  cliProfile: string;
   recipient: string;
   baseUrl: string;
   waiting: boolean;
@@ -174,6 +183,9 @@ export interface PushServiceOptions {
   handshakeTimeoutMs?: number;
   wsMinBackoffMs?: number;
   registerPollMs?: number;
+  larkConfigPath?: string;
+  /** Called when the native event consumer starts/stops so legacy consumers can yield or resume. */
+  onConsumerChange?: () => void;
 }
 
 const SETTINGS_KEY = 'push';
@@ -207,6 +219,24 @@ const labels: Record<PushKind, string> = {
 };
 
 type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: string | null };
+type ReplyTarget = { messageId: string; chatId: string; inThread: boolean };
+interface FeishuTurnRoute extends ReplyTarget {
+  routeId: string;
+  appId: string;
+  threadId: string;
+  turnId: string | null;
+  /** Original human text, used only as a compatibility fallback for queue implementations without originRef. */
+  text: string;
+  finalSent: boolean;
+  sentRequests: Set<string>;
+  createdAt: number;
+}
+export interface UnifiedFeishuStatus {
+  unifiedMode: boolean;
+  activeEventConsumer: 'push-native' | 'feishu-chat' | 'none';
+  defaultThreadId: string | null;
+  conflictWarning: string | null;
+}
 type QueueItem = {
   record: PushRecord;
   body: string;
@@ -214,6 +244,8 @@ type QueueItem = {
   settings: PushSettings;
   briefText?: string;
   openCardMeta?: Omit<OpenCardRecord, 'messageId' | 'chatId'>;
+  /** When set, this card is a reply to the exact Feishu message that started the turn. */
+  replyTo?: ReplyTarget;
 };
 
 function defaultSettings(): PushSettings {
@@ -222,6 +254,7 @@ function defaultSettings(): PushSettings {
     transport: 'cli',
     appId: '',
     domain: 'feishu',
+    cliProfile: '',
     recipient: '',
     baseUrl: '',
     waiting: true,
@@ -278,7 +311,12 @@ export class PushService {
   private readonly resolvedIds = new Set<string>();
   private readonly nonOwnerNotified = new Map<string, number>();
   private readonly openCards = new Map<string, OpenCardRecord>();
-  private readonly digestMessageIds = new Set<string>();
+  /** Inbound message id -> exact reply destination, retained until restart for duplicate events. */
+  private readonly inboundRoutes = new Map<string, FeishuTurnRoute>();
+  private readonly turnRoutes = new Map<string, FeishuTurnRoute>();
+  private defaultThreadPromise: Promise<string | null> | null = null;
+  private nativeConsumer = false;
+  private consumerListener: (() => void) | null = null;
   private hourly: number[] = [];
   private readonly records: PushRecord[] = [];
   private readonly startedAt: number;
@@ -409,6 +447,63 @@ export class PushService {
     return this.nativeClient;
   }
 
+  private markNativeConsumer(active: boolean): void {
+    if (this.nativeConsumer === active) return;
+    this.nativeConsumer = active;
+    this.consumerListener?.();
+  }
+
+  /** Legacy chat/event consumers consult this before opening another connection for the same app. */
+  onConsumerChange(listener: (() => void) | null): void {
+    this.consumerListener = listener;
+  }
+
+  isNativeEventConsumer(): boolean {
+    return this.nativeConsumer && !this.stopped;
+  }
+
+  nativeAppId(): string {
+    return this.settings().appId.trim();
+  }
+
+  handlesAppId(appId: string | null | undefined): boolean {
+    const ours = this.nativeAppId();
+    return this.isNativeEventConsumer() && Boolean(appId) && Boolean(ours) && appId === ours;
+  }
+
+  managesCliProfile(profileName: string): boolean {
+    if (!this.isNativeEventConsumer()) return false;
+    const profile = larkCliProfile(profileName, this.options.larkConfigPath);
+    return Boolean(profile && this.handlesAppId(profile.appId));
+  }
+
+  larkProfiles(): LarkCliProfiles {
+    return readLarkCliProfiles(this.options.larkConfigPath);
+  }
+
+  defaultThreadId(): string | null {
+    const appId = this.nativeAppId();
+    try {
+      const routerId = this.manager.personal.router.status().threadId;
+      if (routerId) return routerId;
+    } catch { /* personal router is optional in lightweight test harnesses */ }
+    return appId ? this.store.larkDefaultThread(appId) : null;
+  }
+
+  unifiedStatus(): UnifiedFeishuStatus {
+    const s = this.settings();
+    const legacy = this.store.hubSetting<{ enabled?: boolean }>('feishu', {});
+    const warning = this.longConnState.error && /busy|another event|occupied|conflict/i.test(this.longConnState.error)
+      ? this.longConnState.error
+      : null;
+    return {
+      unifiedMode: this.isNativeEventConsumer(),
+      activeEventConsumer: this.isNativeEventConsumer() ? 'push-native' : legacy.enabled ? 'feishu-chat' : 'none',
+      defaultThreadId: this.defaultThreadId(),
+      conflictWarning: warning,
+    };
+  }
+
   private reconcileNativeConnection(): void {
     if (this.stopped) return;
     const s = this.settings();
@@ -418,13 +513,17 @@ export class PushService {
         this.longConn.stop();
         this.longConn = null;
       }
+      this.markNativeConsumer(false);
       this.longConnState = { connected: false, error: null, lastEventAt: this.longConnState.lastEventAt };
       return;
     }
     const prevSig = this.nativeSignature;
     const client = this.ensureNativeClient(s);
-    if (!client) return;
+    if (!client) { this.markNativeConsumer(false); return; }
+    this.markNativeConsumer(true);
     if (this.longConn && prevSig === this.nativeSignature) return;
+    // The app identity can change while the consumer stays active; legacy consumers must re-check.
+    if (prevSig && prevSig !== this.nativeSignature) this.consumerListener?.();
     this.longConn?.stop();
     this.longConn = new LarkLongConn(client, {
       handshakeTimeoutMs: this.options.handshakeTimeoutMs ?? 15_000,
@@ -497,6 +596,12 @@ export class PushService {
         next[key] = input[key].trim();
       }
     }
+    if (input.cliProfile !== undefined) {
+      if (typeof input.cliProfile !== 'string' || !/^[\w-]{0,64}$/.test(input.cliProfile.trim())) {
+        throw new HttpError(400, 'invalid cliProfile');
+      }
+      next.cliProfile = input.cliProfile.trim();
+    }
     if (next.recipient && !/^[\w-]+$/.test(next.recipient)) throw new HttpError(400, 'invalid recipient');
     if (next.baseUrl) {
       let url: URL;
@@ -513,10 +618,13 @@ export class PushService {
 
   // --- Native Credentials, One-click QR Registration, and 6-digit Pairing ---
 
-  async saveCredentials(input: { appId?: unknown; appSecret?: unknown; domain?: unknown }): Promise<NativePushStatus> {
+  async saveCredentials(input: { appId?: unknown; appSecret?: unknown; domain?: unknown; brand?: unknown }): Promise<NativePushStatus> {
     const appId = typeof input.appId === 'string' ? input.appId.trim() : '';
     const rawSecret = typeof input.appSecret === 'string' ? input.appSecret.trim() : '';
-    const domain = typeof input.domain === 'string' && input.domain.trim() ? input.domain.trim() : this.settings().domain;
+    const domainInput = typeof input.domain === 'string' && input.domain.trim()
+      ? input.domain
+      : typeof input.brand === 'string' && input.brand.trim() ? input.brand : this.settings().domain;
+    const domain = domainInput.trim();
     if (!appId || appId.length > 128 || /\s/.test(appId)) throw new HttpError(400, 'invalid appId');
     if (!isSafeDomainInput(domain)) throw new HttpError(400, 'invalid domain');
 
@@ -759,13 +867,15 @@ export class PushService {
   private runCli(args: string[], input = ''): Promise<string> {
     const env = { ...(this.options.env ?? process.env) };
     const executable = this.options.executable ?? env.CALLI_LARK_CLI ?? 'lark-cli';
+    const profile = this.settings().cliProfile;
+    const fullArgs = profile && profile !== 'default' ? ['--profile', profile, ...args] : args;
     for (const key of Object.keys(env)) {
       if (key === 'CALLI_TOKEN' || key.startsWith('CALLI_')) delete env[key];
     }
     return new Promise((resolve, reject) => {
       const child = execFile(
         executable,
-        args,
+        fullArgs,
         { env, timeout: this.options.timeoutMs ?? 15000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, signal: this.abort.signal },
         (error, stdout) => {
           // Never expose CLI output or the execFile error message: either may contain credentials.
@@ -815,6 +925,7 @@ export class PushService {
     const id = await this.identity();
     return {
       ...id,
+      ...this.unifiedStatus(),
       transport: s.transport,
       native: this.nativeStatus(),
       openCards: this.openCards.size,
@@ -1006,6 +1117,18 @@ export class PushService {
     if (ev.type === 'turn.started') {
       this.waits.delete(threadId);
       this.cancelDoneTimer(threadId);
+      const originRef = String(ev.data.originRef ?? '');
+      let inbound = originRef ? this.inboundRoutes.get(originRef) : undefined;
+      if (!inbound && ev.data.human === true) {
+        // Compatibility fallback for queued turns from older queue state or alternate managers.
+        const asked = String(ev.data.displayText ?? ev.data.text ?? '').trim();
+        inbound = [...this.inboundRoutes.values()].find(route =>
+          route.threadId === threadId && !route.turnId && route.text === asked);
+      }
+      if (inbound) {
+        inbound.turnId = ev.turnId;
+        if (ev.turnId) this.turnRoutes.set(ev.turnId, inbound);
+      }
       this.turnStarts.set(threadId, { turnId: ev.turnId, at: this.now() });
       return;
     }
@@ -1036,8 +1159,16 @@ export class PushService {
     const origin = turnOrigin(started ?? { data: ev.data });
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
 
+    // A turn started by a Feishu message owns its result receipt. This bypasses done=off, read
+    // state, quiet hours and the ordinary digest so the answer always reaches the original message.
+    const unifiedRoute = ev.turnId ? this.turnRoutes.get(ev.turnId) : undefined;
+    if (end && unifiedRoute) {
+      void this.deliverUnifiedTurnEnd(ev, end, unifiedRoute);
+      return;
+    }
+
     const settings = this.settings();
-    if (!settings.enabled) return;
+    if (!settings.enabled && !unifiedRoute) return;
 
     if (ev.type === 'approval.request' || ev.type === 'input.request') {
       const requestId = String(ev.data.approvalId ?? ev.data.inputId ?? '');
@@ -1045,7 +1176,7 @@ export class PushService {
       const already = pending.size > 0;
       pending.add(requestId);
       this.waits.set(threadId, pending);
-      if (!settings.waiting) return;
+      if (!settings.waiting && !unifiedRoute) return;
       const attention = attentionOf({
         waiting: true,
         waitingReason: ev.type === 'approval.request' ? 'approval' : ev.data.kind === 'plan' ? 'plan' : 'question',
@@ -1054,12 +1185,19 @@ export class PushService {
       });
       const kind = attention!.kind as 'approval' | 'question' | 'plan';
       const snoozed = this.store.getThread(threadId)?.snoozedUntil;
-      if (snoozed && Date.parse(snoozed) > this.now()) return;
+      if (snoozed && Date.parse(snoozed) > this.now() && !unifiedRoute) return;
       // Check supervised child muting before per-thread dedupe so every pending child request arms its own fallback.
-      if (this.manager.topicSupervision.shouldMuteRawPush(threadId, kind, ev)) return;
-      if (already) return;
-      if (this.manager.personal.supervision.shouldDeferRawPush(threadId, kind, ev)) return;
-      this.enqueueInteraction(kind, threadId, ev, requestId);
+      if (!unifiedRoute && this.manager.topicSupervision.shouldMuteRawPush(threadId, kind, ev)) return;
+      if (already && !unifiedRoute) return;
+      if (!unifiedRoute && this.manager.personal.supervision.shouldDeferRawPush(threadId, kind, ev)) return;
+      if (unifiedRoute) {
+        if (!requestId || !unifiedRoute.sentRequests.has(requestId)) {
+          if (requestId) unifiedRoute.sentRequests.add(requestId);
+          this.enqueueInteraction(kind, threadId, ev, requestId, unifiedRoute);
+        }
+      } else {
+        this.enqueueInteraction(kind, threadId, ev, requestId);
+      }
       return;
     }
 
@@ -1259,7 +1397,7 @@ export class PushService {
         d.cardPostedAt = now;
         d.dirty = false;
         if (sent.chatId) this.saveNativeMeta({ chatId: sent.chatId });
-        if (sent.messageId) this.store.feishuLink(sent.messageId, sent.chatId || null, entry.threadId);
+        if (sent.messageId) this.store.larkLink(sent.messageId, sent.chatId || null, entry.threadId, { appId: settings.appId });
         record.result = 'sent'; record.reason = null;
         this.armDigestFlush(windowOpened, sent.messageId);
       } catch (err) {
@@ -1279,7 +1417,7 @@ export class PushService {
     if (!mustPostFresh) {
       try {
         await client.updateCard(d.messageId, digestCard.json, this.abort.signal);
-        this.digestMessageIds.add(d.messageId);
+        this.store.larkMarkMulti(d.messageId, settings.appId);
         record.result = 'sent'; record.reason = null;
         this.armDigestFlush(windowOpened, d.messageId);
         return;
@@ -1301,7 +1439,9 @@ export class PushService {
       d.messageId = sent.messageId;
       d.cardPostedAt = now;
       d.dirty = false;
-      if (sent.messageId) this.digestMessageIds.add(sent.messageId);
+      if (sent.messageId) {
+        this.store.larkLink(sent.messageId, sent.chatId || null, d.entries[0]?.threadId ?? '', { appId: settings.appId, kind: 'multi' });
+      }
       record.result = 'sent'; record.reason = null;
       this.armDigestFlush(windowOpened, sent.messageId);
     } catch (err) {
@@ -1348,7 +1488,9 @@ export class PushService {
       d.messageId = sent.messageId;
       d.cardPostedAt = this.now();
       d.dirty = false;
-      if (sent.messageId) this.digestMessageIds.add(sent.messageId);
+      if (sent.messageId) {
+        this.store.larkLink(sent.messageId, sent.chatId || null, d.entries[0]?.threadId ?? '', { appId: settings.appId, kind: 'multi' });
+      }
     } catch { /* silent best effort */ }
   }
 
@@ -1359,6 +1501,7 @@ export class PushService {
     threadId: string,
     ev: StoredEvent,
     requestId: string,
+    route?: FeishuTurnRoute,
   ): void {
     const settings = this.settings();
     const now = this.now();
@@ -1448,6 +1591,11 @@ export class PushService {
           }
         : undefined,
     });
+    if (route) {
+      this.queue[this.queue.length - 1]!.replyTo = {
+        messageId: route.messageId, chatId: route.chatId, inThread: route.inThread,
+      };
+    }
     void this.drain();
   }
 
@@ -1604,6 +1752,122 @@ export class PushService {
     }
   }
 
+  private async sendCardReplyWithFallback(
+    client: LarkClient,
+    messageId: string,
+    card: BuiltCard,
+    idempotencyKey: string,
+    inThread: boolean,
+  ): Promise<{ messageId: string; chatId: string }> {
+    try {
+      return await client.replyMessage(messageId, 'interactive', card.json, idempotencyKey, inThread, this.abort.signal);
+    } catch (err) {
+      if (isCardRefused(err)) {
+        return await client.replyMessage(
+          messageId,
+          'text',
+          JSON.stringify({ text: card.fallback }),
+          stableIdempotencyKey(`fb:${idempotencyKey}`),
+          inThread,
+          this.abort.signal,
+        );
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Final receipt for a Feishu-started turn. This is deliberately independent of the ordinary
+   * completion gates: an explicit human message always gets one answer under that same message.
+   */
+  private async deliverUnifiedTurnEnd(
+    ev: StoredEvent,
+    end: NonNullable<ReturnType<typeof turnOutcome>>,
+    route: FeishuTurnRoute,
+  ): Promise<void> {
+    if (route.finalSent || this.stopped) return;
+    route.finalSent = true;
+    const settings = this.settings();
+    const client = this.ensureNativeClient(settings);
+    if (!client) { route.finalSent = false; return; }
+    const thread = this.store.getThread(route.threadId);
+    const now = this.now();
+    const started = ev.turnId
+      ? this.store.listEventsOfType(route.threadId, 'turn.started').find(e => e.turnId === ev.turnId)
+      : undefined;
+    const startMs = started?.ts ? Date.parse(started.ts) : route.createdAt;
+    const durationMs = Math.max(0, now - (Number.isFinite(startMs) ? startMs : route.createdAt));
+    const openUrl = threadWebUrl(settings.baseUrl, route.threadId);
+    const title = thread?.title || 'Calli';
+    const agent = thread?.agent || 'Calli';
+    let card: BuiltCard;
+    let kind: PushKind = 'done';
+    if (end.outcome === 'ok') {
+      const answer = turnAnswer(this.store.listEvents(route.threadId, 0, -1), ev.turnId, 12_000) || '（没有文字回答）';
+      card = buildAgentDoneCard({
+        threadTitle: title,
+        agent,
+        durationMs,
+        time: this.formatTime(now),
+        nowMs: now,
+        answer,
+        openUrl,
+        privacyMode: settings.privacyMode,
+        canReply: true,
+      });
+    } else if (end.outcome === 'cancelled') {
+      kind = 'confirmation';
+      card = buildNoticeCard({
+        title,
+        tagLabel: '已停止',
+        subtitle: agent,
+        body: '这一轮已停止。可以直接回复这条消息继续。',
+        openUrl,
+        nowMs: now,
+      });
+    } else {
+      kind = 'failure';
+      card = buildFailureCard({
+        threadTitle: title,
+        agent,
+        time: this.formatTime(now),
+        nowMs: now,
+        errorMessage: end.message ? String(end.message).slice(0, 500) : '',
+        openUrl,
+        privacyMode: settings.privacyMode,
+      });
+    }
+
+    const key = `feishu-turn:${ev.turnId ?? route.routeId}:${ev.seq}`;
+    const record: PushRecord = {
+      key, at: new Date(now).toISOString(), kind, threadId: route.threadId,
+      title, result: 'queued', reason: null,
+    };
+    this.records.unshift(record);
+    this.records.splice(20);
+
+    const idem = stableIdempotencyKey(key);
+    for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
+      try {
+        const sent = await this.sendCardReplyWithFallback(client, route.messageId, card, idem, route.inThread);
+        const chatId = sent.chatId || route.chatId;
+        if (chatId) this.saveNativeMeta({ chatId });
+        if (sent.messageId) {
+          this.store.larkLink(sent.messageId, chatId || null, route.threadId, { appId: route.appId });
+        }
+        record.result = 'sent'; record.reason = null;
+        this.lastThreadPush.set(route.threadId, now);
+        void client.react(route.messageId, 'DONE', this.abort.signal).catch(() => undefined);
+        return;
+      } catch (err) {
+        record.result = attempt === 2 ? 'failed' : 'queued';
+        record.reason = this.errorReason(err);
+        if (attempt < 2) await this.waitRetry(attempt);
+      }
+    }
+    route.finalSent = false;
+  }
+
   private errorReason(err: unknown): string {
     if (err instanceof LarkApiError) {
       if (isRateLimited(err)) return 'rate_limit';
@@ -1622,7 +1886,7 @@ export class PushService {
     try {
       while (this.queue.length && !this.stopped) {
         const item = this.queue.shift()!;
-        const { record, body, card, settings, briefText, openCardMeta } = item;
+        const { record, body, card, settings, briefText, openCardMeta, replyTo } = item;
 
         if (this.isNativeMode(settings)) {
           if (openCardMeta && this.resolvedIds.has(openCardMeta.requestId)) {
@@ -1632,7 +1896,7 @@ export class PushService {
           }
           const client = this.ensureNativeClient(settings);
           const recipient = settings.recipient;
-          if (!client || !recipient) {
+          if (!client || (!recipient && !replyTo)) {
             record.result = 'failed';
             record.reason = !client ? 'bot_not_ready' : 'recipient_missing';
             continue;
@@ -1641,9 +1905,17 @@ export class PushService {
           for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
             try {
               const sent = card
-                ? await this.sendCardWithFallback(client, recipient, card, idem)
-                : await client.sendMessage('open_id', recipient, 'text', JSON.stringify({ text: body }), idem, this.abort.signal);
-              if (sent.chatId) this.saveNativeMeta({ chatId: sent.chatId });
+                ? replyTo
+                  ? await this.sendCardReplyWithFallback(client, replyTo.messageId, card, idem, replyTo.inThread)
+                  : await this.sendCardWithFallback(client, recipient, card, idem)
+                : replyTo
+                  ? await client.replyMessage(replyTo.messageId, 'text', JSON.stringify({ text: body }), idem, replyTo.inThread, this.abort.signal)
+                  : await client.sendMessage('open_id', recipient, 'text', JSON.stringify({ text: body }), idem, this.abort.signal);
+              const chatId = sent.chatId || replyTo?.chatId || '';
+              if (chatId) this.saveNativeMeta({ chatId });
+              if (sent.messageId && record.threadId) {
+                this.store.larkLink(sent.messageId, chatId || null, record.threadId, { appId: settings.appId });
+              }
               if (openCardMeta && sent.messageId) {
                 if (this.resolvedIds.has(openCardMeta.requestId)) {
                   const grey = buildResolvedCard({
@@ -1655,7 +1927,7 @@ export class PushService {
                   });
                   await client.updateCard(sent.messageId, grey.json, this.abort.signal).catch(() => undefined);
                 } else {
-                  this.recordOpenCard({ ...openCardMeta, messageId: sent.messageId, chatId: sent.chatId });
+                  this.recordOpenCard({ ...openCardMeta, messageId: sent.messageId, chatId });
                 }
               }
               if (briefText !== undefined && (record.kind === 'morning' || record.kind === 'evening')) {
@@ -1684,6 +1956,7 @@ export class PushService {
         let markdownOnly = !card;
         for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
           try {
+            let output = '';
             if (!markdownOnly && card) {
               const cliCard = toCliCard(card);
               const args = [
@@ -1691,21 +1964,23 @@ export class PushService {
                 '--msg-type', 'interactive', '--content', '-', '--idempotency-key', idem,
               ];
               try {
-                await this.runCli(args, cliCard.json);
+                output = await this.runCli(args, cliCard.json);
               } catch (cardError) {
                 markdownOnly = true;
                 if (!card.fallback) throw cardError;
-                await this.runCli([
+                output = await this.runCli([
                   'im', '+messages-send', '--as', 'bot', '--user-id', recipient,
                   '--markdown', '-', '--idempotency-key', idem,
                 ], body || card.fallback);
               }
             } else {
-              await this.runCli([
+              output = await this.runCli([
                 'im', '+messages-send', '--as', 'bot', '--user-id', recipient,
                 '--markdown', '-', '--idempotency-key', idem,
               ], body || card?.fallback || '');
             }
+            const sentId = extractSentMessageId(output);
+            if (sentId && record.threadId) this.store.larkLink(sentId, null, record.threadId);
             if (briefText !== undefined && (record.kind === 'morning' || record.kind === 'evening')) {
               const last = this.store.hubSetting<Partial<Record<BriefKind, LastPersonalBrief>>>(LAST_BRIEF_KEY, {});
               this.store.saveHubSetting(LAST_BRIEF_KEY, { ...last, [record.kind]: { text: briefText, sentAt: new Date(this.now()).toISOString() } });
@@ -1739,7 +2014,7 @@ export class PushService {
 
   // --- Interactive Card Callbacks (3s inline response over WebSocket) ---
 
-  private handleWsCardAction(payload: Record<string, unknown>): CardCallbackResponse | null {
+  private async handleWsCardAction(payload: Record<string, unknown>): Promise<CardCallbackResponse | null> {
     const parsed = parseCardAction(payload);
     if (!parsed) return { toast: { type: 'info', content: '卡片已过期' } };
     // Feishu carries an overflow entry's own value in action.option as a query string.
@@ -1748,7 +2023,7 @@ export class PushService {
     }
 
     const s = this.settings();
-    if (!s.recipient || parsed.operatorOpenId !== s.recipient) {
+    if (!this.authorizedOwners(s).has(parsed.operatorOpenId)) {
       return { toast: { type: 'warning', content: '仅绑定主人可操作此卡片' } };
     }
 
@@ -1757,7 +2032,7 @@ export class PushService {
     if (!id) return { toast: { type: 'info', content: '卡片已过期' } };
 
     const openCard = this.openCards.get(id);
-    const threadId = openCard?.threadId ?? null;
+    const threadId = openCard?.threadId ?? (kind === 'resume' ? id : null);
     const threadTitle = openCard?.threadTitle ?? (threadId ? this.store.getThread(threadId)?.title : null) ?? 'Calli';
     const openUrl = threadWebUrl(s.baseUrl, threadId);
 
@@ -1771,6 +2046,40 @@ export class PushService {
       });
       return { toast: { type: toastType, content: toastText }, card: { type: 'raw', data: card.raw } };
     };
+
+    if (kind === 'resume') {
+      if (!threadId) return { toast: { type: 'error', content: '线程已过期' } };
+      const thread = this.store.getThread(threadId);
+      if (!thread) return { toast: { type: 'error', content: '原线程已删除' } };
+      try {
+        await this.manager.updateThread(threadId, { archived: false });
+      } catch (err) {
+        return { toast: { type: 'error', content: clipRunes(err instanceof Error ? err.message : '恢复失败', 60) } };
+      }
+      const pending = parsed.value.mid ? this.store.larkPending(parsed.value.mid, s.appId) : null;
+      if (pending && pending.threadId === threadId) {
+        const pendingMsg: ParsedDmMessage = {
+          messageId: pending.messageId,
+          chatId: pending.chatId,
+          chatType: pending.replyInThread ? 'group' : 'p2p',
+          threadId: pending.replyInThread ? 'pending-topic' : null,
+          senderOpenId: pending.senderOpenId,
+          parentId: null,
+          rootId: null,
+          messageType: 'text',
+          text: pending.text,
+        };
+        const route = this.createRoute(pendingMsg, threadId);
+        route.inThread = pending.replyInThread;
+        void this.launchRoute(route, pending.text)
+          .then(() => this.store.deleteLarkPending(pending.messageId, s.appId))
+          .catch(async (err) => {
+            const reason = err instanceof Error ? err.message : 'failed';
+            await this.replySystemCard(pendingMsg, '没能继续该线程', reason.slice(0, 500), { key: 'resume-error', tone: 'warning', threadId });
+          });
+      }
+      return greyResponse('success', '已恢复，正在继续', '线程', '已恢复，正在继续处理');
+    }
 
     if (kind === 'ap') {
       const optionId = parsed.value.opt ?? '';
@@ -1892,21 +2201,234 @@ export class PushService {
     return { toast: { type: 'info', content: '未知操作' } };
   }
 
-  // --- Inbound DM Handling (Pairing, Text Reply to Question Card, Reply to Done Card) ---
+  // --- Inbound Message Routing (owner gate, slash commands, cards, topics, default main) ---
+
+  private legacyFeishuSettings(): { owner?: string; agent?: string; cwd?: string } {
+    return this.store.hubSetting<{ owner?: string; agent?: string; cwd?: string }>('feishu', {});
+  }
+
+  private authorizedOwners(s: PushSettings): Set<string> {
+    return new Set([s.recipient, this.legacyFeishuSettings().owner].filter((v): v is string => Boolean(v)));
+  }
+
+  private createRoute(msg: ParsedDmMessage, threadId: string): FeishuTurnRoute {
+    const appId = this.nativeAppId();
+    const route: FeishuTurnRoute = {
+      routeId: msg.messageId,
+      appId,
+      threadId,
+      messageId: msg.messageId,
+      chatId: msg.chatId,
+      inThread: msg.chatType === 'group' && Boolean(msg.threadId),
+      turnId: null,
+      text: msg.text,
+      finalSent: false,
+      sentRequests: new Set(),
+      createdAt: this.now(),
+    };
+    this.inboundRoutes.set(route.routeId, route);
+    if (this.inboundRoutes.size > 500) {
+      const oldest = this.inboundRoutes.keys().next().value;
+      if (oldest) this.inboundRoutes.delete(oldest);
+    }
+    return route;
+  }
+
+  /** A text answer to a question card belongs to the turn that asked it; retarget the one receipt. */
+  private bindQuestionAnswerRoute(msg: ParsedDmMessage, threadId: string, turnId: string | null): void {
+    const actualTurn = turnId ?? this.manager.activeTurnId(threadId);
+    let route = actualTurn ? this.turnRoutes.get(actualTurn) : undefined;
+    if (!route) {
+      route = this.createRoute(msg, threadId);
+      route.turnId = actualTurn;
+      if (actualTurn) this.turnRoutes.set(actualTurn, route);
+    }
+    route.messageId = msg.messageId;
+    route.chatId = msg.chatId;
+    route.inThread = msg.chatType === 'group' && Boolean(msg.threadId);
+  }
+
+  private async launchRoute(route: FeishuTurnRoute, text: string): Promise<void> {
+    route.text = text;
+    const isRouter = this.manager.personal.router.status().threadId === route.threadId;
+    const result = await this.manager.startTurn(route.threadId, {
+      text,
+      human: true,
+      queue: true,
+      originRef: route.routeId,
+      ...(isRouter ? { fromUser: true } : {}),
+    });
+    if ('turnId' in result) {
+      route.turnId = result.turnId;
+      this.turnRoutes.set(result.turnId, route);
+    }
+  }
+
+  private async replySystemCard(
+    msg: ParsedDmMessage,
+    title: string,
+    body: string,
+    opts: { key: string; tone?: 'info' | 'warning'; tag?: string; threadId?: string; action?: { label: string; value: Record<string, unknown> }; openUrl?: string } = { key: 'notice' },
+  ): Promise<void> {
+    const s = this.settings();
+    const client = this.ensureNativeClient(s);
+    if (!client) return;
+    const card = new CardBuilder(title, opts.tone === 'warning' ? 'orange' : 'blue', title)
+      .tag(opts.tag ?? 'Calli', 'neutral')
+      .markdown(body);
+    if (opts.action) card.buttons(callbackButton(opts.action.label, 'primary', opts.action.value));
+    if (opts.openUrl) {
+      const open = pageButton('打开会话', opts.openUrl, 'default');
+      if (open) card.appendToLinks(open);
+    }
+    const built = card.build(body);
+    const idem = stableIdempotencyKey(`system:${opts.key}:${msg.messageId}`);
+    try {
+      const sent = await this.sendCardReplyWithFallback(
+        client, msg.messageId, built, idem, msg.chatType === 'group' && Boolean(msg.threadId),
+      );
+      if (sent.messageId && opts.threadId) {
+        this.store.larkLink(sent.messageId, sent.chatId || msg.chatId, opts.threadId, { appId: this.nativeAppId() });
+      }
+    } catch { /* best effort user-facing notice */ }
+  }
+
+  private async resolveTurnConfig(): Promise<{ agent: string; cwd: string } | null> {
+    const legacy = this.legacyFeishuSettings();
+    if (legacy.agent && legacy.cwd && this.manager.hasAgent(legacy.agent)) {
+      return { agent: legacy.agent, cwd: legacy.cwd };
+    }
+    try {
+      const settings = await this.manager.personal.resolvedSettings();
+      if (settings.agent && settings.directory && this.manager.hasAgent(settings.agent)) {
+        return { agent: settings.agent, cwd: settings.directory };
+      }
+    } catch { /* no personal agent configured */ }
+    const routerId = this.manager.personal.router.status().threadId;
+    const routerThread = routerId ? this.store.getThread(routerId) : null;
+    return routerThread ? { agent: routerThread.agent, cwd: routerThread.cwd } : null;
+  }
+
+  /** Personal Router main conversation first; otherwise one durable per-app default thread. */
+  private async resolveDefaultThread(): Promise<string | null> {
+    if (this.defaultThreadPromise) return this.defaultThreadPromise;
+    this.defaultThreadPromise = (async () => {
+      const appId = this.nativeAppId();
+      try {
+        const routerId = await this.manager.personal.router.ensureThread();
+        if (routerId && this.store.getThread(routerId)) {
+          this.store.saveLarkDefaultThread(appId, routerId);
+          return routerId;
+        }
+      } catch { /* fall back to the durable Feishu default */ }
+
+      const stored = this.store.larkDefaultThread(appId);
+      if (stored && this.store.getThread(stored)) return stored;
+      const config = await this.resolveTurnConfig();
+      if (!config) return null;
+      const created = await this.manager.createThread({ ...config, title: '飞书主对话' });
+      this.store.saveLarkDefaultThread(appId, created.id);
+      return created.id;
+    })().finally(() => { this.defaultThreadPromise = null; });
+    return this.defaultThreadPromise;
+  }
+
+  private async routeToThread(msg: ParsedDmMessage, threadId: string, text = msg.text): Promise<void> {
+    const appId = this.nativeAppId();
+    this.store.larkLink(msg.messageId, msg.chatId, threadId, { appId });
+    if (msg.chatType === 'group' && msg.threadId) {
+      this.store.larkBindTopic(appId, msg.chatId, msg.threadId, threadId);
+    }
+    const thread = this.store.getThread(threadId);
+    if (!thread) {
+      await this.replySystemCard(msg, '原线程已删除', '这条消息没有转投其他会话。你可以直接发消息进入默认主对话，或发送 `/new` 新开一个线程。', {
+        key: 'deleted', tone: 'warning', tag: '线程已删除',
+      });
+      return;
+    }
+    if (thread.archivedAt) {
+      this.store.saveLarkPending({
+        messageId: msg.messageId, appId, chatId: msg.chatId, threadId,
+        senderOpenId: msg.senderOpenId, text, replyInThread: msg.chatType === 'group' && Boolean(msg.threadId),
+      });
+      await this.replySystemCard(msg, '原线程已归档', '消息已保留。恢复线程后会继续处理这一条。', {
+        key: 'archived', tone: 'warning', tag: '已归档', threadId,
+        action: { label: '恢复并继续', value: { a: 'resume', id: threadId, mid: msg.messageId } },
+      });
+      return;
+    }
+
+    const route = this.createRoute(msg, threadId);
+    const client = this.ensureNativeClient(this.settings());
+    void client?.react(msg.messageId, 'OnIt', this.abort.signal).catch(() => undefined);
+    try {
+      await this.launchRoute(route, text);
+    } catch (err) {
+      this.inboundRoutes.delete(route.routeId);
+      if (route.turnId) this.turnRoutes.delete(route.turnId);
+      const reason = err instanceof Error ? err.message : 'failed';
+      await this.replySystemCard(msg, '没能开始这一轮', reason.slice(0, 500), { key: 'start-error', tone: 'warning', threadId });
+    }
+  }
+
+  private async handleSlashCommand(msg: ParsedDmMessage, command: { command: 'new' | 'main'; rest: string }): Promise<void> {
+    const appId = this.nativeAppId();
+    let threadId: string | null = null;
+    if (command.command === 'new') {
+      const config = await this.resolveTurnConfig();
+      if (!config) {
+        await this.replySystemCard(msg, '还不能新开线程', '请先在 Calli 的飞书设置中选择 agent 和工作目录。', { key: 'no-config', tone: 'warning' });
+        return;
+      }
+      const created = await this.manager.createThread({
+        ...config,
+        title: command.rest.replace(/\s+/g, ' ').slice(0, 40) || '飞书新对话',
+      });
+      threadId = created.id;
+    } else {
+      threadId = await this.resolveDefaultThread();
+    }
+    if (!threadId) {
+      await this.replySystemCard(msg, '默认主对话不可用', '请先在 Calli 的飞书设置中选择 agent 和工作目录。', { key: 'no-main', tone: 'warning' });
+      return;
+    }
+
+    if (command.rest) {
+      await this.routeToThread(msg, threadId, command.rest);
+      return;
+    }
+    this.store.larkLink(msg.messageId, msg.chatId, threadId, { appId });
+    if (msg.chatType === 'group' && msg.threadId) this.store.larkBindTopic(appId, msg.chatId, msg.threadId, threadId);
+    void this.ensureNativeClient(this.settings())?.react(msg.messageId, 'DONE', this.abort.signal).catch(() => undefined);
+    const thread = this.store.getThread(threadId);
+    await this.replySystemCard(
+      msg,
+      command.command === 'new' ? '已新开线程' : '已回到默认主对话',
+      command.command === 'new' ? '直接回复这张卡片或在原消息下继续，即可接着这个线程聊。' : '接下来在这个话题里的消息会进入默认主对话。',
+      {
+        key: `slash-${command.command}`, tag: command.command === 'new' ? '新线程' : '主对话', threadId,
+        openUrl: threadWebUrl(this.settings().baseUrl, threadId),
+      },
+    );
+    if (thread?.archivedAt) {
+      // The command itself has no user text to replay; the resume action remains available on future messages.
+      return;
+    }
+  }
 
   private async handleWsEvent(payload: Record<string, unknown>): Promise<void> {
     if (this.stopped) return;
     const msg = parseDmMessage(payload);
     if (!msg || !msg.text) return;
-    if (!this.store.feishuSeen(msg.messageId)) return;
+    if (!this.store.larkSeen(msg.messageId)) return;
 
     const s = this.settings();
     const client = this.ensureNativeClient(s);
     if (!client) return;
 
-    // 1. Active 6-digit pairing code flow.
+    // 1. Active 6-digit pairing code flow (private chat only).
     const activePair = this.activePairing();
-    if (activePair && this.pairing) {
+    if (activePair && this.pairing && msg.chatType === 'p2p') {
       if (msg.text === this.pairing.code) {
         this.pairing = null;
         this.store.saveHubSetting(SETTINGS_KEY, { ...s, recipient: msg.senderOpenId, enabled: true });
@@ -1940,8 +2462,9 @@ export class PushService {
       }
     }
 
-    // 2. Owner-only gate.
-    if (!s.recipient || msg.senderOpenId !== s.recipient) {
+    // 2. Owner-only gate. Group traffic never gets a denial reply.
+    if (!this.authorizedOwners(s).has(msg.senderOpenId)) {
+      if (msg.chatType === 'group') return;
       const last = this.nonOwnerNotified.get(msg.senderOpenId) ?? 0;
       if (this.now() - last >= NON_OWNER_COOLDOWN_MS) {
         this.nonOwnerNotified.set(msg.senderOpenId, this.now());
@@ -1953,49 +2476,69 @@ export class PushService {
     }
 
     if (msg.chatId) this.saveNativeMeta({ chatId: msg.chatId });
+    const appId = this.nativeAppId();
 
-    // 3. Reply under an open question/plan card -> answer it directly by index or text.
-    const replyTarget = msg.parentId ?? msg.rootId;
-    if (replyTarget) {
-      const openCard = [...this.openCards.values()].find((c) => c.messageId === replyTarget && (c.kind === 'question' || c.kind === 'plan'));
-      if (openCard) {
-        const pending = this.manager.pendingInputs(openCard.threadId).find((p) => p.inputId === openCard.requestId);
-        if (pending) {
-          const matched = matchTextReplyToQuestion(msg.text, pending.request.questions);
-          if (matched) {
-            try {
-              const ok = this.manager.inputs.answer(openCard.requestId, { answers: matched.answers }, true);
-              if (ok) {
-                void client.react(msg.messageId, 'DONE', this.abort.signal).catch(() => undefined);
-                return;
-              }
-            } catch { /* fall through */ }
-          }
-        }
-      }
-
-      // 4. Reply under a sent Agent Done card (single thread) -> continue that thread!
-      if (!this.digestMessageIds.has(replyTarget)) {
-        const threadId = this.store.feishuThreadOf(replyTarget);
-        if (threadId && this.store.getThread(threadId)) {
-          this.store.feishuLink(msg.messageId, msg.chatId, threadId);
-          void client.react(msg.messageId, 'OnIt', this.abort.signal).catch(() => undefined);
-          try {
-            await this.manager.startTurn(threadId, { text: msg.text, queue: true });
-          } catch (err) {
-            const reason = err instanceof Error ? err.message : 'failed';
-            await client.replyMessage(
-              msg.messageId,
-              'text',
-              JSON.stringify({ text: `[Calli] 没能继续该线程：${reason}` }),
-              stableIdempotencyKey(`cont-err:${msg.messageId}`),
-              false,
-              this.abort.signal,
-            ).catch(() => undefined);
-          }
-        }
-      }
+    // 3. Slash commands ignore any quoted card and establish their own target.
+    const command = parseSlashCommand(msg.text);
+    if (command) {
+      await this.handleSlashCommand(msg, command);
+      return;
     }
+
+    const quotedTargets = [...new Set([msg.parentId, msg.rootId].filter((id): id is string => Boolean(id)))];
+
+    // 4. Text answer under a single open question/plan card. Parent is tried before root.
+    for (const target of quotedTargets) {
+      const openCard = [...this.openCards.values()].find(c => c.messageId === target && (c.kind === 'question' || c.kind === 'plan'));
+      if (!openCard) continue;
+      const pending = this.manager.pendingInputs(openCard.threadId).find(p => p.inputId === openCard.requestId);
+      if (!pending) continue;
+      const matched = matchTextReplyToQuestion(msg.text, pending.request.questions);
+      if (!matched) continue;
+      try {
+        const ok = this.manager.inputs.answer(openCard.requestId, { answers: matched.answers }, true);
+        if (ok) {
+          this.store.larkLink(msg.messageId, msg.chatId, openCard.threadId, { appId });
+          if (msg.chatType === 'group' && msg.threadId) this.store.larkBindTopic(appId, msg.chatId, msg.threadId, openCard.threadId);
+          this.bindQuestionAnswerRoute(msg, openCard.threadId, openCard.turnId);
+          void client.react(msg.messageId, 'DONE', this.abort.signal).catch(() => undefined);
+          return;
+        }
+      } catch { /* fall through to ordinary card/thread routing */ }
+    }
+
+    // 5. Quoted single-thread card: parent_id first, then root_id. The first link hit wins.
+    let link: FeishuLinkInfo | null = null;
+    for (const target of quotedTargets) {
+      const found = this.store.larkLinkInfo(target, appId);
+      if (found) { link = found; break; }
+    }
+    if (link) {
+      if (link.kind === 'multi') {
+        await this.replySystemCard(msg, '这是多条任务的汇总卡', '汇总卡不能直接续聊。请回复其中某一条任务的单张卡片，或直接发消息到默认主对话说明。', {
+          key: 'multi', tone: 'warning', tag: '汇总卡',
+        });
+        return;
+      }
+      await this.routeToThread(msg, link.threadId);
+      return;
+    }
+
+    // 6. A bound group topic continues its exact thread; unbound group traffic stays ignored.
+    if (msg.chatType === 'group') {
+      if (!msg.threadId) return;
+      const topicThread = this.store.larkTopicThread(appId, msg.chatId, msg.threadId);
+      if (topicThread) await this.routeToThread(msg, topicThread);
+      return;
+    }
+
+    // 7. Private chat fallback: the explicit durable main conversation, never a new thread per message.
+    const defaultThreadId = await this.resolveDefaultThread();
+    if (!defaultThreadId) {
+      await this.replySystemCard(msg, '还没有可用的主对话', '请先在 Calli 的飞书设置中选择 agent 和工作目录。', { key: 'no-default', tone: 'warning' });
+      return;
+    }
+    await this.routeToThread(msg, defaultThreadId);
   }
 
   // --- Open Cards Persistence & Unanswered Card Nudge (Persona nudge.go) ---
@@ -2119,6 +2662,7 @@ export class PushService {
 
   dispose(): void {
     this.stopped = true;
+    this.nativeConsumer = false;
     this.off();
     this.manager.topicSupervision.detachPush(this);
     this.queue.length = 0;

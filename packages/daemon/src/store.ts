@@ -569,6 +569,28 @@ function snippetAround(text: string, terms: string[]): string {
   return `${start > 0 ? '…' : ''}${text.slice(start, end).replace(/\s+/g, ' ').trim()}${end < text.length ? '…' : ''}`;
 }
 
+export type FeishuLinkKind = 'thread' | 'multi';
+
+export interface FeishuLinkInfo {
+  messageId: string;
+  appId: string;
+  chatId: string | null;
+  threadId: string;
+  kind: FeishuLinkKind;
+  at: number;
+}
+
+export interface FeishuPendingMessage {
+  messageId: string;
+  appId: string;
+  chatId: string;
+  threadId: string;
+  senderOpenId: string;
+  text: string;
+  replyInThread: boolean;
+  at: number;
+}
+
 export class Store {
   readonly dataDir: string;
   /** Shared with the services the store hosts (telemetry) and the machine's own metering. */
@@ -996,33 +1018,149 @@ export class Store {
 
   /**
    * Feishu message -> thread. Both the owner's messages and the bot's replies are kept, so replying
-   * to either one carries on the same thread. The table is created on first use.
+   * to either one carries on the same thread. Rows are scoped by app and pruned to 30 days / 500
+   * entries per app. `multi` marks a digest card whose entries belong to several threads.
    */
   private feishuTables(): void {
     this.db.exec('CREATE TABLE IF NOT EXISTS feishu_links (message_id TEXT PRIMARY KEY, chat_id TEXT, thread_id TEXT NOT NULL, at INTEGER NOT NULL)');
+    const columns = new Set((this.db.prepare('PRAGMA table_info(feishu_links)').all() as Array<{ name: string }>).map(c => c.name));
+    if (!columns.has('app_id')) this.db.exec("ALTER TABLE feishu_links ADD COLUMN app_id TEXT NOT NULL DEFAULT ''");
+    if (!columns.has('kind')) this.db.exec("ALTER TABLE feishu_links ADD COLUMN kind TEXT NOT NULL DEFAULT 'thread'");
     this.db.exec('CREATE INDEX IF NOT EXISTS feishu_links_thread ON feishu_links (thread_id, at)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS feishu_links_app_at ON feishu_links (app_id, at)');
     this.db.exec('CREATE TABLE IF NOT EXISTS feishu_seen (message_id TEXT PRIMARY KEY, at INTEGER NOT NULL)');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS feishu_topics (
+      app_id TEXT NOT NULL, chat_id TEXT NOT NULL, topic_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL, at INTEGER NOT NULL,
+      PRIMARY KEY (app_id, chat_id, topic_id)
+    )`);
+    this.db.exec('CREATE INDEX IF NOT EXISTS feishu_topics_thread ON feishu_topics (thread_id, at)');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS feishu_pending (
+      message_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, chat_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL, sender_open_id TEXT NOT NULL, text TEXT NOT NULL,
+      reply_in_thread INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL
+    )`);
   }
   /** True the first time a message id is seen; Feishu redelivers events, and each message is handled once. */
-  feishuSeen(messageId: string): boolean {
+  larkSeen(messageId: string): boolean {
     this.feishuTables();
     const now = Date.now();
     this.db.prepare('DELETE FROM feishu_seen WHERE at < ?').run(now - 7 * 86_400_000);
     return this.db.prepare('INSERT OR IGNORE INTO feishu_seen (message_id, at) VALUES (?, ?)').run(messageId, now).changes > 0;
   }
-  feishuLink(messageId: string, chatId: string | null, threadId: string): void {
-    this.feishuTables();
-    this.db.prepare('INSERT OR REPLACE INTO feishu_links (message_id, chat_id, thread_id, at) VALUES (?, ?, ?, ?)').run(messageId, chatId, threadId, Date.now());
+  private pruneFeishuLinks(appId: string, now = Date.now()): void {
+    this.db.prepare('DELETE FROM feishu_links WHERE app_id = ? AND at < ?').run(appId, now - 30 * 86_400_000);
+    this.db.prepare(`DELETE FROM feishu_links WHERE app_id = ? AND message_id IN (
+      SELECT message_id FROM feishu_links WHERE app_id = ? ORDER BY at DESC, rowid DESC LIMIT -1 OFFSET 500
+    )`).run(appId, appId);
   }
-  feishuThreadOf(messageId: string): string | null {
+  larkLink(
+    messageId: string,
+    chatId: string | null,
+    threadId: string,
+    opts: { appId?: string; kind?: FeishuLinkKind } | string = {},
+  ): void {
     this.feishuTables();
-    return (this.db.prepare('SELECT thread_id FROM feishu_links WHERE message_id = ?').get(messageId) as { thread_id: string } | undefined)?.thread_id ?? null;
+    const appId = typeof opts === 'string' ? opts : opts.appId ?? '';
+    const kind = typeof opts === 'string' ? 'thread' : opts.kind ?? 'thread';
+    const now = Date.now();
+    this.db.prepare(`INSERT INTO feishu_links (message_id, chat_id, thread_id, at, app_id, kind)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(message_id) DO UPDATE SET chat_id = excluded.chat_id, thread_id = excluded.thread_id,
+        at = excluded.at, app_id = excluded.app_id, kind = excluded.kind`)
+      .run(messageId, chatId, threadId, now, appId, kind);
+    this.pruneFeishuLinks(appId, now);
+  }
+  larkLinkInfo(messageId: string, appId = ''): FeishuLinkInfo | null {
+    this.feishuTables();
+    const select = (scope: string) => this.db.prepare('SELECT message_id, app_id, chat_id, thread_id, kind, at FROM feishu_links WHERE message_id = ? AND app_id = ? AND at >= ?')
+      .get(messageId, scope, Date.now() - 30 * 86_400_000) as { message_id: string; app_id: string; chat_id: string | null; thread_id: string; kind: string; at: number } | undefined;
+    // Rows created before app scoping have app_id=''. They remain usable by the first app that
+    // references them; rows explicitly owned by another app never fall through here.
+    const row = select(appId) ?? (appId ? select('') : undefined);
+    if (!row) return null;
+    return {
+      messageId: row.message_id, appId: row.app_id, chatId: row.chat_id,
+      threadId: row.thread_id, kind: row.kind === 'multi' ? 'multi' : 'thread', at: row.at,
+    };
+  }
+  larkThreadOf(messageId: string, appId = ''): string | null {
+    const link = this.larkLinkInfo(messageId, appId);
+    return link?.kind === 'thread' ? link.threadId : null;
+  }
+  /** A digest card starts as one thread's done card and becomes multi-thread when updated. */
+  larkMarkMulti(messageId: string, appId = ''): void {
+    this.feishuTables();
+    this.db.prepare("UPDATE feishu_links SET kind = 'multi', app_id = ? WHERE message_id = ? AND app_id IN (?, '')")
+      .run(appId, messageId, appId);
   }
   /** The newest Feishu message of a thread: where an answer to a turn started on the web goes. */
-  feishuLastOf(threadId: string): string | null {
+  larkLastOf(threadId: string, appId = ''): string | null {
     this.feishuTables();
-    return (this.db.prepare('SELECT message_id FROM feishu_links WHERE thread_id = ? ORDER BY at DESC, rowid DESC LIMIT 1').get(threadId) as { message_id: string } | undefined)?.message_id ?? null;
+    return (this.db.prepare("SELECT message_id FROM feishu_links WHERE thread_id = ? AND app_id = ? AND kind = 'thread' AND at >= ? ORDER BY at DESC, rowid DESC LIMIT 1")
+      .get(threadId, appId, Date.now() - 30 * 86_400_000) as { message_id: string } | undefined)?.message_id ?? null;
   }
+  private pruneFeishuTopics(appId: string, now = Date.now()): void {
+    this.db.prepare('DELETE FROM feishu_topics WHERE app_id = ? AND at < ?').run(appId, now - 30 * 86_400_000);
+    this.db.prepare(`DELETE FROM feishu_topics WHERE app_id = ? AND rowid IN (
+      SELECT rowid FROM feishu_topics WHERE app_id = ? ORDER BY at DESC, rowid DESC LIMIT -1 OFFSET 500
+    )`).run(appId, appId);
+  }
+  larkBindTopic(appId: string, chatId: string, topicId: string, threadId: string): void {
+    this.feishuTables();
+    const now = Date.now();
+    this.db.prepare(`INSERT INTO feishu_topics (app_id, chat_id, topic_id, thread_id, at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(app_id, chat_id, topic_id) DO UPDATE SET thread_id = excluded.thread_id, at = excluded.at`)
+      .run(appId, chatId, topicId, threadId, now);
+    this.pruneFeishuTopics(appId, now);
+  }
+  larkTopicThread(appId: string, chatId: string, topicId: string): string | null {
+    this.feishuTables();
+    const row = this.db.prepare('SELECT thread_id FROM feishu_topics WHERE app_id = ? AND chat_id = ? AND topic_id = ? AND at >= ?')
+      .get(appId, chatId, topicId, Date.now() - 30 * 86_400_000) as { thread_id: string } | undefined;
+    return row?.thread_id ?? null;
+  }
+  larkDefaultThread(appId: string): string | null {
+    const map = this.hubSetting<Record<string, string>>('feishu.defaultThreads', {});
+    return typeof map[appId] === 'string' ? map[appId]! : null;
+  }
+  saveLarkDefaultThread(appId: string, threadId: string): void {
+    const map = this.hubSetting<Record<string, string>>('feishu.defaultThreads', {});
+    this.saveHubSetting('feishu.defaultThreads', { ...map, [appId]: threadId });
+  }
+  saveLarkPending(message: Omit<FeishuPendingMessage, 'at'>): void {
+    this.feishuTables();
+    this.db.prepare(`INSERT OR REPLACE INTO feishu_pending
+      (message_id, app_id, chat_id, thread_id, sender_open_id, text, reply_in_thread, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(message.messageId, message.appId, message.chatId, message.threadId, message.senderOpenId,
+        message.text, message.replyInThread ? 1 : 0, Date.now());
+  }
+  larkPending(messageId: string, appId = ''): FeishuPendingMessage | null {
+    this.feishuTables();
+    const row = this.db.prepare('SELECT * FROM feishu_pending WHERE message_id = ? AND app_id = ?')
+      .get(messageId, appId) as {
+        message_id: string; app_id: string; chat_id: string; thread_id: string;
+        sender_open_id: string; text: string; reply_in_thread: number; at: number;
+      } | undefined;
+    if (!row) return null;
+    return {
+      messageId: row.message_id, appId: row.app_id, chatId: row.chat_id, threadId: row.thread_id,
+      senderOpenId: row.sender_open_id, text: row.text, replyInThread: row.reply_in_thread === 1, at: row.at,
+    };
+  }
+  deleteLarkPending(messageId: string, appId = ''): void {
+    this.feishuTables();
+    this.db.prepare('DELETE FROM feishu_pending WHERE message_id = ? AND app_id = ?').run(messageId, appId);
+  }
+
+  // Legacy internal names kept for the CLI chat transport and existing callers.
+  feishuSeen(messageId: string): boolean { return this.larkSeen(messageId); }
+  feishuLink(messageId: string, chatId: string | null, threadId: string, opts: { appId?: string; kind?: FeishuLinkKind } | string = {}): void {
+    this.larkLink(messageId, chatId, threadId, opts);
+  }
+  feishuThreadOf(messageId: string, appId = ''): string | null { return this.larkThreadOf(messageId, appId); }
+  feishuLastOf(threadId: string, appId = ''): string | null { return this.larkLastOf(threadId, appId); }
 
   hubSetting<T>(key: string, fallback: T): T {
     const row = this.db.prepare('SELECT value FROM hub_settings WHERE key = ?').get(key) as { value: string } | undefined;

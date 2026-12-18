@@ -500,6 +500,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (path === '/api/push/settings' && method === 'GET') return sendJson(res, 200, await deps.push.getSettings());
       if (path === '/api/push/settings' && method === 'PUT') return sendJson(res, 200, deps.push.putSettings(await readJson(req)));
       if (path === '/api/push/status' && method === 'GET') return sendJson(res, 200, await deps.push.status(url.searchParams.get('summary') === 'true'));
+      if (path === '/api/push/lark-profiles' && method === 'GET') return sendJson(res, 200, deps.push.larkProfiles());
       if (path === '/api/push/test' && method === 'POST') return sendJson(res, 202, deps.push.test());
       if (path === '/api/push/register' && method === 'POST') {
         const body = await readJson(req);

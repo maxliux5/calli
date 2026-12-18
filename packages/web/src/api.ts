@@ -784,6 +784,7 @@ export interface PushSettings {
   transport?: PushTransport;
   appId?: string;
   domain?: string;
+  cliProfile?: string;
   done?: DonePushMode;
   longTurnSeconds?: number;
   doneDelaySeconds?: number;
@@ -818,7 +819,13 @@ export interface PushStatus {
   native?: NativePushStatus;
   openCards?: number;
   inQuietHours?: boolean;
+  unifiedMode?: boolean;
+  activeEventConsumer?: 'push-native' | 'feishu-chat' | 'none';
+  defaultThreadId?: string | null;
+  conflictWarning?: string | null;
 }
+export interface LarkCliProfile { name: string; appId: string; brand: string; hasSecret: boolean; isDefault: boolean; userOpenId?: string }
+export interface LarkCliProfiles { profiles: LarkCliProfile[]; defaultProfile: string | null }
 export interface FeishuSettings { enabled: boolean; agent: string; cwd: string; owner: string; echoWeb: boolean }
 export type FeishuRealtime = 'off' | 'connecting' | 'live' | 'console-off' | 'busy-elsewhere' | 'unavailable' | 'error';
 export interface FeishuRecord { key: string; at: string; direction: 'in' | 'out'; threadId: string | null; title: string; result: 'received' | 'sent' | 'failed' | 'dropped'; reason: string | null }
@@ -838,6 +845,10 @@ export interface FeishuStatus {
   /** The latest only, unless the full status is asked for. */
   records: FeishuRecord[];
   dropped: number;
+  unifiedMode?: boolean;
+  activeEventConsumer?: 'push-native' | 'feishu-chat' | 'none';
+  defaultThreadId?: string | null;
+  conflictWarning?: string | null;
 }
 export interface TodoSource { type: 'lark-task' | 'lark-message' | 'lark-flag' | 'lark-calendar' | 'manual'; ref: string; url?: string; from?: string; at?: string }
 export interface TodoUrgency { urgent: boolean; reason: 'overdue' | 'due-soon' | 'pinned' | 'meeting-today' | null }
@@ -1678,10 +1689,11 @@ export class Api {
   pushSettings(): Promise<PushSettings> { return this.request('GET', '/api/push/settings'); }
   savePushSettings(value: PushSettings): Promise<PushSettings> { return this.request('PUT', '/api/push/settings', value); }
   pushStatus(full = false): Promise<PushStatus> { return this.request('GET', `/api/push/status${full ? '' : '?summary=true'}`); }
+  larkProfiles(): Promise<LarkCliProfiles> { return this.request('GET', '/api/push/lark-profiles'); }
   testPush(): Promise<PushRecord> { return this.request('POST', '/api/push/test', {}); }
   startPushRegister(domain?: string): Promise<NativePushStatus> { return this.request('POST', '/api/push/register', domain ? { domain } : {}); }
   cancelPushRegister(): Promise<NativePushStatus> { return this.request('DELETE', '/api/push/register'); }
-  savePushCredentials(input: { appId: string; appSecret?: string; domain?: string }): Promise<NativePushStatus> { return this.request('PUT', '/api/push/credentials', input); }
+  savePushCredentials(input: { appId: string; appSecret?: string; domain?: string; brand?: string }): Promise<NativePushStatus> { return this.request('PUT', '/api/push/credentials', input); }
   clearPushCredentials(): Promise<NativePushStatus> { return this.request('DELETE', '/api/push/credentials'); }
   startPushPairing(): Promise<NativePushStatus> { return this.request('POST', '/api/push/pair', {}); }
   unpairPush(): Promise<NativePushStatus> { return this.request('DELETE', '/api/push/owner'); }

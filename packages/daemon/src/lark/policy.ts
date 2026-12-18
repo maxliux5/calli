@@ -84,13 +84,16 @@ export function parseCardAction(payload: Record<string, unknown>): ParsedCardAct
 export interface ParsedDmMessage {
   messageId: string;
   chatId: string;
+  chatType: 'p2p' | 'group';
+  threadId: string | null;
   senderOpenId: string;
   parentId: string | null;
   rootId: string | null;
+  messageType: string;
   text: string;
 }
 
-/** Parses an `im.message.receive_v1` event payload for private user text/post messages. */
+/** Parses an `im.message.receive_v1` event for private chats and group topic messages. */
 export function parseDmMessage(payload: Record<string, unknown>): ParsedDmMessage | null {
   const header = obj(payload.header);
   const eventType = String(header.event_type ?? '');
@@ -103,35 +106,46 @@ export function parseDmMessage(payload: Record<string, unknown>): ParsedDmMessag
   const senderOpenId = String(obj(sender.sender_id).open_id ?? '').trim();
 
   const message = obj(event.message);
-  if (String(message.chat_type ?? '') !== 'p2p') return null;
+  const chatType = String(message.chat_type ?? '') === 'group' ? 'group' : 'p2p';
   const messageId = String(message.message_id ?? '').trim();
   const chatId = String(message.chat_id ?? '').trim();
   if (!messageId || !chatId || !senderOpenId) return null;
 
-  const msgType = String(message.message_type ?? '');
+  const messageType = String(message.message_type ?? '');
   let text = '';
   const rawContent = typeof message.content === 'string' ? message.content : '';
-  if (msgType === 'text') {
+  if (messageType === 'text') {
     try {
       const inner = JSON.parse(rawContent) as { text?: unknown };
       text = typeof inner.text === 'string' ? inner.text : rawContent;
     } catch {
       text = rawContent;
     }
-  } else if (msgType === 'post') {
+  } else if (messageType === 'post') {
     try {
       const inner = JSON.parse(rawContent) as Record<string, unknown>;
       text = extractPostText(inner);
     } catch {
       text = '';
     }
-  } else {
-    return null;
   }
 
   const parentId = typeof message.parent_id === 'string' && message.parent_id.trim() ? message.parent_id.trim() : null;
   const rootId = typeof message.root_id === 'string' && message.root_id.trim() ? message.root_id.trim() : null;
-  return { messageId, chatId, senderOpenId, parentId, rootId, text: text.trim() };
+  const threadId = typeof message.thread_id === 'string' && message.thread_id.trim() ? message.thread_id.trim() : null;
+  return { messageId, chatId, chatType, threadId, senderOpenId, parentId, rootId, messageType, text: text.trim() };
+}
+
+export interface ParsedSlashCommand {
+  command: 'new' | 'main';
+  rest: string;
+}
+
+/** `/new [text]` opens a fresh thread; `/main [text]` explicitly uses the durable main conversation. */
+export function parseSlashCommand(text: string): ParsedSlashCommand | null {
+  const match = /^\/(new|main)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  if (!match) return null;
+  return { command: match[1] as 'new' | 'main', rest: (match[2] ?? '').trim() };
 }
 
 function extractPostText(post: Record<string, unknown>): string {

@@ -131,7 +131,18 @@ async function main(): Promise<void> {
   manager.personal.supervision.attachPush(push);
   const larkResearch = new LarkResearchCoordinator(store, manager, push, code => manager.lark.noteSelfTriggerError(code));
   manager.lark.attachResearch(context => larkResearch.start(context));
-  const feishu = new FeishuChat(store, manager);
+  let larkEvents: LarkEvents | undefined;
+  const feishu = new FeishuChat(store, manager, {
+    native: {
+      isActive: () => push.isNativeEventConsumer(),
+      handlesAppId: appId => push.handlesAppId(appId),
+      unifiedStatus: () => push.unifiedStatus(),
+    },
+  });
+  push.onConsumerChange(() => {
+    void feishu.configure();
+    larkEvents?.refresh();
+  });
   void feishu.configure();
   manager.personal.proactive.attachDelivery(async (run, brief, markdown) => {
     const routerId = await manager.personal.router.ensureThread();
@@ -203,7 +214,10 @@ async function main(): Promise<void> {
   // Catch-up runs need all thread-scoped sockets and runtime services to be ready.
   scheduler.start();
   manager.lark.start();
-  const larkEvents = new LarkEvents(manager.lark);
+  larkEvents = new LarkEvents(manager.lark, {
+    // The ambient CLI profile and the native WS must not compete for the same bot events.
+    shouldSkipEvent: key => key === 'im.message.receive_v1' && push.managesCliProfile('default'),
+  });
   larkEvents.start();
   // Previews are served on a port of their own: the iframe needs an origin separate from the app
   // (see preview.ts). One port past the app's is the default; CALLI_PREVIEW_PORT picks another.

@@ -56,6 +56,8 @@ export interface LarkEventsOptions {
   executable?: string; env?: NodeJS.ProcessEnv;
   /** Tests can advance retry deadlines without waiting ten real minutes. */
   schedule?: (callback: () => void, delayMs: number) => () => void;
+  /** Return true when another consumer already owns this app's event key. */
+  shouldSkipEvent?: (key: string) => boolean;
 }
 
 /** One CLI consumer per event key shares the CLI's local bus. No live connection during preflight. */
@@ -73,14 +75,21 @@ export class LarkEvents {
   }
   private configure(): void {
     const settings = this.channel.settings();
-    const keys = settings.enabled ? settings.events ?? ['im.message.receive_v1'] : [];
-    const signature = JSON.stringify(keys);
+    const configuredKeys = settings.enabled ? settings.events ?? ['im.message.receive_v1'] : [];
+    const decisions = configuredKeys.map(key => [key, this.options.shouldSkipEvent?.(key) === true] as const);
+    const keys = decisions.filter(([, skipped]) => !skipped).map(([key]) => key);
+    const signature = JSON.stringify(decisions);
     if (signature === this.signature) return;
     this.signature = signature;
     for (const consumer of this.consumers) this.stop(consumer);
     this.consumers = keys.map(key => ({ key, status: 'connecting', attempts: 0, stopped: false }));
     this.publish();
     for (const consumer of this.consumers) void this.connect(consumer);
+  }
+  /** Re-evaluate app ownership after native push credentials or transport change. */
+  refresh(): void {
+    this.signature = '';
+    this.configure();
   }
   private publish(): void {
     const priority: LarkRealtimeStatus[] = ['busy-elsewhere', 'console-off', 'unavailable', 'error', 'connecting', 'live'];

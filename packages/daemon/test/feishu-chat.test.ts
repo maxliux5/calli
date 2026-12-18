@@ -28,7 +28,7 @@ const idleSetup = { state: 'idle', url: null, reason: null, kind: null };
 const createUrl = 'https://example.invalid/authorize?fixture=calli';
 const loginUrl = 'https://example.invalid/authorize?fixture=login';
 
-async function setup(config: Record<string, unknown> = {}, options: { executable?: string; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number } = {}) {
+async function setup(config: Record<string, unknown> = {}, options: { executable?: string; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number; native?: any } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-feishu-'));
   const log = join(dir, 'calls.ndjson'), configFile = join(dir, 'config.json'), script = join(dir, 'events.ndjson');
   writeFileSync(log, ''); writeFileSync(script, ''); writeFileSync(configFile, JSON.stringify(config));
@@ -385,5 +385,37 @@ test('QR setup timeout terminates its process and clears the authorization link'
     assert.deepEqual((await h.chat.status()).setup, { state: 'failed', url: null, reason: 'cli_failed', kind: 'create' });
     const child = h.calls().find(call => call.args[0] === 'config')!; await wait(() => !alive(child.pid));
     assert.equal((await h.chat.status()).configured, false);
+  } finally { await h.close(); }
+});
+
+test('native consumer for the same app makes the legacy CLI consumer yield; another app resumes it', async () => {
+  let appId = 'cli_test_app';
+  let launches = 0;
+  const h = await setup({}, {
+    native: {
+      isActive: () => true,
+      handlesAppId: (id: string) => id === 'cli_test_app',
+      unifiedStatus: () => ({ defaultThreadId: 'thread_main_test', conflictWarning: null }),
+    },
+  });
+  try {
+    (h.chat as any).identity = async () => ({ cli: true, configured: true, botReady: true, user: 'ou_owner', appId, reason: null });
+    (h.chat as any).launch = () => { launches++; };
+    h.settings();
+    await h.chat.configure();
+    assert.equal((h.chat as any).yielded, true);
+    assert.equal(launches, 0);
+    const unified = await h.chat.status();
+    assert.equal(unified.activeEventConsumer, 'push-native');
+    assert.equal(unified.unifiedMode, true);
+    assert.equal(unified.defaultThreadId, 'thread_main_test');
+
+    appId = 'cli_other_app';
+    await h.chat.configure();
+    assert.equal((h.chat as any).yielded, false);
+    assert.equal(launches, 1);
+    const separate = await h.chat.status();
+    assert.equal(separate.activeEventConsumer, 'feishu-chat');
+    assert.equal(separate.unifiedMode, false);
   } finally { await h.close(); }
 });

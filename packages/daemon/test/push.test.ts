@@ -70,6 +70,16 @@ test('push settings persist, test uses bot argv/stdin, safe links, scrubbed envi
     assert.equal((await (await h.api('status')).json()).records.length, 2);
   } finally { await h.close(); }
 });
+test('cliProfile is validated and prepended to every legacy CLI invocation', async () => {
+  const h = await setup(); try {
+    assert.equal(h.push.putSettings({ cliProfile: 'calli' }).cliProfile, 'calli');
+    assert.throws(() => h.push.putSettings({ cliProfile: 'bad profile' }), /invalid cliProfile/);
+    h.push.test();
+    await wait(() => h.calls().some(c => c.args.includes('+messages-send')));
+    for (const call of h.calls()) assert.deepEqual(call.args.slice(0, 2), ['--profile', 'calli']);
+  } finally { await h.close(); }
+});
+
 test('live trigger matrix excludes normal completion, historical/terminal/control/cancelled/interrupted/member failures', async () => {
   const h = await setup(); try {
     h.push.putSettings({ enabled: true, scheduled: true });

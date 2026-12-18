@@ -78,6 +78,23 @@ export interface SentMessage {
   chatId: string;
 }
 
+/** Pulls the first valid message_id out of a lark-cli JSON response envelope. */
+export function extractSentMessageId(output: string): string | null {
+  let value: unknown;
+  try { value = JSON.parse(output); } catch { return null; }
+  const walk = (v: unknown, depth: number): string | null => {
+    if (depth > 4 || !v || typeof v !== 'object' || Array.isArray(v)) return null;
+    const row = v as Record<string, unknown>;
+    if (typeof row.message_id === 'string' && /^om_[\w-]+$/.test(row.message_id)) return row.message_id;
+    for (const child of Object.values(row)) {
+      const found = walk(child, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(value, 0);
+}
+
 export interface AutoConfigureReport {
   skipped: boolean;
   configured: boolean;

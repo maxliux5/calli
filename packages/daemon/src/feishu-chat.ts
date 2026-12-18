@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { isAbsolute } from 'node:path';
 import { larkProcess } from './channels/lark.js';
+import { extractSentMessageId } from './lark/client.js';
 import { turnAnswer } from './coordination.js';
 import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
@@ -41,21 +42,25 @@ const MAX_INBOUND = 8_000;
 const SETUP_TIMEOUT_MS = 10 * 60_000;
 const object = (v: unknown): Record<string, any> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : {};
 
-interface Options { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number; now?: () => number }
+export interface FeishuUnifiedBridge {
+  isActive(): boolean;
+  handlesAppId(appId: string): boolean;
+  unifiedStatus?(): { defaultThreadId: string | null; conflictWarning: string | null };
+}
+
+export interface FeishuStatusOverlay {
+  unifiedMode: boolean;
+  activeEventConsumer: 'push-native' | 'feishu-chat' | 'none';
+  defaultThreadId: string | null;
+  conflictWarning: string | null;
+}
+
+export interface Options { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number; now?: () => number; native?: FeishuUnifiedBridge }
 type Inbound = { messageId: string; chatId: string; text: string; sender: string; parent: string | null };
 
 /** Pull the first message_id out of a send response, whichever envelope the CLI wrapped it in. */
 export function sentMessageId(output: string): string | null {
-  let value: unknown;
-  try { value = JSON.parse(output); } catch { return null; }
-  const walk = (v: unknown, depth: number): string | null => {
-    if (depth > 4) return null;
-    const o = object(v);
-    if (typeof o.message_id === 'string' && o.message_id.startsWith('om_')) return o.message_id;
-    for (const child of Object.values(o)) { const found = walk(child, depth + 1); if (found) return found; }
-    return null;
-  };
-  return walk(value, 0);
+  return extractSentMessageId(output);
 }
 
 /** One incoming event line to a message we may act on; null for anything else. */
@@ -100,6 +105,8 @@ export class FeishuChat {
   private stopped = false;
   private readonly abort = new AbortController();
   private signature = '';
+  private yielded = false;
+  private cliAppId = '';
 
   constructor(private readonly store: Store, private readonly manager: ThreadManager, private readonly options: Options = {}) {
     this.off = manager.subscribe(e => this.onEvent(e));
@@ -147,25 +154,33 @@ export class FeishuChat {
       child.stdin?.end(input);
     });
   }
-  private async identity(): Promise<{ cli: boolean; configured: boolean; botReady: boolean; user: string; reason: string | null }> {
+  private async identity(): Promise<{ cli: boolean; configured: boolean; botReady: boolean; user: string; appId: string; reason: string | null }> {
     try {
       const value = JSON.parse(await this.run(['auth', 'status']));
       const configured = typeof value.appId === 'string' && value.appId !== '';
+      const appId = configured ? value.appId as string : '';
       const botReady = configured && value.identities?.bot?.available === true && value.identities?.bot?.verified !== false;
       const user = value.identities?.user;
-      return { cli: true, configured, botReady, user: user?.available === true && typeof user.openId === 'string' ? user.openId : '', reason: !configured ? null : botReady ? null : 'bot_not_ready' };
+      return { cli: true, configured, botReady, appId, user: user?.available === true && typeof user.openId === 'string' ? user.openId : '', reason: !configured ? null : botReady ? null : 'bot_not_ready' };
     } catch (e) {
       const reason = e instanceof SyntaxError ? 'invalid_status' : (e as Error).message;
       // A profile that does not exist yet answers with an error: the CLI is there, the bot is not.
-      return { cli: reason !== 'cli_missing', configured: false, botReady: false, user: '', reason: reason === 'cli_failed' ? null : reason };
+      return { cli: reason !== 'cli_missing', configured: false, botReady: false, appId: '', user: '', reason: reason === 'cli_failed' ? null : reason };
     }
   }
 
   async status(summary = false) {
     const id = await this.identity();
+    if (id.appId) this.cliAppId = id.appId;
+    const settings = this.getSettings();
+    const unified = this.options.native?.unifiedStatus?.();
     return {
       cli: id.cli, configured: id.configured, botReady: id.botReady, reason: id.reason,
       realtime: this.realtime, setup: { ...this.setup }, pendingOwner: this.pendingOwner,
+      unifiedMode: this.yielded,
+      activeEventConsumer: (this.yielded ? 'push-native' : settings.enabled ? 'feishu-chat' : 'none') as FeishuStatusOverlay['activeEventConsumer'],
+      defaultThreadId: unified?.defaultThreadId ?? null,
+      conflictWarning: unified?.conflictWarning ?? null,
       records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped,
     };
   }
@@ -239,8 +254,25 @@ export class FeishuChat {
   async configure(): Promise<void> {
     if (this.stopped) return;
     const settings = this.getSettings();
-    const signature = JSON.stringify([settings.enabled]);
-    if (!settings.enabled) { this.stopConsumer(); this.realtime = 'off'; this.signature = ''; return; }
+    if (!settings.enabled) {
+      this.yielded = false;
+      this.stopConsumer(); this.realtime = 'off'; this.signature = ''; return;
+    }
+    if (this.options.native?.isActive()) {
+      const identified = (await this.identity()).appId;
+      if (identified) this.cliAppId = identified;
+      if (this.cliAppId && this.options.native.handlesAppId(this.cliAppId)) {
+        this.yielded = true;
+        this.signature = '';
+        this.stopConsumer();
+        this.realtime = 'live';
+        return;
+      }
+    }
+    const wasYielded = this.yielded;
+    this.yielded = false;
+    if (wasYielded) this.realtime = 'off';
+    const signature = JSON.stringify([settings.enabled, this.options.native ? this.cliAppId : '']);
     if (this.consumer || this.retryTimer || signature === this.signature && this.realtime === 'unavailable') return;
     this.signature = signature;
     this.connect();
@@ -320,8 +352,12 @@ export class FeishuChat {
   }
 
   /** The text of a message becomes a turn as it is: nothing about Feishu is added to what the agent reads. */
+  private nativeOwnsMessages(): boolean {
+    return this.yielded || Boolean(this.cliAppId && this.options.native?.handlesAppId(this.cliAppId));
+  }
+
   private async receive(message: Inbound): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.nativeOwnsMessages()) return;
     const settings = this.getSettings();
     const text = message.text;
     if (!this.store.feishuSeen(message.messageId)) return;
@@ -374,7 +410,7 @@ export class FeishuChat {
   }
 
   private onEvent(ev: StoredEvent): void {
-    if (!ev.threadId || this.stopped) return;
+    if (!ev.threadId || this.stopped || this.nativeOwnsMessages()) return;
     if (ev.type === 'turn.started' && ev.turnId) {
       // The words that started the turn say which Feishu message it is for.
       const asked = String(ev.data.displayText ?? ev.data.text ?? '').trim();
@@ -438,7 +474,7 @@ export class FeishuChat {
 
   /** Sends a proactive brief to the owner and links its message_id to `threadId` so replies continue there. */
   async sendProactive(body: string, key: string, threadId: string, title: string): Promise<boolean> {
-    if (this.stopped) return false;
+    if (this.stopped || this.nativeOwnsMessages()) return false;
     const settings = this.getSettings();
     if (!settings.enabled || !settings.owner) return false;
     const record = this.record(key, 'out', threadId, title, 'failed');
