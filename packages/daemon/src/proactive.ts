@@ -16,6 +16,7 @@ import { formatBriefMarkdown, investigationPrompt, matchDecisionOption, parseDec
 import { ProactiveSandbox, type SandboxChanges } from './proactive-sandbox.js';
 import { urgencyOf, type Store, type ThreadRecord, type TodoRecord } from './store.js';
 import type { ThreadManager } from './threads.js';
+import { resolveEffectiveBaseUrl } from './lark/card.js';
 import { todoStages } from './todo-stage.js';
 import { isWithinWorkdirs } from './workdirs.js';
 import { formatAutomationTitle } from './naming.js';
@@ -23,6 +24,11 @@ import { formatAutomationTitle } from './naming.js';
 export { formatAutomationTitle } from './naming.js';
 
 export type ProactiveMode = 'off' | 'observe' | 'auto';
+
+export function proactiveBriefBaseUrl(store: Store, env: NodeJS.ProcessEnv = process.env): string {
+  const configured = store.hubSetting<{ baseUrl?: string }>('push', {}).baseUrl ?? '';
+  return resolveEffectiveBaseUrl(configured, env);
+}
 const MODES: ProactiveMode[] = ['off', 'observe', 'auto'];
 export interface ProactiveSettings {
   mode: ProactiveMode;
@@ -519,7 +525,7 @@ export class ProactiveService {
     });
     if (!settled) return { status: 'fallback' };
     if (settled.status === 'asking' && settled.brief?.worthy) {
-      const baseUrl = this.store.hubSetting<{ baseUrl?: string }>('push', {}).baseUrl ?? '';
+      const baseUrl = proactiveBriefBaseUrl(this.store);
       const heading = kind === 'morning' ? '早间深度复核' : '晚间深度复核';
       const markdown = formatBriefMarkdown(settled.brief, { heading, baseUrl: baseUrl || undefined, replyable: true });
       return { status: 'brief', run: settled, brief: settled.brief, markdown };
@@ -902,7 +908,7 @@ export class ProactiveService {
         question: { text: normalizedBrief.headline, options: normalizedBrief.options.map(option => option.label) },
         ...(files ? { files } : {}),
       });
-      const baseUrl = this.store.hubSetting<{ baseUrl?: string }>('push', {}).baseUrl ?? '';
+      const baseUrl = proactiveBriefBaseUrl(this.store);
       const heading = run.trigger === 'morning-brief' ? '早间深度复核' : run.trigger === 'evening-brief' ? '晚间深度复核' : '主动发现与建议';
       const markdown = formatBriefMarkdown(normalizedBrief, { heading, baseUrl: baseUrl || undefined, replyable: true });
       if (this.delivery) {

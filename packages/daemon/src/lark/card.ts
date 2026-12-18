@@ -295,27 +295,62 @@ export function sidebarUrl(webUrl: string): string {
   return `https://applink.feishu.cn/client/web_url/open?mode=sidebar-semi&url=${encodeURIComponent(webUrl)}`;
 }
 
+function validHttpBaseUrl(raw: string): string {
+  if (!raw || /[\s\x00-\x1f\x7f\\]/.test(raw)) return '';
+  let url: URL;
+  try { url = new URL(raw); } catch { return ''; }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.host
+    || url.username || url.password || url.search || url.hash) return '';
+  return raw.replace(/\/+$/, '');
+}
+
+function blockedIpv4Host(host: string): boolean {
+  return host === '0.0.0.0' || host.startsWith('127.');
+}
+
+/** URL normalizes alternate IPv4 and IPv6 spellings before these checks. */
+function blockedBindHostname(rawHostname: string): boolean {
+  let host = rawHostname.toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  host = host.replace(/\.+$/, '');
+  if (blockedIpv4Host(host) || host === '::' || host === '::1') return true;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (!host.startsWith('::ffff:')) return false;
+  const mapped = host.slice('::ffff:'.length);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(mapped)) return blockedIpv4Host(mapped);
+  const parts = mapped.split(':');
+  if (parts.length !== 2 || !parts.every(part => /^[0-9a-f]{1,4}$/.test(part))) return false;
+  const high = Number.parseInt(parts[0], 16);
+  const low = Number.parseInt(parts[1], 16);
+  return (high === 0 && low === 0) || high >> 8 === 127;
+}
+
 /**
  * Address used in card links. An explicit setting or public URL wins; a directly reachable
- * non-loopback bind address works without configuration. Loopback/wildcard binds produce no URL
- * rather than a link that can only open on the hub machine.
+ * non-loopback bind address works without configuration. Invalid explicit values stay invalid
+ * instead of silently falling back, and loopback/wildcard binds produce no dead links.
  */
 export function resolveEffectiveBaseUrl(
   configured: string | null | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const explicit = configured?.trim() || env.CALLI_PUBLIC_URL?.trim();
-  if (explicit) return explicit.replace(/\/+$/, '');
-  const host = env.CALLI_HOST?.trim();
-  if (!host) return '';
-  const normalized = host.replace(/^\[|\]$/g, '').toLowerCase();
-  if (!normalized || normalized === '0.0.0.0' || normalized === '::' || normalized === '0:0:0:0:0:0:0:0'
-    || normalized === '::1' || normalized === '0:0:0:0:0:0:0:1'
-    || normalized === 'localhost' || normalized.endsWith('.localhost')
-    || normalized.startsWith('127.')) return '';
-  const port = env.CALLI_PORT?.trim() || '8787';
-  const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-  return `http://${urlHost}:${port}`;
+  if (typeof configured === 'string' && configured) return validHttpBaseUrl(configured);
+  const publicUrl = env.CALLI_PUBLIC_URL;
+  if (publicUrl) return validHttpBaseUrl(publicUrl);
+
+  const host = env.CALLI_HOST;
+  if (!host || /[\s\x00-\x1f\x7f/?#@\\]/.test(host)) return '';
+  const rawPort = env.CALLI_PORT;
+  if (rawPort && !/^\d+$/.test(rawPort)) return '';
+  const port = rawPort || '8787';
+  const portNumber = Number(port);
+  if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) return '';
+
+  const urlHost = host.startsWith('[') ? host : host.includes(':') ? `[${host}]` : host;
+  let parsed: URL;
+  try { parsed = new URL(`http://${urlHost}:${port}`); } catch { return ''; }
+  if (blockedBindHostname(parsed.hostname)) return '';
+  return validHttpBaseUrl(`http://${urlHost}:${port}`);
 }
 
 export function threadWebUrl(baseUrl: string, threadId: string | null, hostId?: string | null): string {

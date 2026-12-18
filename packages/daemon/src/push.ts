@@ -346,7 +346,8 @@ function stableIdempotencyKey(raw: string): string {
   return createHash('sha256').update(raw).digest('hex').slice(0, 44);
 }
 
-function turnToolCount(events: StoredEvent[], turnId: string | null): number {
+export function turnToolCount(events: StoredEvent[], turnId: string | null): number {
+  if (!turnId) return 0;
   return events.filter(event => event.type === 'tool.start' && event.turnId === turnId).length;
 }
 

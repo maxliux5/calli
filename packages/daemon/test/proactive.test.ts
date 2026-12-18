@@ -15,7 +15,8 @@ import type { AgentAdapter } from '../src/adapters/types.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
 import { personalServer } from '../src/personal.js';
 import { advancePrompt, parseAdvance, transientError } from '../src/proactive-advance.js';
-import { preparationCandidate, ProactiveService, type ProactiveRun } from '../src/proactive.js';
+import { preparationCandidate, ProactiveService, proactiveBriefBaseUrl, type ProactiveRun } from '../src/proactive.js';
+import { formatBriefMarkdown } from '../src/proactive-investigate.js';
 import { ProactiveSandbox } from '../src/proactive-sandbox.js';
 import { PushService } from '../src/push.js';
 import { Scheduler } from '../src/scheduler.js';
@@ -62,6 +63,17 @@ async function setup(mode = '') {
     store.close(); rmSync(dir, { recursive: true, force: true });
   } };
 }
+
+test('proactive brief markdown uses the automatic effective Calli address', () => {
+  const store = { hubSetting: () => ({ baseUrl: '' }) } as unknown as Store;
+  const env = { CALLI_PUBLIC_URL: '', CALLI_HOST: '203.0.113.9', CALLI_PORT: '9126' };
+  const baseUrl = proactiveBriefBaseUrl(store, env);
+  assert.equal(baseUrl, 'http://203.0.113.9:9126');
+  const markdown = formatBriefMarkdown({
+    headline: '主动复核', attribution: '', evidence: [], canDo: { user: [], agent: [] }, options: [],
+  } as any, { heading: '晚间深度复核', baseUrl, replyable: true });
+  assert.ok(markdown.includes('打开 Calli：http://203.0.113.9:9126/#/desk'));
+});
 
 test('settings are opt-in, validate the whole list, canonicalize symlinks and persist', async () => {
   const h = await setup(), outside = mkdtempSync(join(tmpdir(), 'calli-proactive-outside-'));

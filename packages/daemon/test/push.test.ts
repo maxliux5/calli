@@ -14,9 +14,9 @@ import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { BorrowingService } from '../src/borrowing.js';
 import { borrowingServer } from '../src/borrowing-server.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
-import { PushService } from '../src/push.js';
+import { PushService, turnToolCount } from '../src/push.js';
 import { resolveEffectiveBaseUrl, threadWebUrl } from '../src/lark/card.js';
-import type { EventType } from '../src/events.js';
+import type { EventType, StoredEvent } from '../src/events.js';
 const exec = promisify(execFile);
 const wait = async (fn: () => boolean | Promise<boolean>) => { for (let i = 0; i < 500; i++) { if (await fn()) return; await new Promise(r => setTimeout(r, 10)); } throw new Error('timed out'); };
 
@@ -26,17 +26,61 @@ test('thread web URLs add the machine query only for a remote host', () => {
   assert.equal(threadWebUrl('https://calli.example', 'thread-1', 'devbox'), 'https://calli.example/#/thread/thread-1?machine=devbox');
 });
 
-test('effective card addresses prefer explicit/public URLs and never invent loopback links', () => {
+test('effective card addresses validate every explicit source without masking invalid settings', () => {
   const env = { CALLI_PUBLIC_URL: 'https://public.example/', CALLI_HOST: '203.0.113.7', CALLI_PORT: '9123' };
   assert.equal(resolveEffectiveBaseUrl('https://configured.example/', env), 'https://configured.example');
-  assert.equal(resolveEffectiveBaseUrl('  ', env), 'https://public.example');
+  assert.equal(resolveEffectiveBaseUrl(null, env), 'https://public.example');
+  assert.equal(resolveEffectiveBaseUrl('', env), 'https://public.example');
+  for (const invalid of [
+    'javascript:alert(1)',
+    'https://user:pass@example.com',
+    'https://example.com/a b',
+    ' ',
+    '\t',
+    ' https://example.com',
+    'https://example.com/?token=secret',
+    'https://example.com/#hash',
+  ]) {
+    assert.equal(resolveEffectiveBaseUrl(invalid, env), '', `invalid configured: ${invalid}`);
+  }
+  assert.equal(
+    resolveEffectiveBaseUrl('', { ...env, CALLI_PUBLIC_URL: 'javascript:alert(1)' }),
+    '',
+    'invalid public URL must not fall through to the bind host',
+  );
+});
+
+test('automatic bind addresses validate host/port and normalize every loopback/wildcard spelling', () => {
   assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: '203.0.113.7', CALLI_PORT: '9123' }), 'http://203.0.113.7:9123');
   assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: '2001:db8::7', CALLI_PORT: '9123' }), 'http://[2001:db8::7]:9123');
   assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: 'calli.example' }), 'http://calli.example:8787');
-  for (const host of ['', '0.0.0.0', '::', '127.0.0.1', '127.0.0.9', '::1', 'localhost', 'loopback.localhost']) {
-    assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: host, CALLI_PORT: '9123' }), '', host);
+  assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: '203.0.113.7', CALLI_PORT: '1' }), 'http://203.0.113.7:1');
+  assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: '203.0.113.7', CALLI_PORT: '65535' }), 'http://203.0.113.7:65535');
+  for (const port of ['abc', '0', '65536', '-1', '1.5', '8787 ']) {
+    assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: '203.0.113.7', CALLI_PORT: port }), '', `port ${port}`);
+  }
+  for (const host of ['203.0.113.7/foo', '203.0.113.7?x=1', '203.0.113.7#x', '203.0.113.7@evil', '203.0.113.7 foo']) {
+    assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: host, CALLI_PORT: '9123' }), '', `host ${host}`);
+  }
+  for (const host of [
+    '', '0.0.0.0', '127.0.0.1', '127.0.0.9', '127.1', '2130706433',
+    'localhost', 'localhost.', 'loopback.localhost', 'loopback.localhost.',
+    '::', '::0', '0::0', '::1', '0:0:0:0:0:0:0:1',
+    '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:0.0.0.0',
+  ]) {
+    assert.equal(resolveEffectiveBaseUrl('', { CALLI_HOST: host, CALLI_PORT: '9123' }), '', `bind host ${host}`);
   }
   assert.equal(resolveEffectiveBaseUrl('', { CALLI_PUBLIC_URL: 'https://public.example', CALLI_HOST: '127.0.0.1' }), 'https://public.example');
+});
+
+test('tool counts require a real turn id and count only matching tool starts', () => {
+  const events = [
+    { type: 'tool.start', turnId: 'turn-1' },
+    { type: 'tool.start', turnId: null },
+    { type: 'tool.end', turnId: 'turn-1' },
+  ] as unknown as StoredEvent[];
+  assert.equal(turnToolCount(events, null), 0);
+  assert.equal(turnToolCount(events, 'turn-1'), 1);
 });
 async function setup(options: { executable?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-push-'));
