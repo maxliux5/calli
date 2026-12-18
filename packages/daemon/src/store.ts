@@ -1,6 +1,6 @@
 import { HttpError } from './errors.js';
 import { mkdirSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { hasDiffParts, replaceMessageTail, toolText, type EventType, type StoredEvent } from './events.js';
@@ -610,6 +610,28 @@ export type LarkPendingClaim =
   | { outcome: 'already'; status: LarkPendingStatus }
   | { outcome: 'missing' };
 
+export type LarkCardDecisionKind = 'proactive' | 'thread';
+export type LarkCardDecisionStatus = 'pending' | 'executing' | 'allowed' | 'cancelled';
+
+export interface LarkCardDecision {
+  decisionId: string;
+  appId: string;
+  decisionKey: string;
+  kind: LarkCardDecisionKind;
+  targetId: string;
+  choice: string | null;
+  status: LarkCardDecisionStatus;
+  payload: Record<string, unknown>;
+  result: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type LarkCardDecisionClaim =
+  | { outcome: 'claimed'; row: LarkCardDecision }
+  | { outcome: 'already'; row: LarkCardDecision }
+  | { outcome: 'missing' };
+
 const LARK_PENDING_TTL_MS = 7 * 86_400_000;
 
 export class Store {
@@ -696,6 +718,21 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_confirmed_replies_app_created ON lark_confirmed_replies(app_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_confirmed_replies_thread ON lark_confirmed_replies(thread_id);
+      CREATE TABLE IF NOT EXISTS lark_card_decisions (
+        decision_id TEXT PRIMARY KEY,
+        app_id TEXT NOT NULL,
+        decision_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        choice TEXT,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'executing', 'allowed', 'cancelled')),
+        payload TEXT NOT NULL,
+        result TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(app_id, decision_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_card_decisions_app_updated ON lark_card_decisions(app_id, updated_at DESC);
       DROP INDEX IF EXISTS idx_events_tool_ids;
     `);
     // Migration: add pinned column if it doesn't exist
@@ -1273,6 +1310,121 @@ export class Store {
   deleteLarkPending(messageId: string, appId = ''): void {
     this.feishuTables();
     this.db.prepare('DELETE FROM feishu_pending WHERE message_id = ? AND app_id = ?').run(messageId, appId);
+  }
+
+  /**
+   * One-click decision cards (proactive options, SuperAgent batches and generic "needs you"
+   * completions). The row is durable: a terminal decision must never start a second turn after
+   * Feishu retries, a double click or a daemon restart. `executing` is deliberately not reset on
+   * restart: the turn may already have been accepted, so an uncertain launch is never replayed.
+   */
+  ensureLarkCardDecision(input: {
+    appId: string;
+    decisionKey: string;
+    kind: LarkCardDecisionKind;
+    targetId: string;
+    payload: Record<string, unknown>;
+    now?: number;
+  }): LarkCardDecision {
+    const now = input.now ?? Date.now();
+    this.pruneLarkCardDecisions(input.appId, now);
+    this.db.prepare(`INSERT OR IGNORE INTO lark_card_decisions
+      (decision_id, app_id, decision_key, kind, target_id, status, payload, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
+      .run(randomUUID().replace(/-/g, '').slice(0, 20), input.appId, input.decisionKey, input.kind,
+        input.targetId, JSON.stringify(input.payload), now, now);
+    const row = this.getLarkCardDecisionByKey(input.decisionKey, input.appId);
+    if (!row) throw new Error('failed to persist Lark card decision');
+    return row;
+  }
+
+  private larkCardDecisionRow(row: unknown): LarkCardDecision | null {
+    if (!row || typeof row !== 'object') return null;
+    const value = row as {
+      decision_id: string; app_id: string; decision_key: string; kind: string; target_id: string;
+      choice: string | null; status: string; payload: string; result: string | null;
+      created_at: number; updated_at: number;
+    };
+    if (!['pending', 'executing', 'allowed', 'cancelled'].includes(value.status)) return null;
+    let payload: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(value.payload) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) payload = parsed as Record<string, unknown>;
+    } catch { /* an unreadable payload fails closed without changing the decision state */ }
+    return {
+      decisionId: value.decision_id,
+      appId: value.app_id,
+      decisionKey: value.decision_key,
+      kind: value.kind === 'proactive' ? 'proactive' : 'thread',
+      targetId: value.target_id,
+      choice: value.choice,
+      status: value.status as LarkCardDecisionStatus,
+      payload,
+      result: value.result,
+      createdAt: value.created_at,
+      updatedAt: value.updated_at,
+    };
+  }
+
+  getLarkCardDecision(decisionId: string, appId = ''): LarkCardDecision | null {
+    const row = this.db.prepare('SELECT * FROM lark_card_decisions WHERE decision_id = ? AND app_id = ?')
+      .get(decisionId, appId);
+    return this.larkCardDecisionRow(row);
+  }
+
+  getLarkCardDecisionByKey(decisionKey: string, appId = ''): LarkCardDecision | null {
+    const row = this.db.prepare('SELECT * FROM lark_card_decisions WHERE decision_key = ? AND app_id = ?')
+      .get(decisionKey, appId);
+    return this.larkCardDecisionRow(row);
+  }
+
+  /** Atomic owner-independent claim. Exactly one pending callback can start the action. */
+  claimLarkCardDecision(decisionId: string, appId: string, choice: string, now = Date.now()): LarkCardDecisionClaim {
+    const result = this.db.prepare(`UPDATE lark_card_decisions
+      SET status = 'executing', choice = ?, result = NULL, updated_at = ?
+      WHERE decision_id = ? AND app_id = ? AND status = 'pending'`)
+      .run(choice, now, decisionId, appId);
+    const row = this.getLarkCardDecision(decisionId, appId);
+    if (!row) return { outcome: 'missing' };
+    return result.changes === 1 ? { outcome: 'claimed', row } : { outcome: 'already', row };
+  }
+
+  completeLarkCardDecision(
+    decisionId: string,
+    appId: string,
+    status: 'allowed' | 'cancelled',
+    result: string | null,
+    now = Date.now(),
+  ): LarkCardDecision | null {
+    this.db.prepare(`UPDATE lark_card_decisions SET status = ?, result = ?, updated_at = ?
+      WHERE decision_id = ? AND app_id = ? AND status = 'executing'`)
+      .run(status, result, now, decisionId, appId);
+    return this.getLarkCardDecision(decisionId, appId);
+  }
+
+  /** A failed launch becomes retryable; no success state or grey card is written. */
+  releaseLarkCardDecision(decisionId: string, appId: string, now = Date.now()): void {
+    this.db.prepare(`UPDATE lark_card_decisions
+      SET status = 'pending', choice = NULL, result = NULL, updated_at = ?
+      WHERE decision_id = ? AND app_id = ? AND status = 'executing'`)
+      .run(now, decisionId, appId);
+  }
+
+  private pruneLarkCardDecisions(appId: string, now: number): void {
+    this.db.prepare(`DELETE FROM lark_card_decisions
+      WHERE app_id = ? AND status IN ('allowed', 'cancelled') AND updated_at < ?`)
+      .run(appId, now - 30 * 86_400_000);
+    this.db.prepare(`DELETE FROM lark_card_decisions
+      WHERE app_id = ? AND status = 'pending' AND updated_at < ?`)
+      .run(appId, now - 7 * 86_400_000);
+    this.db.prepare(`DELETE FROM lark_card_decisions
+      WHERE app_id = ? AND status = 'executing' AND updated_at < ?`)
+      .run(appId, now - 30 * 86_400_000);
+    this.db.prepare(`DELETE FROM lark_card_decisions WHERE app_id = ? AND decision_id IN (
+      SELECT decision_id FROM lark_card_decisions
+      WHERE app_id = ? AND status IN ('allowed', 'cancelled')
+      ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET 1000
+    )`).run(appId, appId);
   }
 
   // Legacy internal names kept for the CLI chat transport and existing callers.

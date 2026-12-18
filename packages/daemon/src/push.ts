@@ -6,7 +6,8 @@ import { turnAnswer } from './coordination.js';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import { attentionOf, turnOrigin, turnOutcome } from './lifecycle.js';
-import type { FeishuLinkInfo, Store } from './store.js';
+import type { FeishuLinkInfo, LarkCardDecision, Store } from './store.js';
+import { parseProgress } from './progress-report.js';
 import type { MentionDraftBriefMetadata } from './channels/lark-mention-draft.js';
 import type { ThreadManager } from './threads.js';
 import {
@@ -31,6 +32,7 @@ import {
   threadWebUrl,
   toCliCard as renderCliCard,
   type BuiltCard,
+  type CardDecisionControls,
   type DigestEntry,
 } from './lark/card.js';
 import {
@@ -186,6 +188,31 @@ interface DigestWindowState {
   entries: DigestEntry[];
   dirty: boolean;
   flushTimer: NodeJS.Timeout | null;
+}
+
+export interface PushDecisionAction {
+  kind: 'proactive' | 'thread';
+  /** Proactive run id, or the thread that should receive the confirmation. */
+  targetId: string;
+  options?: Array<{ id: string; label: string }>;
+  recommendedId?: string;
+  /** Exact instruction persisted server-side; never taken from the button payload. */
+  instruction?: string;
+  threadTitle?: string;
+  kindLabel?: string;
+  askedSummary?: string;
+  /** Where 打开会话 points; defaults to a thread action's target. */
+  openThreadId?: string | null;
+  hostId?: string | null;
+}
+
+export interface SuperagentBatchDecision {
+  /** Set only when every actionable item belongs to one worker thread. */
+  threadId?: string | null;
+  routerId?: string | null;
+  recommendation?: string;
+  kind: 'needs_user' | 'review' | 'batch';
+  instruction?: string;
 }
 
 export interface PushServiceOptions {
@@ -1097,6 +1124,7 @@ export class PushService {
     assistantThreadId: string | null,
     hostId?: string | null,
     replyTarget?: ResearchReplySource | MentionDraftBriefMetadata,
+    decision?: PushDecisionAction,
   ): PushRecord | null {
     if (this.stopped || !this.settings().enabled) return null;
     const settings = this.settings(), now = this.now();
@@ -1110,11 +1138,17 @@ export class PushService {
     }
     const bounded = [...body.trim()].slice(0, 2000).join('');
     const openUrl = threadWebUrl(settings.baseUrl, assistantThreadId, hostId) || deskWebUrl(settings.baseUrl);
+    // Research replies own a separate explicit-identity confirmation flow. Never mix the generic
+    // allow/continue action into a card that can carry cr_confirm.
+    const decisionControls = decision && !replyTarget
+      ? this.prepareCardDecision(settings, key, decision)
+      : undefined;
     let card = buildDecisionBriefCard({
       title,
       body: bounded,
       openUrl,
       nowMs: now,
+      decision: decisionControls,
     });
     const research = replyTarget && 'sourceChatId' in replyTarget ? replyTarget : undefined;
     const replyableResearch = research?.replyable ? research : undefined;
@@ -1171,7 +1205,13 @@ export class PushService {
   }
 
   /** Sends one consolidated SuperAgent decision/review batch through the normal push pipeline. */
-  sendSuperagentBatch(key: string, title: string, body: string, assistantThreadId: string | null): PushRecord | null {
+  sendSuperagentBatch(
+    key: string,
+    title: string,
+    body: string,
+    assistantThreadId: string | null,
+    decision?: SuperagentBatchDecision,
+  ): PushRecord | null {
     if (this.stopped || !this.settings().enabled) return null;
     const settings = this.settings(), now = this.now();
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
@@ -1189,15 +1229,156 @@ export class PushService {
       body,
       ...(settings.baseUrl ? [`打开助手：${settings.baseUrl}/#/desk`] : []),
     ].join('\n');
+    const targetId = decision?.threadId || decision?.routerId || assistantThreadId || '';
+    const recommendation = decision?.recommendation?.trim();
+    const decisionAction: PushDecisionAction | undefined = targetId ? {
+      kind: 'thread',
+      targetId,
+      instruction: decision?.instruction?.trim()
+        || `已确认，请按汇总中的建议继续推进。${recommendation ? `建议：${recommendation}` : ''}`,
+      threadTitle: title,
+      kindLabel: decision?.kind === 'review' ? '待验收' : decision?.kind === 'needs_user' ? '待拍板' : '待决汇总',
+      askedSummary: body,
+      openThreadId: targetId,
+    } : undefined;
     const card = buildSuperagentBatchCard({
       title: `助手汇总 · ${title}`,
       body,
       openUrl: deskWebUrl(settings.baseUrl),
       nowMs: now,
+      decision: decisionAction ? this.prepareCardDecision(settings, key, decisionAction) : undefined,
     });
     this.queue.push({ record, body: fullBody, card, settings });
     void this.drain();
     return record;
+  }
+
+  /** Persists the action before the card is sent, so callbacks survive a daemon restart. */
+  private prepareCardDecision(
+    settings: PushSettings,
+    decisionKey: string,
+    input: PushDecisionAction,
+  ): CardDecisionControls | undefined {
+    const targetId = input.targetId.trim();
+    if (!targetId) return undefined;
+    const seen = new Set<string>();
+    const options = (input.options ?? [])
+      .slice(0, 8)
+      .map((option) => ({ id: clipRunes(option.id.trim(), 64), label: clipRunes(redactSensitive(oneLine(option.label)), 32) }))
+      .filter((option) => {
+        if (!option.id || !option.label || seen.has(option.id)) return false;
+        seen.add(option.id);
+        return true;
+      });
+    if (input.recommendedId) {
+      const index = options.findIndex((option) => option.id === input.recommendedId);
+      if (index > 0) options.unshift(...options.splice(index, 1));
+    }
+    const row = this.store.ensureLarkCardDecision({
+      appId: settings.appId,
+      decisionKey,
+      kind: input.kind,
+      targetId,
+      payload: {
+        instruction: clipRunes(redactSensitive(input.instruction?.trim() ?? ''), 1000),
+        threadTitle: clipRunes(oneLine(redactSensitive(input.threadTitle ?? '')), 80),
+        kindLabel: clipRunes(oneLine(input.kindLabel ?? ''), 12),
+        askedSummary: settings.privacyMode ? '' : clipRunes(redactSensitive(input.askedSummary ?? ''), 400),
+        openThreadId: input.openThreadId === undefined
+          ? (input.kind === 'thread' ? targetId : null)
+          : input.openThreadId,
+        hostId: input.hostId ?? null,
+        options,
+      },
+    });
+    return this.cardDecisionControls(row);
+  }
+
+  private cardDecisionControls(row: LarkCardDecision): CardDecisionControls {
+    const options = this.cardDecisionOptions(row);
+    if (!options.length) return { id: row.decisionId };
+    return {
+      id: row.decisionId,
+      options: options.map((option, index) => ({
+        choice: option.id,
+        label: options.length === 1
+          ? '确定'
+          : index === 0
+            ? `确定：${clipRunes(option.label, 12)}`
+            : clipRunes(option.label, 16),
+        primary: index === 0,
+      })),
+    };
+  }
+
+  private cardDecisionOptions(row: LarkCardDecision): Array<{ id: string; label: string }> {
+    const raw = row.payload.options;
+    if (!Array.isArray(raw)) return [];
+    const options: Array<{ id: string; label: string }> = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const value = item as Record<string, unknown>;
+      if (typeof value.id === 'string' && typeof value.label === 'string') {
+        options.push({ id: value.id, label: value.label });
+      }
+    }
+    return options;
+  }
+
+  /** AgentDone only gains an allow action when the answer explicitly reports it needs the owner. */
+  private agentDoneDecision(
+    settings: PushSettings,
+    key: string,
+    threadId: string,
+    threadTitle: string,
+    answer: string,
+  ): { needsDecision: boolean; controls?: CardDecisionControls } {
+    const progress = parseProgress(answer);
+    const tail = answer.slice(-1200);
+    const explicit = /需要你(?:拍板|决定|确认|选择|批准)|等待你(?:拍板|决定|确认|选择|批准)|待你(?:拍板|决定|确认|选择|批准)|等你(?:拍板|决定|确认|选择|批准)|请你(?:拍板|决定|确认|选择|批准)/.exec(tail);
+    if (progress?.stage !== 'blocked' && !explicit) return { needsDecision: false };
+    const note = progress?.stage === 'blocked' ? progress.note : explicit?.[0] ?? '';
+    const controls = this.prepareCardDecision(settings, key, {
+      kind: 'thread',
+      targetId: threadId,
+      threadTitle,
+      kindLabel: '需要你',
+      askedSummary: answer,
+      openThreadId: threadId,
+      instruction: settings.privacyMode
+        ? '已确认，请继续推进。'
+        : `已确认，请按你刚才的建议继续推进。${note ? `需要你处理的事项：${clipRunes(note, 200)}` : ''}`,
+    });
+    return { needsDecision: true, controls };
+  }
+
+  private resolvedDecisionCard(row: LarkCardDecision, settings: PushSettings): BuiltCard {
+    const payload = row.payload;
+    const options = this.cardDecisionOptions(row);
+    const selected = options.find((option) => option.id === row.choice);
+    const cancelled = row.status === 'cancelled';
+    const outcome = cancelled
+      ? '已取消'
+      : `已允许${selected ? ` · ${selected.label}` : ''}`;
+    const storedOpenThread = typeof payload.openThreadId === 'string' ? payload.openThreadId : null;
+    const openThreadId = storedOpenThread ?? (row.kind === 'thread' ? row.targetId : null);
+    const hostId = typeof payload.hostId === 'string' ? payload.hostId : null;
+    const threadTitle = typeof payload.threadTitle === 'string' && payload.threadTitle
+      ? payload.threadTitle
+      : (openThreadId ? this.store.getThread(openThreadId)?.title : '') ?? 'Calli';
+    const openUrl = (openThreadId
+      ? threadWebUrl(settings.baseUrl, openThreadId, hostId)
+      : deskWebUrl(settings.baseUrl)) || deskWebUrl(settings.baseUrl);
+    return buildResolvedCard({
+      threadTitle: threadTitle || 'Calli',
+      kindLabel: typeof payload.kindLabel === 'string' && payload.kindLabel
+        ? payload.kindLabel
+        : row.kind === 'proactive' ? '调查决策' : '待决事项',
+      askedSummary: settings.privacyMode || typeof payload.askedSummary !== 'string' ? '' : payload.askedSummary,
+      outcome,
+      statusNote: row.result ?? (cancelled ? '未启动执行' : '已开始运行'),
+      openUrl,
+    });
   }
 
   /** Sends ONE consolidated push from a topic root after supervising/summarizing its muted child branches. */
@@ -1497,6 +1678,7 @@ export class PushService {
     }
     const time = this.formatTime(now);
     const openUrl = threadWebUrl(settings.baseUrl, threadId);
+    const decision = this.agentDoneDecision(settings, key, threadId, thread.title || 'Calli', answer);
     const card = buildAgentDoneCard({
       threadTitle: thread.title || 'Calli',
       agent: thread.agent || 'Calli',
@@ -1508,6 +1690,8 @@ export class PushService {
       privacyMode: settings.privacyMode,
       // lark-cli has no inbound WebSocket listener, so replying to the card cannot continue the thread.
       canReply: false,
+      needsDecision: decision.needsDecision,
+      decision: decision.controls,
     });
     this.queue.push({ record, body: card.fallback, card, settings });
     void this.drain();
@@ -1554,6 +1738,7 @@ export class PushService {
     const windowOpened = d.openedAt;
 
     if (d.total === 1) {
+      const decision = this.agentDoneDecision(settings, key, entry.threadId, entry.threadTitle, entry.answer);
       const card = buildAgentDoneCard({
         threadTitle: entry.threadTitle,
         agent: entry.agent,
@@ -1564,6 +1749,8 @@ export class PushService {
         openUrl: entry.openUrl,
         privacyMode: settings.privacyMode,
         canReply: true,
+        needsDecision: decision.needsDecision,
+        decision: decision.controls,
       });
       try {
         const sent = await this.sendCardWithFallback(client, settings.recipient, card, stableIdempotencyKey(`done:${key}`));
@@ -2055,10 +2242,12 @@ export class PushService {
     const openUrl = threadWebUrl(settings.baseUrl, route.threadId);
     const title = thread?.title || 'Calli';
     const agent = thread?.agent || 'Calli';
+    const key = `feishu-turn:${ev.turnId ?? route.routeId}:${ev.seq}`;
     let card: BuiltCard;
     let kind: PushKind = 'done';
     if (end.outcome === 'ok') {
       const answer = turnAnswer(this.store.listEvents(route.threadId, 0, -1), ev.turnId, 12_000) || '（没有文字回答）';
+      const decision = this.agentDoneDecision(settings, key, route.threadId, title, answer);
       card = buildAgentDoneCard({
         threadTitle: title,
         agent,
@@ -2069,6 +2258,8 @@ export class PushService {
         openUrl,
         privacyMode: settings.privacyMode,
         canReply: true,
+        needsDecision: decision.needsDecision,
+        decision: decision.controls,
       });
     } else if (end.outcome === 'cancelled') {
       kind = 'confirmation';
@@ -2093,7 +2284,6 @@ export class PushService {
       });
     }
 
-    const key = `feishu-turn:${ev.turnId ?? route.routeId}:${ev.seq}`;
     const record: PushRecord = {
       key, at: new Date(now).toISOString(), kind, threadId: route.threadId,
       title, result: 'queued', reason: null,
@@ -2286,6 +2476,141 @@ export class PushService {
 
   // --- Interactive Card Callbacks (3s inline response over WebSocket) ---
 
+  // --- Persisted one-click decisions (Proactive / SuperAgent / needs-you AgentDone) ---
+
+  private async handleCardDecisionAction(
+    parsed: ParsedCardAction,
+    settings: PushSettings,
+    decisionId: string,
+  ): Promise<CardCallbackResponse> {
+    const choice = String(parsed.value.choice ?? parsed.value.opt ?? 'ok').slice(0, 64);
+    const existing = this.store.getLarkCardDecision(decisionId, settings.appId);
+    if (!existing) return { toast: { type: 'info', content: '卡片已过期，请到 Calli 处理' } };
+    if (existing.status === 'allowed' || existing.status === 'cancelled') {
+      const card = this.resolvedDecisionCard(existing, settings);
+      return {
+        toast: { type: 'info', content: '已处理过，不会重复执行' },
+        card: { type: 'raw', data: card.raw },
+      };
+    }
+    if (existing.status === 'executing') {
+      return { toast: { type: 'info', content: '正在执行，不会重复启动' } };
+    }
+
+    const claim = this.store.claimLarkCardDecision(decisionId, settings.appId, choice, this.now());
+    if (claim.outcome === 'missing') {
+      return { toast: { type: 'info', content: '卡片已过期，请到 Calli 处理' } };
+    }
+    if (claim.outcome === 'already') {
+      if (claim.row.status === 'allowed' || claim.row.status === 'cancelled') {
+        const card = this.resolvedDecisionCard(claim.row, settings);
+        return {
+          toast: { type: 'info', content: '已处理过，不会重复执行' },
+          card: { type: 'raw', data: card.raw },
+        };
+      }
+      return { toast: { type: 'info', content: '正在执行，不会重复启动' } };
+    }
+
+    try {
+      const result = await this.executeCardDecision(claim.row, choice);
+      const row = this.store.completeLarkCardDecision(
+        decisionId, settings.appId, result.status, result.note, this.now(),
+      ) ?? claim.row;
+      const card = this.resolvedDecisionCard(row, settings);
+      // The callback response updates the card inline. This second best-effort patch covers the
+      // case where execution exceeded Feishu's 2.8s callback window and the ack had already timed out.
+      void this.patchDecisionCard(parsed.messageId, card, settings);
+      return {
+        toast: {
+          type: result.status === 'cancelled' ? 'info' : 'success',
+          content: result.status === 'cancelled' ? '已取消，未启动执行' : `已允许，${result.note}`,
+        },
+        card: { type: 'raw', data: card.raw },
+      };
+    } catch (err) {
+      this.store.releaseLarkCardDecision(decisionId, settings.appId, this.now());
+      this.logTurnFailure('card decision action failed', err);
+      return { toast: { type: 'error', content: '启动失败，请重试；卡片尚未标记为已允许' } };
+    }
+  }
+
+  private async executeCardDecision(
+    row: LarkCardDecision,
+    choice: string,
+  ): Promise<{ status: 'allowed' | 'cancelled'; note: string }> {
+    if (row.kind === 'proactive') {
+      return this.executeProactiveDecision(row, choice);
+    }
+    if (choice === 'cancel') return { status: 'cancelled', note: '未启动执行' };
+
+    const threadId = row.targetId;
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new Error('decision target thread is missing');
+    if (thread.archivedAt) await this.manager.updateThread(threadId, { archived: false });
+    const storedInstruction = row.payload.instruction;
+    const instruction = typeof storedInstruction === 'string' && storedInstruction.trim()
+      ? storedInstruction
+      : '已确认，请继续推进。';
+    const result = await this.manager.startTurn(threadId, {
+      text: instruction,
+      fromUser: true,
+      human: true,
+      queue: true,
+    });
+    return {
+      status: 'allowed',
+      note: 'queued' in result && result.queued ? '已排队等待运行' : '已开始运行',
+    };
+  }
+
+  private async executeProactiveDecision(
+    row: LarkCardDecision,
+    choice: string,
+  ): Promise<{ status: 'allowed' | 'cancelled'; note: string }> {
+    const proactive = this.manager.personal.proactive;
+    const run = proactive.runs().find((candidate) => candidate.id === row.targetId);
+    if (!run) throw new Error('proactive run is missing');
+    const active = run.status === 'asking' || run.status === 'waiting';
+
+    if (choice === 'cancel') {
+      if (active) await proactive.dismiss(run.id);
+      else if (run.status === 'discarded') return { status: 'cancelled', note: '未启动执行' };
+      else return { status: 'allowed', note: '已在其他入口处理' };
+      return { status: 'cancelled', note: '未启动执行' };
+    }
+
+    if (!active) {
+      if (run.status === 'discarded') return { status: 'cancelled', note: '该决策已结束' };
+      if (run.status === 'answered' || run.status === 'continued' || run.status === 'closed') {
+        return { status: 'allowed', note: '已在其他入口处理' };
+      }
+      throw new Error(`proactive run is not awaiting a decision: ${run.status}`);
+    }
+
+    const options = this.cardDecisionOptions(row);
+    let answer = choice;
+    if (choice === 'ok') answer = options[0]?.id ?? run.brief?.recommendedId ?? '按推荐方案继续推进';
+    else if (!options.some((option) => option.id === answer)) {
+      const index = Number(choice);
+      if (Number.isInteger(index) && index >= 0 && index < options.length) answer = options[index]!.id;
+      else throw new Error('invalid proactive option');
+    }
+    await proactive.answer(run.id, answer);
+    return { status: 'allowed', note: '已开始运行' };
+  }
+
+  private async patchDecisionCard(messageId: string, card: BuiltCard, settings: PushSettings): Promise<void> {
+    if (!messageId || !this.isNativeMode(settings) || this.stopped) return;
+    try {
+      const client = this.ensureNativeClient(settings);
+      if (client) await client.updateCard(messageId, card.json, this.abort.signal);
+    } catch {
+      // The durable decision and the inline callback response are authoritative; a failed patch
+      // can be repaired by the next idempotent click.
+    }
+  }
+
   private async handleWsCardAction(payload: Record<string, unknown>): Promise<CardCallbackResponse | null> {
     const parsed = parseCardAction(payload);
     if (!parsed) return { toast: { type: 'info', content: '卡片已过期' } };
@@ -2312,6 +2637,10 @@ export class PushService {
     }
 
     if (!id) return { toast: { type: 'info', content: '卡片已过期' } };
+
+    if (kind === 'cd') {
+      return this.handleCardDecisionAction(parsed, s, id);
+    }
 
     const openCard = this.openCards.get(id);
     const threadId = openCard?.threadId ?? (kind === 'resume' ? id : null);

@@ -5,7 +5,7 @@ import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import type { PersonalService } from './personal.js';
 import { personalText } from './personal.js';
-import type { PushKind, PushRecord, PushService } from './push.js';
+import type { PushKind, PushRecord, PushService, SuperagentBatchDecision } from './push.js';
 import type { EvidenceRef, Store, TaskValidation, TodoRecord } from './store.js';
 import type { ThreadManager } from './threads.js';
 import { repoKeyForCwd } from './task-ledger.js';
@@ -907,7 +907,21 @@ export class TaskSupervision {
     }).join('\n');
 
     const routerId = this.personal.router.status().threadId;
-    const record = this.push?.sendSuperagentBatch(key, title, body, routerId) ?? null;
+    const threadIds = [...new Set(batch.map(item => item.threadId).filter((id): id is string => Boolean(id)))];
+    const targetThreadId = threadIds.length === 1 ? threadIds[0] : null;
+    const recommendation = batch.length === 1
+      ? batch[0].recommendation
+      : batch.map(item => item.recommendation).filter((text): text is string => Boolean(text)).join('；');
+    const decision: SuperagentBatchDecision = {
+      threadId: targetThreadId,
+      routerId,
+      recommendation,
+      kind: batch.length === 1 ? batch[0].kind : 'batch',
+      instruction: batch.length === 1
+        ? `针对「${batch[0].title}」，我已确认，请按建议继续推进。${recommendation ? `建议：${recommendation}` : batch[0].detail}`
+        : `我已确认这份待决汇总（${batch.length} 项），请按其中各项建议继续推进。${recommendation ? `建议：${recommendation}` : ''}`,
+    };
+    const record = this.push?.sendSuperagentBatch(key, title, body, routerId, decision) ?? null;
     if (record) {
       const notified = this.notifiedKeys();
       const now = new Date().toISOString();

@@ -38,6 +38,42 @@ export interface BuiltCard {
   fallback: string;
 }
 
+/** Short callback payloads only; the durable action and all prompt text live in SQLite. */
+export interface CardDecisionControls {
+  id: string;
+  options?: Array<{ choice: string; label: string; primary?: boolean }>;
+  confirmLabel?: string;
+  cancelLabel?: string;
+}
+
+/** Adds owner-action buttons to a decision card. CLI rendering strips them again. */
+export function appendDecisionControls(card: CardBuilder, decision?: CardDecisionControls): void {
+  if (!decision?.id) return;
+  const options = decision.options?.length
+    ? decision.options
+    : [{ choice: 'ok', label: decision.confirmLabel ?? '确定', primary: true }];
+  const main = options.slice(0, 3).map((option) => callbackButton(
+    option.label,
+    option.primary ? 'primary' : 'default',
+    { a: 'cd', id: decision.id, choice: option.choice },
+  ));
+  const extra = options.slice(3);
+  if (extra.length) {
+    const menu = overflow(
+      { a: 'cd', id: decision.id },
+      extra.map((option) => ({
+        label: option.label,
+        value: { a: 'cd', id: decision.id, choice: option.choice },
+      })),
+    );
+    if (menu) main.push(menu);
+  }
+  main.push(callbackButton(decision.cancelLabel ?? '暂不执行', 'default', {
+    a: 'cd', id: decision.id, choice: 'cancel',
+  }));
+  card.buttons(...main);
+}
+
 export function stripEmoji(text: string): string {
   return text
     .replace(/\p{Extended_Pictographic}/gu, '')
@@ -1228,18 +1264,26 @@ export function buildResolvedCard(opts: {
   outcome: string;
   openUrl: string;
   subtitle?: string;
+  /** One light line under the decision result, for example 已开始运行 / 已排队等待运行. */
+  statusNote?: string;
 }): BuiltCard {
   const title = opts.threadTitle || 'Calli';
   const card = new CardBuilder(title, 'grey', `${opts.outcome} · ${title}`)
     .tag(opts.kindLabel, 'neutral');
   if (opts.subtitle) card.subtitle(opts.subtitle);
-  if (opts.askedSummary.trim()) {
-    card.markdown(`<font color='grey'>${escapeMarkdown(redactSensitive(clipRunes(oneLine(opts.askedSummary), 160)))}</font>`);
+  const summary = redactSensitive(opts.askedSummary)
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (summary) {
+    card.markdown(`<font color='grey'>${escapeMarkdown(clipRunes(summary, 400))}</font>`);
   }
   card.markdown(`**✓ ${escapeMarkdown(redactSensitive(opts.outcome))}**`);
-  if (opts.openUrl) {
-    card.meta(`[打开会话](${linkAddress(opts.openUrl)})`);
-  }
+  const meta = [
+    opts.statusNote ? escapeMarkdown(redactSensitive(opts.statusNote)) : '',
+    opts.openUrl ? `[打开会话](${linkAddress(opts.openUrl)})` : '',
+  ].filter(Boolean);
+  if (meta.length) card.meta(meta.join(' · '));
   return card.build(`[Calli] ${title}：${opts.outcome}`, opts.openUrl);
 }
 
@@ -1294,21 +1338,25 @@ export function buildAgentDoneCard(opts: {
   openUrl: string;
   privacyMode: boolean;
   canReply: boolean;
+  needsDecision?: boolean;
+  decision?: CardDecisionControls;
 }): BuiltCard {
   const title = opts.threadTitle || 'Calli';
   const duration = opts.durationMs > 0 ? formatDurationZh(opts.durationMs) : '';
   const sub = [opts.agent, duration ? `耗时 ${duration}` : ''].filter(Boolean).join(' · ');
   const clean = opts.privacyMode ? '' : sanitizeSingleLineSnippet(redactSensitive(opts.answer.trim()));
   const when = opts.nowMs !== undefined ? localTime(opts.nowMs) : escapeMarkdown(opts.time);
+  const template: CardColor = opts.needsDecision ? 'orange' : 'green';
+  const summary = opts.needsDecision ? `需要你 · ${title}` : `已完成 · ${title}`;
 
   let limit = AGENT_DONE_CLIP;
-  let card = new CardBuilder(title, 'green', `已完成 · ${title}`);
+  let card = new CardBuilder(title, template, summary);
   let body = '';
   let clipped = false;
   for (;;) {
-    card = new CardBuilder(title, 'green', `已完成 · ${title}`)
+    card = new CardBuilder(title, template, summary)
       .subtitle(sub)
-      .tag('完成', 'green');
+      .tag(opts.needsDecision ? '需要你' : '完成', opts.needsDecision ? 'orange' : 'green');
     clipped = [...clean].length > limit;
     body = clipRunes(clean, limit);
     if (opts.privacyMode) {
@@ -1325,13 +1373,14 @@ export function buildAgentDoneCard(opts: {
       clipped ? '只展示开头，全文请到 Calli 查看' : '',
       opts.canReply ? '直接回复这张卡，即可继续给该线程发消息' : '',
     );
+    appendDecisionControls(card, opts.decision);
     card.buttons(pageButton('打开会话', opts.openUrl, 'primary'));
     if (cardFits(card.raw()) || limit <= AGENT_DONE_CLIP / 8 || opts.privacyMode) break;
     limit = Math.floor(limit / 2);
   }
 
   const fallback = [
-    `[Calli] 已完成 · ${title}`,
+    `[Calli] ${opts.needsDecision ? '需要你' : '已完成'} · ${title}`,
     sub,
     ...(!opts.privacyMode && opts.answer.trim() ? [clipRunes(oneLine(redactSensitive(opts.answer)), 200)] : []),
     ...(opts.openUrl ? [`打开：${opts.openUrl}`] : []),
@@ -1350,7 +1399,7 @@ export interface DigestEntry {
   status?: 'done' | 'action' | 'error';
 }
 
-type DigestLevel = 'done' | 'action' | 'error';
+export type DigestLevel = 'done' | 'action' | 'error' | 'info';
 
 function digestLevel(entry: DigestEntry): DigestLevel {
   if (entry.status) return entry.status;
@@ -1365,6 +1414,7 @@ const DIGEST_STATUS: Record<DigestLevel, { label: string; color: string }> = {
   done: { label: '完成', color: 'green' },
   action: { label: '待处理', color: 'orange' },
   error: { label: '失败', color: 'red' },
+  info: { label: '信息', color: 'blue' },
 };
 
 export function buildAgentDigestCard(opts: {
@@ -1563,48 +1613,72 @@ export function buildBriefCard(opts: {
   return card.build(fallback, opts.openUrl);
 }
 
-interface SummaryBlock { title: string; text: string; level: DigestLevel }
+export interface SummaryBlock { title: string; text: string; level: DigestLevel; section: string }
 
-function summaryLevel(text: string, forceAction: boolean): DigestLevel {
+function summaryLevel(text: string): DigestLevel {
   if (/失败|错误|异常|阻断|panic:|traceback|fatal error/i.test(text)) return 'error';
-  if (forceAction || /待决定|待确认|请选择|需要你|批准|推荐|选项|风险|逾期/.test(text)) return 'action';
+  if (/待决定|待确认|请选择|需要你|批准|推荐|选项|风险|逾期/.test(text)) return 'action';
   return 'done';
 }
 
-function splitSummaryBlocks(body: string, forceAction: boolean): SummaryBlock[] {
+const DECISION_SECTION_RE = /待决|待确认|待拍板|待选择|待验收|需要你(?:定|决定|确认|选择|拍板|批准|处理)|请(?:选择|确认|拍板|批准|决定)|可选方案|方案选择|决策|拍板|选项|如何选择|是否执行/;
+const EVIDENCE_SECTION_RE = /证据|出处|依据|背景|分析|摘要|现状|说明|缺口|时间线|事实|归因/;
+const RESULT_SECTION_RE = /结论|核验|核查|结果|进展|完成/;
+const EXPLICIT_DECISION_RE = /待你(?:决定|确认|选择|拍板|批准)|请(?:你|您)?(?:选择|确认|拍板|批准|决定)|需要你(?:决定|确认|选择|拍板|批准)|是否(?:继续|执行|合并|采用|同意)|回复\s*\d+|选\s*\d+/;
+
+function cleanSummaryTitle(line: string): string {
+  return line
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^\s*\d+[.、)]\s+/, '')
+    .replace(/\*\*|__|`/g, '')
+    .trim();
+}
+
+function decisionSummaryLevel(block: { text: string; section: string }, base: DigestLevel): DigestLevel {
+  if (base === 'error') return 'error';
+  const section = block.section.trim();
+  if (DECISION_SECTION_RE.test(section)) return 'action';
+  if (EXPLICIT_DECISION_RE.test(block.text) && !EVIDENCE_SECTION_RE.test(section)) return 'action';
+  if (EVIDENCE_SECTION_RE.test(section)) return 'info';
+  if (RESULT_SECTION_RE.test(section)) return 'done';
+  return 'info';
+}
+
+export function splitSummaryBlocks(body: string, decision = false): SummaryBlock[] {
   const lines = body.trim().split('\n');
-  const blocks: Array<{ heading: string; lines: string[] }> = [];
-  let current: { heading: string; lines: string[] } = { heading: '', lines: [] };
+  const blocks: Array<{ heading: string; section: string; lines: string[] }> = [];
+  let section = '';
+  let current: { heading: string; section: string; lines: string[] } = { heading: '', section, lines: [] };
   const flush = () => {
     if (current.lines.some((line) => line.trim()) || current.heading) blocks.push(current);
-    current = { heading: '', lines: [] };
+    current = { heading: '', section, lines: [] };
   };
   for (const line of lines) {
     const heading = /^#{1,6}\s+(.+)$/.exec(line) ?? /^\*\*(.+?)\*\*\s*$/.exec(line);
     const numbered = /^\s*\d+[.、)]\s+\S/.test(line);
-    if (heading && (current.lines.some((item) => item.trim()) || current.heading)) {
-      flush();
-      current.heading = heading[1].trim();
+    if (heading) {
+      if (current.lines.some((item) => item.trim()) || current.heading) flush();
+      section = heading[1].trim();
+      current = { heading: section, section, lines: [] };
       continue;
     }
     if (numbered && current.lines.some((item) => /^\s*\d+[.、)]\s+\S/.test(item))) {
       flush();
     }
-    if (heading && !current.heading) {
-      current.heading = heading[1].trim();
-    } else {
-      current.lines.push(line);
-    }
+    current.lines.push(line);
   }
   flush();
   return blocks.slice(0, 8).map((block, index) => {
     const text = [...(block.heading ? [block.heading] : []), ...block.lines].join('\n').trim();
     const firstLine = block.heading || block.lines.find((line) => line.trim()) || `条目 ${index + 1}`;
-    const title = firstLine
-      .replace(/^#{1,6}\s+/, '')
-      .replace(/^\*\*(.+?)\*\*$/, '$1')
-      .replace(/^\s*\d+[.、)]\s+/, '');
-    return { title: clipRunes(oneLine(title), 24), text, level: summaryLevel(text, forceAction) };
+    const title = cleanSummaryTitle(firstLine);
+    const base = summaryLevel(text);
+    return {
+      title: clipRunes(oneLine(title), 24),
+      text,
+      section: block.section,
+      level: decision ? decisionSummaryLevel({ text, section: block.section }, base) : base,
+    };
   }).filter((block) => block.text);
 }
 
@@ -1614,6 +1688,7 @@ function buildAssistantSummaryCard(opts: {
   body: string;
   openUrl: string;
   nowMs?: number;
+  decisionControls?: CardDecisionControls;
 }): BuiltCard {
   const decision = opts.variant === 'decision';
   const nowMs = opts.nowMs ?? Date.now();
@@ -1623,13 +1698,13 @@ function buildAssistantSummaryCard(opts: {
   const color: CardColor = errors ? 'red' : decision || actions ? 'orange' : 'green';
   const tag = decision ? '决策简报' : '汇总';
   const head = opts.title || (decision ? '决策简报' : '助手汇总');
-  const firstText = opts.body.split('\n').map((line) => line.replace(/^#{1,6}\s+/, '').replace(/^\*\*(.+?)\*\*$/, '$1').trim()).find(Boolean) ?? head;
+  const firstText = opts.body.split('\n').map((line) => cleanSummaryTitle(line)).find(Boolean) ?? head;
   const conclusion = clipRunes(oneLine(firstText), 180);
   const card = new CardBuilder(head, color, `${tag} · ${head}`)
     .subtitle('助手')
     .tag(tag, 'neutral')
     .markdown(escapeMarkdown(conclusion));
-  card.append(metricColumnsRow(['条目', '待处理', '失败'], [1, 1, 1], true));
+  card.append(metricColumnsRow(['条目', decision ? '待决' : '待处理', '失败'], [1, 1, 1], true));
   card.append(metricColumnsRow([String(blocks.length), String(actions), String(errors)], [1, 1, 1], false));
 
   if (blocks.length) {
@@ -1637,35 +1712,49 @@ function buildAssistantSummaryCard(opts: {
       { name: 'status', displayName: '状态', dataType: 'options' },
       { name: 'title', displayName: '事项' },
       { name: 'source', displayName: '来源' },
-    ], blocks.map((block) => ({
-      status: tableOptionCell(
-        decision ? '待决' : DIGEST_STATUS[block.level].label,
-        decision ? 'orange' : DIGEST_STATUS[block.level].color,
-      ),
-      title: tableLinkCell(block.title, opts.openUrl),
-      source: `助手 · ${whenLabel(nowMs, nowMs)}`,
-    })), Math.max(1, Math.min(10, blocks.length)));
+    ], blocks.map((block) => {
+      const status = decision && block.level === 'action' ? '待决' : DIGEST_STATUS[block.level].label;
+      const color = decision && block.level === 'action' ? 'orange' : DIGEST_STATUS[block.level].color;
+      return {
+        status: tableOptionCell(status, color),
+        title: tableLinkCell(block.title, opts.openUrl),
+        source: `助手 · ${whenLabel(nowMs, nowMs)}`,
+      };
+    }), Math.max(1, Math.min(10, blocks.length)));
     card.append(table);
     for (const block of blocks) {
-      const status = decision ? '待决' : DIGEST_STATUS[block.level].label;
+      const status = decision && block.level === 'action' ? '待决' : DIGEST_STATUS[block.level].label;
       card.panel(`**${status}** · ${escapeMarkdown(block.title)}`, false, cardMarkdown(redactSensitive(block.text)));
     }
   } else if (opts.body.trim()) {
     card.markdown(cardMarkdown(clipRunes(redactSensitive(opts.body.trim()), 4000)));
   }
   card.meta(localTime(nowMs));
+  appendDecisionControls(card, opts.decisionControls);
   card.appendToLinks(pageButton('打开助手', opts.openUrl, 'default'));
   const fallback = [head, clipRunes(oneLine(opts.body), 2000), ...(opts.openUrl ? [`打开：${opts.openUrl}`] : [])]
     .filter(Boolean).join('\n');
   return card.build(fallback, opts.openUrl);
 }
 
-export function buildDecisionBriefCard(opts: { title: string; body: string; openUrl: string; nowMs?: number }): BuiltCard {
-  return buildAssistantSummaryCard({ ...opts, variant: 'decision' });
+export function buildDecisionBriefCard(opts: {
+  title: string;
+  body: string;
+  openUrl: string;
+  nowMs?: number;
+  decision?: CardDecisionControls;
+}): BuiltCard {
+  return buildAssistantSummaryCard({ ...opts, variant: 'decision', decisionControls: opts.decision });
 }
 
-export function buildSuperagentBatchCard(opts: { title: string; body: string; openUrl: string; nowMs?: number }): BuiltCard {
-  return buildAssistantSummaryCard({ ...opts, variant: 'batch' });
+export function buildSuperagentBatchCard(opts: {
+  title: string;
+  body: string;
+  openUrl: string;
+  nowMs?: number;
+  decision?: CardDecisionControls;
+}): BuiltCard {
+  return buildAssistantSummaryCard({ ...opts, variant: 'batch', decisionControls: opts.decision });
 }
 
 function cleanCliElements(elements: unknown[]): { items: unknown[]; removed: boolean } {

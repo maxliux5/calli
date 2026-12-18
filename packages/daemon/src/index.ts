@@ -153,7 +153,16 @@ async function main(): Promise<void> {
     if (routerId && await feishu.sendProactive(markdown, key, routerId, brief.headline)) {
       return { delivered: true, channel: 'feishu' };
     }
-    const pushed = push.sendDecisionBrief(key, brief.headline, markdown, routerId);
+    const pushed = push.sendDecisionBrief(key, brief.headline, markdown, routerId, undefined, undefined, {
+      kind: 'proactive',
+      targetId: run.id,
+      options: brief.options.map(option => ({ id: option.id, label: option.label })),
+      recommendedId: brief.recommendedId,
+      threadTitle: brief.headline,
+      kindLabel: '调查决策',
+      askedSummary: markdown,
+      openThreadId: routerId,
+    });
     return { delivered: Boolean(pushed && pushed.result !== 'dropped'), channel: pushed ? 'push' : 'none' };
   });
   const personalPath = join(config.dataDir, 'personal', 'calli.sock');
