@@ -2369,7 +2369,7 @@ export class TopicSupervision {
   /** Counts active child branches plus spawns that have not created their thread yet. */
   private assertBranchQuota(owner: string, swarm = false, rootId?: string): void {
     const listing = this.manager.forkFamilyList(owner);
-    const activeBranches = listing.threads.filter((t) => !t.archived && !t.remote && t.kind !== 'root'
+    const activeBranches = listing.threads.filter((t) => !t.archived && !t.done && !t.remote && t.kind !== 'root'
       // A swarm batch can contain up to 12 tasks and several sequential batches. Its own scheduler
       // owns concurrency; idle finished branches must not consume the running-branch quota.
       && (!swarm || t.status === 'running')).length;

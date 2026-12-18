@@ -58,6 +58,8 @@ interface LexedWord {
   outputRedirect: boolean;
   inputRedirect: boolean;
   expansion: boolean;
+  /** Pathname/brace metacharacters that appeared outside single/double quotes. */
+  glob: boolean;
 }
 
 type LexResult =
@@ -105,6 +107,7 @@ function lexShell(command: string): LexResult {
     let outputRedirect = false;
     let inputRedirect = false;
     let expansion = false;
+    let glob = false;
     let quote: "'" | '"' | null = null;
     while (i < command.length) {
       const c = command[i]!;
@@ -163,6 +166,7 @@ function lexShell(command: string): LexResult {
       if (c === '&' && !outputRedirect && !inputRedirect) break;
       if (c === '>') outputRedirect = true;
       if (c === '<') inputRedirect = true;
+      if ('*?[]{}'.includes(c)) glob = true;
       value += c;
       i++;
     }
@@ -176,6 +180,7 @@ function lexShell(command: string): LexResult {
       outputRedirect,
       inputRedirect,
       expansion,
+      glob,
     });
   }
   if (segments[segments.length - 1]!.length === 0) {
@@ -835,6 +840,15 @@ function validateSegment(words: LexedWord[]): Verdict & { cd?: boolean } {
   const command = argv[index];
   if (!command) return ask('命令段只有环境变量，没有可执行命令');
   const args = argv.slice(index + 1);
+
+  // Never guess which files an unquoted glob/brace expression expands to. Quoted patterns are
+  // literal arguments and remain usable (for example `git diff -- '*.ts'`).
+  for (let j = index + 1; j < words.length; j++) {
+    const word = words[j]!;
+    if (word.glob && !(command === '[' && word.value === ']')) {
+      return ask(`未加引号的通配符或花括号展开需要人工确认：${word.value}`);
+    }
+  }
 
   if (command === 'cd') {
     if (args.length !== 1 || args[0]!.startsWith('-')) return ask('cd 只允许一个非选项目录参数');
