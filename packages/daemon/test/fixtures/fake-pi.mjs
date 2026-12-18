@@ -267,6 +267,28 @@ rl.on('line', (line) => {
       const askBody = cmd.message
         .replace(/<calli-fork-anchor>[\s\S]*?<\/calli-fork-anchor>/g, '')
         .replace(/<calli-forks>[\s\S]*?<\/calli-forks>/g, '');
+      // Deterministic one-shot reviewer for independent-review UI tests. The prompt's own output
+      // template must not be echoed back as a verdict, so this emits only a concrete final block.
+      if (process.env.FAKE_PI_REVIEW && askBody.includes('你是独立盲审员')) {
+        reply({ disposition: 'started' });
+        out({ type: 'agent_start' });
+        const passed = process.env.FAKE_PI_REVIEW === 'pass';
+        const ui = askBody.includes('【三维度强制审查】');
+        const verdict = passed ? 'PASS' : 'CHANGES_REQUESTED';
+        const checks = {
+          code: passed ? 'pass' : 'fail',
+          visual: ui ? (passed ? 'pass' : 'fail') : 'n/a',
+          interactive: ui ? (passed ? 'pass' : 'fail') : 'n/a',
+        };
+        const payload = passed
+          ? { verdict, p0Count: 0, p1Count: 0, summary: '验收证据齐全', checks }
+          : { verdict, p0Count: 1, p1Count: 1, summary: '缺少空密码回归测试', checks };
+        const answer = `[进度] 待验收：盲审结论已给出\n[盲审结论]\n${JSON.stringify(payload)}\n[/盲审结论]`;
+        out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: answer } });
+        running = false;
+        out({ type: 'agent_settled', aborted: false });
+        return;
+      }
       if (cmd.message.startsWith('auto-compact')) {
         reply({ disposition: 'started' });
         const prefix = cmd.message.includes('legacy') ? 'auto_' : '';

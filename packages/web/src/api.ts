@@ -259,6 +259,29 @@ export interface AdvanceView { reason: 'wait' | 'continue'; attempts: number; ma
 /** The auto-advance switch: off by default; a thread may override the global value. */
 export interface AdvanceSettings { enabled: boolean }
 export interface AdvanceState { enabled: boolean; source: 'thread' | 'global'; override: boolean | null }
+export type RelatedReviewStatus = 'running' | 'passed' | 'changes_requested' | 'inconclusive';
+export type RelatedReviewCheckDimension = 'code' | 'visual' | 'interactive';
+export type RelatedReviewCheckState = 'pass' | 'fail' | 'n/a';
+export type RelatedReviewChecks = Partial<Record<RelatedReviewCheckDimension, RelatedReviewCheckState>>;
+
+/** Structured verdict persisted by an independent reviewer branch. */
+export interface RelatedReview {
+  status: RelatedReviewStatus;
+  reviewerThreadId: string;
+  ownerId?: string;
+  targetId?: string;
+  reviewTargetId?: string;
+  updatedAt: string;
+  p0Count: number | null;
+  p1Count: number | null;
+  summary: string | null;
+  checks?: RelatedReviewChecks | null;
+  uiRequired?: boolean;
+  permissionGate?: 'ask' | 'none' | 'fallback' | 'unknown';
+  autoApprove?: false;
+  reviewerThreadIds?: string[];
+}
+
 /** Topic main-chat supervision watch / recurring wakeup active on a thread. */
 export interface TopicWatchView {
   active: boolean;
@@ -359,6 +382,12 @@ export interface Thread {
   followUp?: AdvanceState;
   /** Active topic main-chat supervision watch / recurring wakeup on this thread; null when inactive. */
   supervision?: TopicWatchView | null;
+  /** Latest independent review of this branch, present on the reviewed target. */
+  review?: RelatedReview | null;
+  /** Review state on either the target or its reviewer thread. */
+  reviewStatus?: RelatedReviewStatus | null;
+  /** Set on a reviewer thread: the branch id it inspected. */
+  reviewTargetId?: string | null;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: TeamStatus; role: string; error?: string } };
   id: string;
@@ -2087,6 +2116,34 @@ export class Api {
     },
   ): Promise<Thread> {
     return this.request('PATCH', `/api/threads/${threadId}`, updates);
+  }
+
+  /** Dispatches a one-shot read-only reviewer for an idle branch in the same topic family. */
+  reviewRelatedThread(
+    ownerId: string,
+    childId: string,
+    opts: {
+      agent?: string;
+      model?: string;
+      effort?: string;
+      /** Explicitly downgrade the reviewer's permission gate; unsupported ask is never normalized silently. */
+      permissionMode?: 'ask' | 'auto_edit' | 'full_access';
+      allowPermissionFallback?: boolean;
+    } = {},
+  ): Promise<{
+    action: 'review';
+    reviewerThreadId: string;
+    targetId: string;
+    status: RelatedReviewStatus;
+    review: RelatedReview;
+    target: Thread;
+    reviewer: Thread;
+  }> {
+    return this.request(
+      'POST',
+      `/api/threads/${encodeURIComponent(ownerId)}/related/${encodeURIComponent(childId)}/review`,
+      opts,
+    );
   }
 
   /** Deletes for good. With `agentSession`, the agent's own copy of the conversation goes too. */

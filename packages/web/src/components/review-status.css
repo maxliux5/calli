@@ -1,0 +1,145 @@
+/* Independent-review status on topic branch rows. Kept beside the component so the global
+   stylesheet stays under its line budget. */
+.handover-member-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+}
+
+.handover-member-row:hover {
+  background: var(--hover);
+}
+
+.handover-member-row.active {
+  background: var(--active);
+}
+
+.handover-member-row > .handover-member,
+.handover-member-row > .handover-member:hover,
+.handover-member-row > .handover-member.active {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  padding-right: 2px;
+  background: transparent;
+}
+
+.handover-member-row > .handover-member-time {
+  flex: none;
+  margin-left: 0;
+  padding-left: 2px;
+}
+
+/* A reviewed row spends the timestamp's space on the verdict instead. */
+.handover-member-row:has(.fork-review-badge) > .handover-member-time {
+  display: none;
+}
+
+.fork-row-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-right: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  opacity: 0;
+  cursor: pointer;
+}
+
+.fork-row-more:hover,
+.fork-row-more:focus-visible {
+  background: var(--active);
+  color: var(--text);
+  opacity: 1;
+}
+
+.handover-member-row:hover .fork-row-more,
+.handover-member-row:focus-within .fork-row-more {
+  opacity: 1;
+}
+
+.fork-review-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  max-width: 176px;
+  min-height: 20px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fork-review-badge:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.fork-review-badge:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.fork-review-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fork-review-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.fork-review-badge.is-running {
+  color: var(--muted);
+}
+
+.fork-review-badge.is-running .fork-review-dot {
+  background: var(--faint);
+}
+
+.fork-review-badge.is-passed {
+  color: color-mix(in srgb, var(--positive) 78%, var(--muted));
+  background: color-mix(in srgb, var(--positive) 6%, transparent);
+}
+
+.fork-review-badge.is-changes_requested {
+  color: color-mix(in srgb, var(--warn) 84%, var(--text));
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
+
+.fork-review-badge.is-inconclusive {
+  color: var(--faint);
+}
+
+@media (max-width: 640px) {
+  .fork-review-badge {
+    max-width: 132px;
+    padding-inline: 5px;
+    font-size: 10px;
+  }
+
+  .fork-row-more {
+    width: 28px;
+    height: 28px;
+  }
+}

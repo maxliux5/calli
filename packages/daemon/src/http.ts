@@ -1244,6 +1244,36 @@ export function createHttpServer(deps: HttpDeps): Server {
         throw new HttpError(404, 'not found');
       }
 
+      // GET /api/threads/:id/related: the same enriched family view `calli related` prints.
+      // POST /api/threads/:id/related/:childId/review: dispatch a one-shot independent reviewer.
+      if (sub === 'related') {
+        if (!parts[4] && method === 'GET') {
+          return sendJson(res, 200, manager.topicSupervision.related(threadId));
+        }
+        if (parts[4] && parts[5] === 'review' && parts.length === 6) {
+          const childId = parts[4];
+          if (method === 'GET') {
+            const item = manager.topicSupervision.related(threadId).threads.find((thread) => thread.id === childId);
+            if (!item) throw new HttpError(404, 'related branch not found');
+            return sendJson(res, 200, { targetId: childId, review: item.review, reviewStatus: item.reviewStatus, reviewLabel: item.reviewLabel });
+          }
+          if (method === 'POST') {
+            const body = await readJson(req, 32_768);
+            const result = await manager.topicSupervision.startReview(threadId, {
+              ...(body && typeof body === 'object' ? body : {}),
+              target: childId,
+            });
+            const reviewerThreadId = String(result.reviewerThreadId);
+            return sendJson(res, 202, {
+              ...result,
+              target: manager.threadView(childId),
+              reviewer: manager.threadView(reviewerThreadId),
+            });
+          }
+        }
+        throw new HttpError(404, 'not found');
+      }
+
       // GET /api/threads/:id/coordination/result/:deliveryId: the hub's copy of a remote member's
       // result file. It is text the member wrote, so it downloads instead of rendering as a page.
       if (method === 'GET' && sub === 'coordination' && parts[4] === 'result' && parts[5]) {

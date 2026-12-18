@@ -142,6 +142,7 @@ export class BorrowingService {
       case 'related.answer':
       case 'related.say':
       case 'related.accept':
+      case 'related.review':
       case 'related.spawn':
       case 'related.takeover':
       case 'related.stop':

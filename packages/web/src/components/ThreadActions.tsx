@@ -7,9 +7,10 @@ import { Dialog, DialogSurface } from './Dialog';
 import { HandoffComposer, type HandoffChoice, type HandoffTarget } from './HandoffComposer';
 import { Menu, type MenuEntry } from './Menu';
 import { ChatQuotaMenu } from './ChatQuotaMenu';
-import { IconDesktop, IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconRefresh, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
+import { IconDesktop, IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconRefresh, IconShield, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
 import { formatList, t } from '../i18n';
 import { boardStage, snoozed, threadAttention, type BoardStage } from '../sidebar';
+import { canRequestRelatedReview } from '../supervision';
 
 interface Deps {
   api: Api | null;
@@ -142,6 +143,38 @@ export function useThreadActions(deps: Deps) {
     } catch (e) {
       onError(e);
     }
+  };
+
+  const requestReview = async (thread: Thread) => {
+    if (!api || api.demo || !thread.forkGroup || !canRequestRelatedReview(thread)) return;
+    onBusy({ threadId: thread.id, message: t('actions.reviewStarting') });
+    try {
+      const result = await api.reviewRelatedThread(thread.forkGroup, thread.id);
+      onThreadChange(result.target);
+      onThreadChange(result.reviewer);
+    } catch (e) {
+      onError(e);
+    } finally {
+      onBusy(null);
+    }
+  };
+
+  /** The review action lives only on idle topic children the root may supervise — never the topic
+   *  root, a running worker, a reviewer thread, or an unsupervised side-chat ask branch. */
+  const reviewItem = (thread: Thread): MenuEntry[] => {
+    if (!api || api.demo || !canRequestRelatedReview(thread)) return [];
+    const running = thread.reviewStatus === 'running' || thread.review?.status === 'running';
+    return [{
+      id: 'related-review',
+      label: running
+        ? t('actions.reviewBranchRunning')
+        : thread.review
+          ? t('actions.reviewBranchAgain')
+          : t('actions.reviewBranch'),
+      icon: IconShield,
+      disabled: running,
+      onSelect: () => void requestReview(thread),
+    }];
   };
 
   const fullForkBlocked = (thread: Thread, turnId?: string): string | null => {
@@ -356,6 +389,7 @@ export function useThreadActions(deps: Deps) {
       ...followUpItem(thread),
       { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
       ...(thread.forkGroup ? [
+        ...reviewItem(thread),
         { id: 'fork-supervise', label: thread.supervised ? t('actions.forkUnsupervise') : t('actions.forkSupervise'), icon: IconRefresh, onSelect: () => void patch(thread, { supervised: !thread.supervised }) },
         { id: 'fork-tag', label: t('actions.editForkTag'), icon: IconFork, onSelect: () => run('fork-tag', thread) },
         { id: 'fork-promote', label: t('actions.forkPromote'), icon: IconExternal, onSelect: () => void patch(thread, { forkGroup: null }) },
@@ -439,6 +473,7 @@ export function useThreadActions(deps: Deps) {
     ...followUpItem(thread),
     { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
     ...(thread.forkGroup ? [
+      ...reviewItem(thread),
       { id: 'fork-supervise', label: thread.supervised ? t('actions.forkUnsupervise') : t('actions.forkSupervise'), icon: IconRefresh, onSelect: () => void patch(thread, { supervised: !thread.supervised }) },
     ] : []),
     ...(autotitle ? [{ id: 'autotitle', label: t('actions.autotitle'), icon: IconSparkle, onSelect: () => void autoName(thread) }] : []),

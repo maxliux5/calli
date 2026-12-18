@@ -57,6 +57,7 @@ import { isWithinWorkdirs, Workdirs } from './workdirs.js';
 import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type SupervisorAttribution, type TurnChannel } from './events.js';
 import { TopicSupervision, type TopicWatchView } from './topic-supervision.js';
 import { AutoRecommendEngine } from './auto-recommend.js';
+import type { ReviewMetadata, ReviewStatus } from './topic-review.js';
 import { ProjectLessons } from './project-lessons.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
@@ -215,6 +216,12 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   followUp?: AdvanceState;
   /** Active topic main-chat supervision watch / recurring wakeup on this thread; null when inactive. */
   supervision?: TopicWatchView | null;
+  /** Latest independent review of this branch, present on the reviewed target. */
+  review?: ReviewMetadata | null;
+  /** Review state on either the target or its reviewer thread. */
+  reviewStatus?: ReviewStatus | null;
+  /** Set on a reviewer thread: the branch id it was asked to inspect. */
+  reviewTargetId?: string | null;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: import('./teams.js').TaskStatus; role: string; error?: string } };
   /** Working in the hub's scratch area: a thread that is in no project. */
@@ -995,6 +1002,8 @@ export class ThreadManager {
       forkTag?: string | null;
       /** Mark the forked child as actively supervised by the topic root (dispatched sub-task). */
       supervised?: boolean;
+      /** Independent review opening turn: omit project lessons, source anchors and directory hints. */
+      review?: boolean;
       /** Preferred branch name or task text; sanitized into `calli/<slug>`. */
       branchName?: string;
       /** Title hint for the branch when no explicit branch name or tag yields a slug. */
@@ -1236,7 +1245,7 @@ export class ThreadManager {
         : (claimCollaboration && failedStart?.data.coordination ? askedText(String(failedStart.data.text ?? firstMessage)).trim() || firstMessage : firstMessage);
       // Every supervised branch's first turn gets the same hidden project context, including
       // entries other than `calli related spawn`. It never replaces the person's displayed ask.
-      const lessonContext = supervised && firstMessage
+      const lessonContext = supervised && firstMessage && opts.review !== true
         ? await this.projectLessons.dispatchBlock(cwd, worktree?.of ?? null).catch(() => '')
         : '';
       const promptWithContext = lessonContext && !carriedPrompt.includes('<calli-project-lessons>')
@@ -1253,6 +1262,7 @@ export class ThreadManager {
           ...(carriedVideos.length ? { videos: carriedVideos } : {}),
           ...(explicitReferences.length ? { references: explicitReferences } : {}),
           ...(claimCollaboration ? { handoverFrom: id } : supervised ? {} : { fromUser: true }),
+          ...(opts.review === true ? { review: true } : {}),
         },
         claimCollaboration && turnId
           ? {
@@ -1439,7 +1449,7 @@ export class ThreadManager {
       if (isPureWorker || hasCollaboration) return null;
       // Zero extra tokens on ordinary threads without branches unless the user explicitly invokes supervision/delegation.
       if (!includeForIntent && !detectDelegationIntent(rawText)) return null;
-      return `<calli-forks>\n当前话题还没有受督办子分支。你可按需用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 拆出纯执行子分支（单层主从，子分支只干活不再套娃派生）；用户没点名实例时省略 --agent，按设置里的默认派发配置或已记住配置直派（无默认时先出选择卡；加 --choose 可重选）。新子分支自动纳入主对话督办与安全审批，也可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`accept\` / \`stop\` / \`watch on\` 跟进（红线停下问人）。子分支完成后先在主对话内核验证据：不达标用 \`calli related say\` 打回续做，达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成并一句汇总交付，不复述子会话全文。\n</calli-forks>`;
+      return `<calli-forks>\n当前话题还没有受督办子分支。你可按需用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 拆出纯执行子分支（单层主从，子分支只干活不再套娃派生）；用户没点名实例时省略 --agent，按设置里的默认派发配置或已记住配置直派（无默认时先出选择卡；加 --choose 可重选）。新子分支自动纳入主对话督办与安全审批，也可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`accept\` / \`stop\` / \`watch on\` 跟进（红线停下问人）。子分支完成后先在主对话内核验证据：不达标用 \`calli related say\` 打回续做，达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成并一句汇总交付；需要独立复核时用 \`calli related review <id>\` 派只读盲审，结论自动回写。不复述子会话全文。\n</calli-forks>`;
     }
 
     const shown = family!.entries
@@ -1485,7 +1495,7 @@ export class ThreadManager {
     if (hasCollaboration) {
       return `<calli-forks>\n同话题关联会话（只读参考，查状态用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n</calli-forks>`;
     }
-    return `<calli-forks>\n同话题关联分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求派子分支/督促/推进/代选/验收或接手时：用 \`calli related\` 查进度、验收要点与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进或验收打回；用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 开纯执行子分支（单层主从，未点名实例时省略 --agent，按默认派发配置直派或出选择卡；新分支自动督办与安全审批）；用 \`calli related takeover <id> [--agent A] [--model M] [--effort E] [--permission P] [--interrupt] [--done 验收要点] --text-file -\` 接手卡住/失败分支；核验达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。子分支完成后先在主对话内核验证据再向用户一句汇总，不复述子会话全文。\n</calli-forks>`;
+    return `<calli-forks>\n同话题关联分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求派子分支/督促/推进/代选/验收或接手时：用 \`calli related\` 查进度、验收要点与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进或验收打回；用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 开纯执行子分支（单层主从，未点名实例时省略 --agent，按默认派发配置直派或出选择卡；新分支自动督办与安全审批）；用 \`calli related takeover <id> [--agent A] [--model M] [--effort E] [--permission P] [--interrupt] [--done 验收要点] --text-file -\` 接手卡住/失败分支；核验达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成；需要独立复核时用 \`calli related review <id> [--agent A] [--model M] [--effort E]\` 派无历史上下文的只读盲审，结论自动回写；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。子分支完成后先在主对话内核验证据再向用户一句汇总，不复述子会话全文。\n</calli-forks>`;
   }
 
   /** What forking this thread can offer. Asked when the user reaches for the fork button, not before. */
@@ -2226,7 +2236,9 @@ export class ThreadManager {
     const failed = thread.status === 'error' ? this.store.lastTurnFailure(thread.id) : null;
     const failure = failed ? { code: failed.code, message: failed.message.slice(0, 500), at: failed.at } : null;
     const isPureWorker = Boolean(thread.forkGroup && thread.forkGroup !== thread.id && (thread.supervised || thread.forkKind === 'ask'));
-    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
+    const review = this.topicSupervision.reviewFor(thread.id);
+    const reviewerOf = this.topicSupervision.reviewForReviewer(thread.id);
+    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), review, reviewStatus: review?.status ?? reviewerOf?.status ?? null, reviewTargetId: reviewerOf?.targetId ?? null, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
   }
 
   /**
@@ -3740,11 +3752,12 @@ export class ThreadManager {
     let thread = this.getThread(threadId);
     if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
+    const reviewTurn = input.review === true || this.topicSupervision.isReviewer(threadId);
     const originalText = typeof input.text === 'string' ? input.text.trim() : '';
-    const personOrigin = isPersonTurnInput(input, delivery);
+    const personOrigin = !reviewTurn && isPersonTurnInput(input, delivery);
     const humanOrigin = input.human === true || personOrigin;
     const queuedAttachments = this.queuedReferenceInputs.get(input);
-    const humanAttachments = queuedAttachments !== undefined || input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.channel && !input.dispatchRunId;
+    const humanAttachments = queuedAttachments !== undefined || !reviewTurn && input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.channel && !input.dispatchRunId;
     const reference = this.references.prepare(threadId, originalText, humanAttachments, input.handoverFrom, queuedAttachments ?? input.references);
     if (thread.workMode === 'plan' && /^\/goal(?:\s|$)/.test(originalText) && !['/goal', '/goal pause', '/goal clear'].includes(originalText)) throw new HttpError(409, '请切到执行模式后启动目标');
     const mentions = Array.isArray(input.mentions) && input.mentions.length ? input.mentions : undefined;
@@ -3848,20 +3861,22 @@ export class ThreadManager {
     // A background question goes as asked: no hints, tools or progress request around it.
     const bare = this.backgroundThreads.has(threadId);
     const interruptedContext = !bare && !slashCommand && Boolean(rawText) && !input.voiceSummary && !input.handover
-      && !input.autoContinuation && !input.scheduled && !input.review && !input.proactive && !delivery
+      && !reviewTurn && !input.autoContinuation && !input.scheduled && !input.review && !input.proactive && !delivery
       && input.displayText === undefined
       ? this.interruptedFollowupContext(threadId)
       : null;
-    const discoverable = slashCommand || !rawText || bare ? coordinated : this.personal.instructions(threadId, coordinated, gate);
+    const discoverable = reviewTurn
+      ? coordinated
+      : slashCommand || !rawText || bare ? coordinated : this.personal.instructions(threadId, coordinated, gate);
     // With the board's consent, the agent is asked to say where the work stands; read back at the end.
     // Writing mode's way of working for its stage; an edit the person made is mentioned once.
-    const writing = !slashCommand && rawText ? thread.writing : null;
+    const writing = !reviewTurn && !slashCommand && rawText ? thread.writing : null;
     const written = writing ? writingInstructions(discoverable, writing) : discoverable;
     const hasUserContent = Boolean(rawText || rawImages.length);
     const isChild = Boolean(thread.forkGroup && thread.forkGroup !== thread.id);
     const isPureWorker = Boolean(isChild && (thread.supervised || thread.forkKind === 'ask'));
     const hasCollaboration = Boolean(this.coordination?.metadata(thread.id));
-    const canDelegate = !bare && !slashCommand && hasUserContent && !isPureWorker && !hasCollaboration;
+    const canDelegate = !reviewTurn && !bare && !slashCommand && hasUserContent && !isPureWorker && !hasCollaboration;
     const delegationIntent = canDelegate && (input.delegate === true || detectDelegationIntent(rawText));
     const explicitDispatch = canDelegate && (input.delegate === true || hasExplicitDispatchIntent(rawText));
     const dispatchBlock = explicitDispatch && !rawText.includes('<calli-dispatch>')
@@ -3880,13 +3895,13 @@ export class ThreadManager {
     const defaultDispatchBlock = useDefaultDelegate && !rawText.includes('<calli-dispatch-default>')
       ? DEFAULT_DELEGATE_PROMPT
       : null;
-    const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread, rawText, delegationIntent) : null;
+    const forkBlock = !reviewTurn && !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread, rawText, delegationIntent) : null;
     const forksAlreadyPresent = rawText.includes('<calli-forks>');
     const withForks = forkBlock && !forksAlreadyPresent && (delegationIntent || gate('forks', forkBlock)) ? (written ? `${written}\n\n${forkBlock}` : forkBlock) : written;
     // On a lightweight fork's first turn (no copied history, no native session yet), attach a
     // 0-token paired Q&A progress anchor from the source thread so the incoming agent/model can
     // continue seamlessly without LLM summarization or full-history replay.
-    const isFreshLightFork = !bare && !slashCommand && hasUserContent
+    const isFreshLightFork = !reviewTurn && !bare && !slashCommand && hasUserContent
       && Boolean(thread.forkedFrom) && !thread.agentSessionId
       && this.store.listEventsOfType(threadId, 'turn.started').length === 0;
     const forkSource = isFreshLightFork ? this.store.getThread(thread.forkedFrom!) : null;
@@ -3900,7 +3915,7 @@ export class ThreadManager {
     // If the prior user request was cancelled before the native agent kept it, a short follow-up
     // like "what is it for?" still needs that interrupted request to interpret the ask.
     const contextual = interruptedContext ? interruptedFollowupPrompt(interruptedContext, withAnchor) : withAnchor;
-    const askProgress = !bare && !slashCommand && Boolean(rawText) && this.progressWanted();
+    const askProgress = !reviewTurn && !bare && !slashCommand && Boolean(rawText) && this.progressWanted();
     const text = askProgress ? progressInstructions(contextual, gate) : contextual;
 
     const hasQuotedImages = !slashCommand && extractQuotedImages(rawText).length > 0;
@@ -3928,9 +3943,9 @@ export class ThreadManager {
           },
         })
       : { text, images: [] };
-    const personalHuman = this.personal.router.status().threadId === threadId && input.fromUser === true
+    const personalHuman = !reviewTurn && this.personal.router.status().threadId === threadId && input.fromUser === true
       && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation;
-    const personalWorker = this.personal.router.status().threadId === threadId
+    const personalWorker = !reviewTurn && this.personal.router.status().threadId === threadId
       && input.channel?.kind === 'worker' && this.personal.supervision.settings().enabled;
     const context = (personalHuman || personalWorker) && !slashCommand
       ? await this.personal.router.context(threadId, { includeCalendar: personalHuman })
@@ -4005,7 +4020,7 @@ export class ThreadManager {
           ...(storedVideos.length ? { videos: storedVideos } : {}),
           ...(typeof input.handover === 'string' && input.handover ? { handover: input.handover, handoverLabel: this.adapters.get(input.handover)?.label ?? input.handover } : {}),
           ...(input.scheduled === true ? { scheduled: true } : {}),
-          ...(input.review === true ? { review: true } : {}),
+          ...(input.review === true || reviewTurn ? { review: true } : {}),
           ...(input.proactive === true ? { proactive: true } : {}),
         });
       });

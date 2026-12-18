@@ -34,6 +34,7 @@ import {
   isDaemonAutoApprovable,
   isRecommendedOption,
   pickRecommendedAnswers,
+  resolveReviewPermission,
   TopicSupervision,
 } from '../src/topic-supervision.js';
 import { askedText } from '../src/util.js';
@@ -178,7 +179,7 @@ async function setupHarness(
     rmSync(dir, { recursive: true, force: true });
   };
 
-  return { dir, store, manager, borrowing, coordination, req, runCli, close };
+  return { dir, store, manager, borrowing, coordination, req, runCli, close, adapters };
 }
 
 test('recommendation and red-line classifiers separate safe choices, negations, file edits, and risky actions', () => {
@@ -1713,6 +1714,349 @@ test('accepted branches learn only after friction and inject lessons without cha
     assert.equal(removed.deleted, true);
     assert.equal((await h.runCli(['lessons', 'list', '--cwd', h.dir], env)).lessons.length, 0);
   } finally {
+    await h.close();
+  }
+});
+
+test('review permission resolution never turns unsupported ask into an automatic write mode', () => {
+  assert.deepEqual(
+    resolveReviewPermission({ agentId: 'ask-agent', supported: ['ask', 'auto_edit'] }),
+    { permissionMode: 'ask', gate: 'ask' },
+  );
+  assert.deepEqual(
+    resolveReviewPermission({ agentId: 'pi', supported: [] }),
+    { permissionMode: null, gate: 'none' },
+  );
+  assert.throws(
+    () => resolveReviewPermission({ agentId: 'edit-agent', supported: ['auto_edit'] }),
+    (error: any) => error.status === 400 && /不支持 ask/.test(error.message),
+  );
+  assert.deepEqual(
+    resolveReviewPermission({ agentId: 'edit-agent', supported: ['auto_edit'], requestedMode: 'auto_edit' }),
+    { permissionMode: 'auto_edit', gate: 'fallback' },
+  );
+  assert.deepEqual(
+    resolveReviewPermission({ agentId: 'edit-agent', supported: ['auto_edit'], allowFallback: true }),
+    { permissionMode: 'auto_edit', gate: 'fallback' },
+  );
+});
+
+test('independent review returns 409 while the target branch is still running', async () => {
+  let release: (() => void) | null = null;
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, _hooks, signal) {
+      if (askedText(input.text).includes('HOLD_REVIEW_TARGET')) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return signal.aborted ? { stopReason: 'cancelled' } : { stopReason: 'end_turn' };
+      }
+      return { stopReason: 'end_turn' };
+    },
+  });
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '盲审运行中主对话' });
+    const child = await h.manager.forkThread(main.id, {
+      grouped: true,
+      lightweight: true,
+      supervised: true,
+      forkTag: '实现',
+      firstMessage: 'HOLD_REVIEW_TARGET',
+    });
+    await waitFor(() => h.manager.getThread(child.id).status === 'running');
+
+    const response = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/review`, { agent: 'fake' });
+    assert.equal(response.status, 409);
+    const body = await response.json();
+    assert.match(String(body.error), /仍在运行/);
+    assert.deepEqual(h.store.hubSetting('topicSupervision.reviews', {}), {});
+
+    release?.();
+    await waitFor(() => h.manager.getThread(child.id).status !== 'running');
+  } finally {
+    release?.();
+    await h.close();
+  }
+});
+
+test('review start prefers ask agents, requires explicit downgrade, and audits ungated agents', async () => {
+  const prompts: string[] = [];
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks) {
+      prompts.push(String(input.text));
+      if (String(input.text).includes('你是独立盲审员')) {
+        hooks.emit({
+          type: 'message.delta',
+          data: { text: '[盲审结论]\n{"verdict":"PASS","p0Count":0,"p1Count":0,"summary":"ok","checks":{"code":"pass","visual":"n/a","interactive":"n/a"}}\n[/盲审结论]' },
+        });
+      }
+      return { stopReason: 'end_turn' };
+    },
+  }, {
+    extraAgent: true,
+    extraAgentOpts: { capabilities: { permissionModes: ['auto_edit'], defaultPermissionMode: 'auto_edit' } },
+  });
+  try {
+    const main = await h.manager.createThread({ agent: 'fake-b', cwd: h.dir, title: '权限盲审主对话' });
+    const child = await h.manager.forkThread(main.id, {
+      agent: 'fake-b', grouped: true, lightweight: true, supervised: true, forkTag: '实现', firstMessage: 'implement review permissions',
+    });
+    await waitFor(() => h.manager.getThread(child.id).status !== 'running');
+    h.manager.topicSupervision.watch(main.id, { mode: 'off' });
+    const env = h.borrowing.environment(main.id)!;
+
+    const rejected = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/review`, { agent: 'fake-b' });
+    assert.equal(rejected.status, 400);
+    assert.match(String((await rejected.json()).error), /不支持 ask/);
+    assert.equal(h.manager.topicSupervision.reviewFor(child.id), null, 'a rejected permission mode creates no reviewer');
+
+    // Even when the owner is ungated and appears in the candidate list, a real ask gate wins.
+    h.adapters.get('fake-b')!.capabilities.permissionModes = [];
+    const preferredResponse = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/review`, {});
+    assert.equal(preferredResponse.status, 202);
+    const preferred = await preferredResponse.json();
+    assert.equal(h.manager.getThread(preferred.reviewerThreadId).agent, 'fake', 'an ask-capable agent wins over the owner/policy default');
+    assert.equal(h.manager.getThread(preferred.reviewerThreadId).permissionMode, 'ask');
+    const askRecord = await waitFor(() => {
+      const review = h.manager.topicSupervision.reviewFor(child.id);
+      return review?.status === 'passed' ? review : null;
+    });
+    assert.equal(askRecord.permissionGate, 'ask');
+    assert.equal(askRecord.autoApprove, false);
+
+    h.adapters.get('fake-b')!.capabilities.permissionModes = ['auto_edit'];
+    const downgraded = await h.runCli([
+      'related', 'review', child.id, '--agent', 'fake-b', '--permission', 'auto_edit',
+    ], env);
+    assert.equal(downgraded.action, 'review');
+    assert.equal(h.manager.getThread(downgraded.reviewerThreadId).permissionMode, 'auto_edit');
+    const fallbackRecord = await waitFor(() => {
+      const review = h.manager.topicSupervision.reviewFor(child.id);
+      return review?.reviewerThreadId === downgraded.reviewerThreadId && review.status === 'passed' ? review : null;
+    });
+    assert.equal(fallbackRecord.permissionGate, 'fallback');
+
+    h.adapters.get('fake-b')!.capabilities.permissionModes = [];
+    const ungatedResponse = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/review`, { agent: 'fake-b' });
+    assert.equal(ungatedResponse.status, 202);
+    const ungated = await ungatedResponse.json();
+    const ungatedRecord = await waitFor(() => {
+      const review = h.manager.topicSupervision.reviewFor(child.id);
+      return review?.reviewerThreadId === ungated.reviewerThreadId && review.status === 'passed' ? review : null;
+    });
+    assert.equal(ungatedRecord.permissionGate, 'none');
+    assert.equal(ungatedRecord.autoApprove, false);
+    const ungatedPrompt = prompts.find((text) => text.includes('你是独立盲审员') && text.includes('当前 agent 没有权限确认门禁'));
+    assert.ok(ungatedPrompt, 'the ungated limitation is explicit in the reviewer prompt');
+
+    assert.throws(
+      () => h.manager.topicSupervision.answer(main.id, { target: preferred.reviewerThreadId, requestId: 'missing' }),
+      /盲审员没有主对话代答/,
+    );
+
+    // The persistent turn marker still identifies a reviewer if its journal record is evicted,
+    // while an ordinary implementation branch that merely uses the same tag is not misclassified.
+    const manual = await h.manager.forkThread(main.id, {
+      agent: 'fake-b', grouped: true, lightweight: true, supervised: true,
+      forkTag: '盲审', firstMessage: 'ordinary branch with a duplicate display tag',
+    });
+    await waitFor(() => h.manager.getThread(manual.id).status !== 'running');
+    h.store.saveHubSetting('topicSupervision.reviews', {});
+    assert.equal(h.manager.topicSupervision.isReviewer(preferred.reviewerThreadId), true);
+    assert.equal(h.manager.topicSupervision.isReviewer(manual.id), false);
+    assert.throws(
+      () => h.manager.topicSupervision.answer(main.id, { target: manual.id, requestId: '' }),
+      /--request-id is required/,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('review API and CLI create a context-free reviewer and persist its structured verdict', async () => {
+  const prompts: string[] = [];
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks) {
+      prompts.push(String(input.text));
+      if (String(input.text).includes('你是独立盲审员')) {
+        hooks.emit({
+          type: 'message.delta',
+          data: {
+            text: [
+              '已核对实际 diff 与测试证据。',
+              '[进度] 待验收：盲审结论已给出',
+              '[盲审结论]',
+              '{"verdict":"CHANGES_REQUESTED","p0Count":1,"p1Count":2,"summary":"缺少空密码回归测试","checks":{"code":"fail","visual":"n/a","interactive":"n/a"}}',
+              '[/盲审结论]',
+            ].join('\n'),
+          },
+        });
+        return { stopReason: 'end_turn' };
+      }
+      hooks.emit({ type: 'message.delta', data: { text: `完成：${askedText(input.text).slice(0, 40)}` } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '盲审主对话' });
+    await h.manager.startTurn(main.id, { text: 'MAIN_SESSION_ANCHOR_SECRET', fromUser: true });
+    await waitFor(() => h.manager.getThread(main.id).status !== 'running');
+    const env = h.borrowing.environment(main.id)!;
+
+    const child = await h.runCli([
+      'related', 'spawn', '--tag', '登录修复', '--done', '空密码有提示', '--text', 'ORIGINAL_TASK_SECRET_FIRST',
+    ], env);
+    await waitFor(() => h.manager.getThread(child.id).status !== 'running');
+    h.manager.topicSupervision.watch(main.id, { mode: 'off' });
+
+    // Later conversation history must not leak into the independent reviewer's opening prompt.
+    await h.manager.startTurn(child.id, { text: 'SECRET_HISTORY_DETAIL', fromUser: true });
+    await waitFor(() => h.manager.getThread(child.id).status !== 'running');
+
+    const response = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/review`, { agent: 'fake' });
+    assert.equal(response.status, 202);
+    const created = await response.json();
+    assert.ok(created.reviewerThreadId, 'response names the reviewer branch');
+    assert.equal(created.targetId, child.id);
+
+    const listing = await waitFor(async () => {
+      const res = await h.req('GET', `/api/threads/${main.id}/related`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      const item = body.threads.find((thread: any) => thread.id === child.id);
+      return item?.review?.status === 'changes_requested' ? body : null;
+    });
+    const item = listing.threads.find((thread: any) => thread.id === child.id);
+    assert.equal(item.reviewStatus, 'changes_requested');
+    assert.equal(item.review.p0Count, 1);
+    assert.equal(item.review.p1Count, 2);
+    assert.equal(item.review.checks.code, 'fail');
+    assert.equal(item.review.checks.visual, 'n/a');
+    assert.match(item.reviewChecksLabel, /代码:失败/);
+    assert.match(item.reviewChecksLabel, /视觉:n\/a/);
+    assert.match(item.review.summary, /空密码/);
+    assert.match(item.reviewLabel, /待返工/);
+    assert.match(item.reviewLabel, /P0:1/);
+
+    const targetView = await (await h.req('GET', `/api/threads/${child.id}`)).json();
+    assert.equal(targetView.review.status, 'changes_requested');
+    assert.equal(targetView.reviewStatus, 'changes_requested');
+    const threadList = await (await h.req('GET', '/api/threads')).json();
+    const listedTarget = threadList.find((thread: any) => thread.id === child.id);
+    assert.equal(listedTarget.review.status, 'changes_requested');
+    assert.equal(listedTarget.reviewStatus, 'changes_requested');
+    const reviewerView = await (await h.req('GET', `/api/threads/${created.reviewerThreadId}`)).json();
+    assert.equal(reviewerView.reviewTargetId, child.id);
+    assert.equal(reviewerView.reviewStatus, 'changes_requested');
+
+    const reviewPrompt = await waitFor(() => prompts.find((text) => text.includes('你是独立盲审员')));
+    assert.match(reviewPrompt, /ORIGINAL_TASK_SECRET_FIRST/);
+    assert.match(reviewPrompt, /空密码有提示/);
+    assert.doesNotMatch(reviewPrompt, /SECRET_HISTORY_DETAIL/);
+    assert.doesNotMatch(reviewPrompt, /MAIN_SESSION_ANCHOR_SECRET/, 'source-thread Q&A anchors must not leak into review');
+    assert.doesNotMatch(reviewPrompt, /<calli-fork-anchor>|<calli-forks>|<calli-project-lessons>|<calli-progress>/);
+    assert.match(reviewPrompt, /严格只读/);
+
+    // The real CLI parses `related review <id> --agent ...` through the same socket command path.
+    await assert.rejects(
+      () => h.runCli(['related', 'review', child.id, '--bogus', 'x'], env),
+      /Invalid argument: --bogus/,
+    );
+    const cliReview = await h.runCli(['related', 'review', child.id, '--agent', 'fake'], env);
+    assert.equal(cliReview.action, 'review');
+    assert.ok(cliReview.reviewerThreadId);
+    assert.notEqual(cliReview.reviewerThreadId, created.reviewerThreadId);
+
+    await waitFor(async () => {
+      const res = await h.req('GET', `/api/threads/${main.id}/related`);
+      const body = await res.json();
+      const current = body.threads.find((thread: any) => thread.id === child.id)?.review;
+      return current?.reviewerThreadId === cliReview.reviewerThreadId && current.status === 'changes_requested';
+    });
+  } finally {
+    await h.close();
+  }
+});
+
+test('review turn errors converge, re-review preserves reviewer IDs, and old reviewer events cannot settle the new run', async () => {
+  let reviewCalls = 0;
+  let releaseSecond: (() => void) | null = null;
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks) {
+      if (String(input.text).includes('你是独立盲审员')) {
+        reviewCalls++;
+        if (reviewCalls === 1) throw new Error('REVIEW_PROVIDER_DOWN');
+        if (reviewCalls === 2) await new Promise<void>((resolve) => { releaseSecond = resolve; });
+        hooks.emit({
+          type: 'message.delta',
+          data: { text: '[盲审结论]\n{"verdict":"CHANGES_REQUESTED","p0Count":2,"p1Count":0,"summary":"current reviewer verdict","checks":{"code":"fail","visual":"n/a","interactive":"n/a"}}\n[/盲审结论]' },
+        });
+      }
+      return { stopReason: 'end_turn' };
+    },
+  });
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '异常盲审主对话' });
+    const child = await h.manager.forkThread(main.id, {
+      grouped: true, lightweight: true, supervised: true, forkTag: '实现', firstMessage: 'implement review error handling',
+    });
+    await waitFor(() => h.manager.getThread(child.id).status !== 'running');
+    h.manager.topicSupervision.watch(main.id, { mode: 'off' });
+
+    const firstResponse = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/review`, { agent: 'fake' });
+    assert.equal(firstResponse.status, 202);
+    const first = await firstResponse.json();
+    const failed = await waitFor(() => {
+      const review = h.manager.topicSupervision.reviewFor(child.id);
+      return review?.status === 'inconclusive' ? review : null;
+    });
+    assert.match(failed.summary ?? '', /REVIEW_PROVIDER_DOWN/);
+    assert.equal(failed.p0Count, null);
+    assert.equal(failed.checks, null);
+
+    const secondResponse = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/review`, { agent: 'fake' });
+    assert.equal(secondResponse.status, 202, 'an errored review must not leave a permanent 409 running state');
+    const second = await secondResponse.json();
+    assert.notEqual(second.reviewerThreadId, first.reviewerThreadId);
+    await waitFor(() => releaseSecond);
+
+    // A later turn in the superseded reviewer matches the historical ID, but must not finish the
+    // currently running record. Its empty/free-form answer would otherwise make it inconclusive.
+    await h.manager.startTurn(first.reviewerThreadId, { text: 'LATE_OLD_REVIEW_TURN', fromUser: true });
+    await waitFor(() => h.manager.getThread(first.reviewerThreadId).status !== 'running');
+    const afterOldEvent = h.manager.topicSupervision.reviewFor(child.id);
+    assert.equal(afterOldEvent?.status, 'running');
+    assert.equal(afterOldEvent.reviewerThreadId, second.reviewerThreadId);
+
+    releaseSecond?.();
+    releaseSecond = null;
+    const current = await waitFor(() => {
+      const review = h.manager.topicSupervision.reviewFor(child.id);
+      return review?.reviewerThreadId === second.reviewerThreadId && review.status === 'changes_requested' ? review : null;
+    });
+    assert.equal(current.p0Count, 2);
+    assert.match(current.summary ?? '', /current reviewer verdict/);
+    assert.deepEqual(
+      new Set(current.reviewerThreadIds),
+      new Set([first.reviewerThreadId, second.reviewerThreadId]),
+    );
+
+    const oldReviewerView = await (await h.req('GET', `/api/threads/${first.reviewerThreadId}`)).json();
+    assert.equal(oldReviewerView.reviewTargetId, child.id, 'historical reviewer identity survives re-review');
+    assert.equal(oldReviewerView.reviewStatus, 'changes_requested');
+    const nested = await h.req('POST', `/api/threads/${main.id}/related/${first.reviewerThreadId}/review`, { agent: 'fake' });
+    assert.equal(nested.status, 403);
+    assert.throws(
+      () => h.manager.topicSupervision.answer(main.id, { target: first.reviewerThreadId, requestId: 'missing' }),
+      /盲审员没有主对话代答/,
+    );
+
+    const related = await (await h.req('GET', `/api/threads/${main.id}/related`)).json();
+    const oldReviewerItem = related.threads.find((thread: any) => thread.id === first.reviewerThreadId);
+    assert.equal(oldReviewerItem.reviewTargetId, child.id);
+  } finally {
+    releaseSecond?.();
     await h.close();
   }
 });

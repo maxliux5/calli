@@ -23,6 +23,22 @@ import type { PushKind, PushRecord, PushService } from './push.js';
 import type { Store, ThreadRecord } from './store.js';
 import type { AgentInfo, RelatedThreadItem, RelatedThreadListing, ThreadManager } from './threads.js';
 import type { AutoRecommendView } from './auto-recommend.js';
+import { askedText } from './util.js';
+import {
+  buildReviewPrompt,
+  cleanReviewText,
+  collectGitReviewSnapshot,
+  doneWhenFromFirstTurn,
+  originalTaskFromFirstTurn,
+  parseReviewConclusion,
+  reviewNeedsUiChecks,
+  reviewLabel as formatReviewLabel,
+  reviewChecksLabel as formatReviewChecksLabel,
+  ReviewJournal,
+  type ReviewMetadata,
+  type ReviewPermissionGate,
+  type ReviewStatus,
+} from './topic-review.js';
 
 export interface PendingQuestionOptionView {
   value: string;
@@ -95,6 +111,13 @@ export interface EnrichedRelatedThreadItem extends RelatedThreadItem {
   lastError: string | null;
   lastReplyPreview: string | null;
   pending: PendingRelatedRequest[];
+  /** Latest independent review of this branch, when one was requested. */
+  review: ReviewMetadata | null;
+  reviewStatus: ReviewStatus | null;
+  reviewLabel: string | null;
+  reviewChecksLabel: string | null;
+  /** Set on the reviewer thread: the branch it was asked to inspect. */
+  reviewTargetId: string | null;
 }
 
 export interface EnrichedRelatedListing extends Omit<RelatedThreadListing, 'threads'> {
@@ -494,6 +517,41 @@ export function pickRecommendedAnswers(
 }
 
 /**
+ * Review starts in `ask` whenever the agent supports it. Unlike ordinary dispatch, an unsupported
+ * ask mode must never silently degrade to auto_edit/full_access. A non-ask explicit mode (or the
+ * allowPermissionFallback escape hatch) is the caller's explicit downgrade.
+ */
+const REVIEW_FORK_TAG = '盲审';
+
+export function resolveReviewPermission(input: {
+  agentId: string;
+  supported: readonly string[] | undefined;
+  requestedMode?: DispatchPermissionMode | null;
+  allowFallback?: boolean;
+}): { permissionMode: PermissionMode | null; gate: ReviewPermissionGate } {
+  const supported = input.supported ?? [];
+  if (supported.length === 0) return { permissionMode: null, gate: 'none' };
+  const modes = supported
+    .map((mode) => parseDispatchPermission(mode))
+    .filter((mode): mode is DispatchPermissionMode => mode !== null);
+  const requested = input.requestedMode ?? null;
+  if (requested && !modes.includes(requested)) {
+    throw new HttpError(400, `agent ${input.agentId} does not support permission mode ${requested}`);
+  }
+  if (modes.includes('ask') && (!requested || requested === 'ask')) {
+    return { permissionMode: 'ask', gate: 'ask' };
+  }
+  if (requested && requested !== 'ask') {
+    return { permissionMode: requested, gate: 'fallback' };
+  }
+  if (input.allowFallback) {
+    const fallback = modes.includes('auto_edit') ? 'auto_edit' : modes[0];
+    if (fallback) return { permissionMode: fallback, gate: 'fallback' };
+  }
+  throw new HttpError(400, `agent ${input.agentId} 不支持 ask 权限确认；为避免盲审静默获得自动写权限，请换支持 ask 的 agent，或显式传 permissionMode: "auto_edit"（或 full_access）确认降级`);
+}
+
+/**
  * Topic main-chat supervision: gives any conversation with fork/handoff branches Persona-like
  * inspection, safe auto-answering, quiet nudging/interrupting, event-driven watching, and
  * recurring wakeups — strictly scoped to its own topic fork family.
@@ -510,6 +568,7 @@ export class TopicSupervision {
   private readonly pendingChildNotices = new Map<string, { seq: number; text: string }>();
   private readonly checking = new Set<string>();
   private readonly userSpokeAt = new Map<string, number>();
+  private readonly reviewJournal: ReviewJournal;
   private unsubscribe: (() => void) | null = null;
   private closed = false;
 
@@ -521,7 +580,9 @@ export class TopicSupervision {
     private readonly tickMs: number = envNumber('CALLI_TOPIC_SUPERVISE_TICK_MS', 15_000),
     private readonly userCooldownMs: number = envNumber('CALLI_TOPIC_USER_COOLDOWN_MS', DEFAULT_USER_COOLDOWN_MS),
     private readonly fallbackTimeoutMs: number = envNumber('CALLI_TOPIC_PUSH_FALLBACK_MS', DEFAULT_PUSH_FALLBACK_MS),
-  ) {}
+  ) {
+    this.reviewJournal = new ReviewJournal(store);
+  }
 
   attachPush(push: PushService): void {
     this.push = push;
@@ -910,6 +971,12 @@ export class TopicSupervision {
     const ownerIsPureWorker = isPureWorkerBranch(ownerRecord);
     const familyIds = this.manager.forkFamilyIds(owner);
     const criteria = this.criteriaMap();
+    const reviews = this.reviewJournal.list();
+    const reviewsByTarget = new Map(reviews.map((review) => [review.targetId, review]));
+    const reviewsByReviewer = new Map<string, ReviewMetadata>();
+    for (const review of reviews) {
+      for (const reviewerId of review.reviewerThreadIds) reviewsByReviewer.set(reviewerId, review);
+    }
     const threads: EnrichedRelatedThreadItem[] = listing.threads.map((item) => {
       const local = !item.remote && !item.archived;
       const record = local ? this.store.getThread(item.id) : null;
@@ -934,6 +1001,8 @@ export class TopicSupervision {
             : null;
       const failure = local && record && record.status === 'error' ? this.store.lastTurnFailure(item.id) : null;
       const turnInfo = local && record ? this.lastTurnInfo(item.id) : { preview: null, parsedReport: null };
+      const review = reviewsByTarget.get(item.id) ?? null;
+      const reviewerOf = reviewsByReviewer.get(item.id) ?? null;
       return {
         ...item,
         supervised,
@@ -944,6 +1013,11 @@ export class TopicSupervision {
         lastError: failure ? clip(failure.message, 240) : null,
         lastReplyPreview: turnInfo.preview,
         pending,
+        review,
+        reviewStatus: review?.status ?? null,
+        reviewLabel: review ? formatReviewLabel(review) : null,
+        reviewChecksLabel: review ? formatReviewChecksLabel(review.checks) : null,
+        reviewTargetId: reviewerOf?.targetId ?? null,
       };
     });
     return {
@@ -961,6 +1035,258 @@ export class TopicSupervision {
       throw new HttpError(403, '受督办子分支仅负责执行当前任务，不能派发、督办或干预其他分支；如需拆分或调整请在主对话处理');
     }
     return ownerThread;
+  }
+
+  /** Review state shown on the reviewed branch. */
+  reviewFor(targetId: string): ReviewMetadata | null {
+    return this.reviewJournal.get(targetId);
+  }
+
+  /** Review state shown on the reviewer branch itself. */
+  reviewForReviewer(reviewerId: string): ReviewMetadata | null {
+    return this.reviewJournal.findByReviewer(reviewerId);
+  }
+
+  /** True for the context-free reviewer, which ordinary supervision must not steer or auto-answer. */
+  isReviewer(threadId: string): boolean {
+    if (this.reviewJournal.findByReviewer(threadId)) return true;
+    // The journal is saved just after fork creation. Before that, a review turn's persisted marker
+    // closes the approval-event race without treating an ordinary `related spawn --tag 盲审` as a
+    // reviewer after the journal is evicted.
+    const thread = this.store.getThread(threadId);
+    if (thread?.forkTag !== REVIEW_FORK_TAG) return false;
+    return this.store.listEventsOfType(threadId, 'turn.started').some((event) => event.data.review === true);
+  }
+
+  /** Read-only related listing for HTTP clients; write actions still go through the checks below. */
+  related(owner: string): EnrichedRelatedListing {
+    this.manager.getThread(owner);
+    return this.enrichRelated(owner, this.manager.forkFamilyList(owner));
+  }
+
+  private firstTaskForReview(target: ThreadRecord): { task: string; doneWhen: string | null } {
+    const starts = this.store.listEventsOfType(target.id, 'turn.started');
+    const first = starts.find((event) => !event.data.imported && !event.data.fromTerminal) ?? starts[0];
+    const raw = askedText(String(first?.data.displayText ?? first?.data.text ?? target.preview ?? target.title ?? ''));
+    return {
+      task: originalTaskFromFirstTurn(raw),
+      doneWhen: this.criterion(target.id) ?? doneWhenFromFirstTurn(raw),
+    };
+  }
+
+  private latestFinishedAnswer(threadId: string): { answer: string } | null {
+    const last = this.store.recentLifecycle(threadId, 1)[0];
+    if (!last?.turnId) return null;
+    const turnEvents = this.store.listTurnEvents(threadId, last.turnId);
+    if (!turnEvents.some((event) => event.type === 'turn.done')) return null;
+    return { answer: turnAnswer(this.store.voiceAnswerEvents(threadId, last.turnId), last.turnId).trim() };
+  }
+
+  private announceReview(record: ReviewMetadata): void {
+    const owner = this.store.getThread(record.ownerId);
+    if (!owner || owner.archivedAt) return;
+    const target = this.store.getThread(record.targetId);
+    const summary = record.summary ? `｜${clip(record.summary.replace(/\s+/g, ' '), 220)}` : '';
+    const text = `独立盲审结束：${target?.title ?? record.targetId}｜${formatReviewLabel(record)}${summary}`;
+    try {
+      this.manager.notice(owner.id, clip(text, 480));
+    } catch {
+      // The verdict is already persisted; a missing or archived owner must not fail completion.
+    }
+  }
+
+  private finishReview(
+    record: ReviewMetadata,
+    result: Pick<ReviewMetadata, 'status' | 'p0Count' | 'p1Count' | 'summary' | 'checks'>,
+  ): ReviewMetadata {
+    const updated: ReviewMetadata = {
+      ...record,
+      ...result,
+      updatedAt: new Date().toISOString(),
+    };
+    this.reviewJournal.save(updated);
+    this.manager.notifyHandover(record.targetId);
+    this.manager.notifyHandover(record.reviewerThreadId);
+    this.announceReview(updated);
+    return updated;
+  }
+
+  private failReview(record: ReviewMetadata, message: unknown, code?: unknown): ReviewMetadata {
+    const detail = cleanReviewText(
+      typeof message === 'string' && message.trim()
+        ? message
+        : typeof code === 'string' && code
+          ? `reviewer turn failed (${code})`
+          : 'reviewer turn ended without a verdict',
+      500,
+    ).text;
+    return this.finishReview(record, {
+      status: 'inconclusive',
+      p0Count: null,
+      p1Count: null,
+      summary: `审查异常中断：${detail || '未收到审查结论'}`,
+      checks: null,
+    });
+  }
+
+  private settleReview(record: ReviewMetadata, answer?: { answer: string } | null): ReviewMetadata {
+    if (record.status !== 'running') return record;
+    const finished = answer === undefined ? this.latestFinishedAnswer(record.reviewerThreadId) : answer;
+    if (!finished) {
+      // A reviewer can fail before emitting turn.done. Without this convergence the target is
+      // stuck behind a permanent `running` record and can never be reviewed again.
+      const failure = this.store.lastTurnFailure(record.reviewerThreadId);
+      return failure ? this.failReview(record, failure.message, failure.code) : record;
+    }
+    const parsed = parseReviewConclusion(finished.answer, { uiRequired: record.uiRequired });
+    return this.finishReview(record, {
+      status: parsed.status,
+      p0Count: parsed.p0Count,
+      p1Count: parsed.p1Count,
+      summary: parsed.summary,
+      checks: parsed.checks,
+    });
+  }
+
+  /** Parses the reviewer's first finished turn exactly once; later chats in that thread do not rewrite it. */
+  private settleReviewEvent(event: StoredEvent): void {
+    if (!event.turnId || (event.type !== 'turn.done' && event.type !== 'turn.error')) return;
+    const record = this.reviewJournal.findByReviewer(event.threadId);
+    if (!record || record.status !== 'running') return;
+    // Historical reviewer IDs remain valid for identity/403 checks, but only the current run may
+    // settle the current record. A later chat in an old branch must not rewrite the new verdict.
+    if (record.reviewerThreadId !== event.threadId) return;
+    if (event.type === 'turn.error') {
+      this.failReview(record, event.data.message, event.data.code);
+      return;
+    }
+    const answer = turnAnswer(this.store.voiceAnswerEvents(event.threadId, event.turnId), event.turnId).trim();
+    this.settleReview(record, { answer });
+  }
+
+  /**
+   * Starts a fresh lightweight reviewer in the same fork family. It receives no source history:
+   * only the opening task, acceptance criteria and a bounded read-only git snapshot.
+   */
+  async startReview(owner: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const targetId = String(input.target ?? input.childId ?? '').trim();
+    const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
+    if (this.isReviewer(targetId)) {
+      throw new HttpError(403, '盲审分支只输出审查结论，不能再派生或接受新的盲审');
+    }
+    if (target.status === 'running' || this.manager.activeTurnId(targetId)) {
+      throw new HttpError(409, '被审分支仍在运行；请等它结束后再派独立盲审');
+    }
+
+    const existing = this.reviewJournal.get(targetId);
+    const settled = existing?.status === 'running' ? this.settleReview(existing) : existing;
+    if (settled?.status === 'running') {
+      throw new HttpError(409, '该分支已有盲审正在进行，请等待盲审分支返回结论');
+    }
+
+    const first = this.firstTaskForReview(target);
+    const snapshot = await collectGitReviewSnapshot(target.cwd, { mainDir: target.worktree?.of ?? null });
+    const uiRequired = reviewNeedsUiChecks(snapshot);
+
+    const requestedAgent = typeof input.agent === 'string' && input.agent.trim() ? input.agent.trim() : null;
+    const requestedModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+    const requestedEffort = typeof input.effort === 'string' && input.effort.trim() ? input.effort.trim() : undefined;
+    const rawPermission = typeof input.permissionMode === 'string' && input.permissionMode.trim()
+      ? input.permissionMode.trim()
+      : null;
+    const requestedPermission = rawPermission ? parseDispatchPermission(rawPermission) : null;
+    if (rawPermission && !requestedPermission) {
+      throw new HttpError(400, 'permissionMode must be one of ask, auto_edit, full_access');
+    }
+    const allowFallback = input.allowPermissionFallback === true;
+    const agents = await this.dispatchCandidates();
+    if (requestedAgent && !agents.some((candidate) => candidate.id === requestedAgent)) {
+      throw new HttpError(400, `agent is unavailable: ${requestedAgent}`);
+    }
+    const policy = resolveDispatchPolicy(this.dispatchSettings(), owner);
+    // Prefer a real ask gate, then an ungated agent that needs an explicit prompt warning. Never
+    // let a saved auto_edit/full_access policy override either safe default. An explicit non-ask
+    // mode narrows selection to agents that actually support it.
+    const preferred = (() => {
+      if (requestedPermission && requestedPermission !== 'ask') {
+        return agents.filter((candidate) => {
+          const modes = candidate.capabilities.permissionModes ?? [];
+          return modes.length === 0 || modes.includes(requestedPermission);
+        });
+      }
+      const askCapable = agents.filter((candidate) => (candidate.capabilities.permissionModes ?? []).includes('ask'));
+      if (askCapable.length) return askCapable;
+      const ungated = agents.filter((candidate) => (candidate.capabilities.permissionModes ?? []).length === 0);
+      return ungated.length ? ungated : agents;
+    })();
+    const selectable = preferred.length ? preferred : agents;
+    let agent = requestedAgent;
+    if (!agent && policy && selectable.some((candidate) => candidate.id === policy.choice.agent)) agent = policy.choice.agent;
+    if (!agent && selectable.some((candidate) => candidate.id === ownerThread.agent)) agent = ownerThread.agent;
+    if (!agent) agent = selectable[0]?.id ?? null;
+    if (!agent) throw new HttpError(400, 'no available agent to run the review; specify --agent');
+    const agentInfo = agents.find((candidate) => candidate.id === agent)!;
+    const permission = resolveReviewPermission({
+      agentId: agent,
+      supported: agentInfo.capabilities.permissionModes,
+      requestedMode: requestedPermission,
+      allowFallback,
+    });
+
+    const prompt = buildReviewPrompt({
+      targetId,
+      targetTitle: target.title,
+      targetCwd: target.cwd,
+      task: first.task,
+      doneWhen: first.doneWhen,
+      snapshot,
+      permissionGate: permission.gate,
+    });
+    const choice = policy?.choice.agent === agent ? policy.choice : null;
+    const model = requestedModel ?? choice?.model ?? undefined;
+    const effort = requestedEffort ?? (requestedModel === undefined ? choice?.effort ?? undefined : undefined);
+
+    const created = await this.spawn(owner, {
+      text: prompt,
+      agent,
+      tag: REVIEW_FORK_TAG,
+      worktree: false,
+      ...(permission.permissionMode ? { permissionMode: permission.permissionMode } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+    }, signal, { review: true });
+
+    const now = new Date().toISOString();
+    const reviewerThreadId = String(created.id);
+    const previousReviewerIds = existing?.reviewerThreadIds ?? [];
+    const record: ReviewMetadata = {
+      status: 'running',
+      reviewerThreadId,
+      ownerId: owner,
+      targetId,
+      reviewTargetId: targetId,
+      updatedAt: now,
+      p0Count: null,
+      p1Count: null,
+      summary: null,
+      checks: null,
+      uiRequired,
+      permissionGate: permission.gate,
+      autoApprove: false,
+      reviewerThreadIds: [...previousReviewerIds, reviewerThreadId],
+    };
+    this.reviewJournal.save(record);
+    this.manager.notifyHandover(targetId);
+    // A very fast fake/CLI may have finished before the record existed; catch up deterministically.
+    const current = this.settleReview(record);
+    return {
+      action: 'review',
+      id: reviewerThreadId,
+      reviewerThreadId,
+      targetId,
+      status: current.status,
+      review: current,
+    };
   }
 
   /** Verifies that `targetId` belongs to `owner`'s local non-archived topic fork family. */
@@ -992,6 +1318,9 @@ export class TopicSupervision {
   answer(owner: string, input: Record<string, unknown>): Record<string, unknown> {
     const targetId = String(input.target ?? '').trim();
     const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
+    if (this.isReviewer(targetId)) {
+      throw new HttpError(403, '盲审员没有主对话代答或自动放行通道；请由本人处理其权限请求');
+    }
     const requestId = String(input.requestId ?? '').trim();
     if (!requestId) throw new HttpError(400, '--request-id is required');
     const reason = typeof input.reason === 'string' && input.reason.trim()
@@ -1235,7 +1564,12 @@ export class TopicSupervision {
   }
 
   /** Spawns a new grouped sub-branch in the same topic so the main chat can delegate work cleanly. */
-  async spawn(owner: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  async spawn(
+    owner: string,
+    input: Record<string, unknown>,
+    signal?: AbortSignal,
+    opts: { review?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
     const ownerThread = this.assertIsTopicSupervisor(owner);
     this.assertBranchQuota(owner);
     const text = typeof input.text === 'string' ? input.text.trim() : '';
@@ -1288,9 +1622,9 @@ export class TopicSupervision {
             leanedOnSavedModel = true;
           }
         }
-        if (permissionMode === undefined && policy.choice.permissionMode) {
-          permissionMode = policy.choice.permissionMode;
-        }
+    if (permissionMode === undefined && policy.choice.permissionMode && !opts.review) {
+      permissionMode = policy.choice.permissionMode;
+    }
         if (input.worktree === undefined && policy.choice.worktree) {
           worktree = true;
         }
@@ -1373,6 +1707,7 @@ export class TopicSupervision {
         ...(permissionMode ? { permissionMode } : {}),
         ...(worktree ? { worktree: true } : {}),
         firstMessage,
+        ...(opts.review ? { review: true } : {}),
         recordBranchOn: owner,
         recordBranchTurnId: this.manager.activeTurnId(owner),
       });
@@ -1385,7 +1720,8 @@ export class TopicSupervision {
       throw err;
     });
     if (doneWhen) this.setCriterion(created.id, doneWhen);
-    this.noteDispatched(owner, text);
+    // A reviewer reports once and is not steered by the ordinary branch watch loop.
+    if (!opts.review) this.noteDispatched(owner, text);
     return {
       action: 'spawn',
       id: created.id,
@@ -1812,6 +2148,7 @@ export class TopicSupervision {
     let done = 0;
     for (const item of items) {
       if (item.archived || item.remote || !item.supervised) continue;
+      if (item.reviewTargetId) continue;
       if (item.done) { done++; continue; }
       if (item.waiting || item.lastError || item.progress?.stage === 'blocked') needsYou++;
       else if (item.status === 'running') working++;
@@ -1889,12 +2226,16 @@ export class TopicSupervision {
       this.pendingChildNotices.delete(event.threadId);
       return;
     }
-    if (event.type === 'turn.done') {
-      this.maybePushSupervisorTurnSummary(event);
+    if (event.type === 'turn.done' || event.type === 'turn.error') {
+      this.settleReviewEvent(event);
+      if (event.type === 'turn.done') this.maybePushSupervisorTurnSummary(event);
     }
     if (!['input.request', 'approval.request', 'turn.done', 'turn.error', 'agent.notice'].includes(event.type)) return;
 
     const eventThread = this.store.getThread(event.threadId);
+    // Reviewer threads are read-only one-shot jobs: never auto-answer, nudge or summarize them as
+    // ordinary implementation branches. Their structured verdict is announced on the owner.
+    if (this.isReviewer(event.threadId)) return;
     if (event.type === 'agent.notice' && eventThread?.supervised && isTopicChild(eventThread)) {
       const noticeText = typeof event.data.text === 'string' ? clip(event.data.text, 200) : '';
       if (noticeText) this.pendingChildNotices.set(event.threadId, { seq: event.seq, text: noticeText });
@@ -1977,6 +2318,7 @@ export class TopicSupervision {
     const listing = this.enrichRelated(ownerId, this.manager.forkFamilyList(ownerId));
     for (const branch of listing.threads) {
       if (!branch.canSupervise || !branch.supervised || branch.archived || branch.remote) continue;
+      if (branch.reviewTargetId) continue;
       const cwd = this.store.getThread(branch.id)?.cwd;
       for (const request of branch.pending) {
         try {
@@ -2025,7 +2367,7 @@ export class TopicSupervision {
       if (ownerView.status === 'running' || ownerView.waiting) return false;
 
       const listing = this.enrichRelated(ownerId, this.manager.forkFamilyList(ownerId));
-      const branches = listing.threads.filter((t) => t.canSupervise && t.supervised);
+      const branches = listing.threads.filter((t) => t.canSupervise && t.supervised && !t.reviewTargetId);
       if (!branches.length && trigger === 'event') return false;
 
       const nowMs = Date.now();

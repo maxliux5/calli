@@ -217,6 +217,21 @@ export function isPureWorkerBranch(
 }
 
 /**
+ * Whether an independent read-only review may be requested for this branch: an idle, non-archived
+ * topic child that is not itself reviewing another branch. Mirrors the daemon's `assertCanSupervise`,
+ * whose one special case keeps a lightweight side-chat ask branch out until it is manually marked
+ * supervised from the sidebar menu.
+ */
+export function canRequestRelatedReview(
+  thread: Pick<Thread, 'id' | 'forkGroup' | 'forkKind' | 'supervised' | 'archivedAt' | 'status' | 'reviewTargetId'> | null | undefined,
+): boolean {
+  if (!thread?.forkGroup || thread.forkGroup === thread.id) return false;
+  if (thread.archivedAt || thread.status === 'running') return false;
+  if (thread.reviewTargetId) return false;
+  return !(thread.forkKind === 'ask' && !thread.supervised);
+}
+
+/**
  * Synchronously derives the supervising conversation's local non-archived supervised child branches
  * from the already-loaded thread list (zero extra requests, zero layout jump).
  * Pure worker branches (`supervised: true` or `forkKind: 'ask'`) stay pure execution views and never

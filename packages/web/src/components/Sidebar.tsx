@@ -12,6 +12,7 @@ import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
 import { Popover } from './Popover';
+import { ReviewBadge } from './ReviewBadge';
 import { PetBustImage, type PetBust } from './Pet';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
@@ -778,21 +779,34 @@ export function Sidebar({
         const displayTitle = kind === 'ask' && askPrefix && f.title.startsWith(askPrefix)
           ? f.title.slice(askPrefix.length) || f.title
           : f.title;
-        return <button
-          key={f.id}
-          data-thread-id={f.id}
-          className={`handover-member${f.id === selectedId ? ' active' : ''}${f.doneAt ? ' is-done' : ''}`}
-          aria-current={f.id === selectedId ? 'true' : undefined}
-          title={[kindLabel, agent?.label ?? f.agent, f.forkTag, f.title].filter(Boolean).join(' · ')}
-          onClick={() => pickChild(f.id)}
-          onContextMenu={on?.open ? undefined : (e) => { e.preventDefault(); onThreadMenu(f, e.clientX, e.clientY); }}
-          {...(on?.open ? {} : longPress(f))}
-        >
-          {memberBadge(f, kindIcon, kindLabel, mark, Boolean(f.doneAt))}
-          {f.forkTag ? <span className="fork-tag-pill">{f.forkTag}</span> : null}
-          {(!f.forkTag || displayTitle !== f.forkTag) ? <span className="handover-member-name">{displayTitle}</span> : <span className="handover-member-name" />}
+        return <div key={f.id} className={`handover-member-row${f.id === selectedId ? ' active' : ''}`}>
+          <button
+            data-thread-id={f.id}
+            className={`handover-member${f.id === selectedId ? ' active' : ''}${f.doneAt ? ' is-done' : ''}`}
+            aria-current={f.id === selectedId ? 'true' : undefined}
+            title={[kindLabel, agent?.label ?? f.agent, f.forkTag, f.title].filter(Boolean).join(' · ')}
+            onClick={() => pickChild(f.id)}
+            onContextMenu={on?.open ? undefined : (e) => { e.preventDefault(); onThreadMenu(f, e.clientX, e.clientY); }}
+            {...(on?.open ? {} : longPress(f))}
+          >
+            {memberBadge(f, kindIcon, kindLabel, mark, Boolean(f.doneAt))}
+            {f.forkTag ? <span className="fork-tag-pill">{f.forkTag}</span> : null}
+            {(!f.forkTag || displayTitle !== f.forkTag) ? <span className="handover-member-name">{displayTitle}</span> : <span className="handover-member-name" />}
+          </button>
+          {f.review ? <ReviewBadge review={f.review} onOpen={(id) => pickChild(id)} /> : null}
           <time className="handover-member-time" dateTime={f.updatedAt}>{timeAgo(f.updatedAt, now)}</time>
-        </button>;
+          {!on?.open ? (
+            <button
+              type="button"
+              className="fork-row-more"
+              aria-label={t('sidebar.more', f.title)}
+              title={t('sidebar.more', f.title)}
+              onClick={(e) => onThreadMenu(f, ...below(e))}
+            >
+              <IconMore size={14} />
+            </button>
+          ) : null}
+        </div>;
       })}
       {sortedTeam.map((m) => {
         const mark = threadMark(m, m.id === selectedId, hasDraft(m.id, draftHost));
