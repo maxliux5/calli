@@ -379,6 +379,13 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'PUT') return sendJson(res, 200, await manager.topicSupervision.saveDispatchSettings(await readJson(req)));
       if (method === 'PATCH') return sendJson(res, 200, await manager.topicSupervision.patchDispatchSettings(await readJson(req)));
     }
+    // GET/PUT /api/settings/auto-review: automatic independent review, kickback and round circuit breaker.
+    if (path === '/api/settings/auto-review') {
+      if (method === 'GET') return sendJson(res, 200, manager.topicSupervision.autoReviewSettings());
+      if (method === 'PUT' || method === 'PATCH') {
+        return sendJson(res, 200, manager.topicSupervision.saveAutoReviewSettings(await readJson(req, 32_768)));
+      }
+    }
     if (path === '/api/settings/swarm') {
       if (method === 'GET') return sendJson(res, 200, manager.swarm.settings());
       if (method === 'PUT') return sendJson(res, 200, manager.swarm.saveSettings(await readJson(req)));

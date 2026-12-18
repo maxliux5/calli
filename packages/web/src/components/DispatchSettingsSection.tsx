@@ -12,6 +12,7 @@ import { EFFORT_LABELS, PERMISSION_LABELS, PERMISSION_ORDER } from '../permissio
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { effortsForModel, ModelPicker, modelName } from './Pickers';
 import { Popover } from './Popover';
+import { AutoReviewSettings } from './AutoReviewSettings';
 import {
   AgentMark,
   IconAgent,
@@ -527,6 +528,8 @@ export function DispatchSettingsSection({ api, agents, threads }: DispatchSettin
           )}
         </div>
       ) : null}
+
+      <AutoReviewSettings api={api} />
 
       {saving && <p className="sr-only" role="status">{t('general.saving')}</p>}
       {error && (

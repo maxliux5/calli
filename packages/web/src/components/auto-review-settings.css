@@ -1,0 +1,132 @@
+.auto-review-settings {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+
+.auto-review-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.auto-review-title-block {
+  min-width: 0;
+}
+
+.auto-review-title-block h3 {
+  margin: 0 0 6px;
+  color: var(--text);
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.auto-review-title-block p,
+.auto-review-loading {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.6;
+}
+
+.auto-review-heading .personal-switch {
+  flex: none;
+  margin-top: 2px;
+}
+
+.auto-review-body {
+  margin-top: 8px;
+}
+
+.auto-review-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.auto-review-label {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font-size: 0.875rem;
+}
+
+.auto-review-label small {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.auto-review-rounds,
+.auto-review-scopes {
+  flex: none;
+}
+
+.auto-review-p1 {
+  padding: 12px 0;
+}
+
+.auto-review-p1 small {
+  line-height: 1.5;
+}
+
+.auto-review-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  min-height: 42px;
+  padding-top: 8px;
+}
+
+.auto-review-saved {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.auto-review-save {
+  flex: none;
+}
+
+.auto-review-settings .auto-review-redline {
+  margin: 2px 0 0;
+  padding-left: 0;
+  font-size: 0.75rem;
+  line-height: 1.6;
+}
+
+@media (max-width: 640px) {
+  .auto-review-row {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .auto-review-rounds,
+  .auto-review-scopes {
+    width: 100%;
+  }
+
+  .auto-review-rounds button,
+  .auto-review-scopes button {
+    flex: 1 1 0;
+    white-space: normal;
+    line-height: 1.35;
+  }
+
+  .auto-review-p1 {
+    align-items: flex-start;
+    gap: 14px;
+  }
+
+  .auto-review-p1 .personal-switch {
+    margin-top: 2px;
+  }
+}

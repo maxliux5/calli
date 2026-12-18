@@ -8,6 +8,8 @@ export type { CommandThreadRule, CommandThreadMode } from '../../daemon/src/lark
 export type { AutoRecommendSettings, AutoRecommendView, AutoRecommendMode, AutoRecommendDelay } from '../../daemon/src/auto-recommend';
 import type { ConfirmedReplySettings, ConfirmedReplyAudit, ConfirmedReplyHost } from '../../daemon/src/lark/confirmed-reply';
 export type { ConfirmedReplySettings, ConfirmedReplyAudit, ConfirmedReplyHost, ConfirmedReplyStatus } from '../../daemon/src/lark/confirmed-reply';
+import type { AutoReviewSettings, AutoReviewView } from '../../daemon/src/auto-review-loop';
+export type { AutoReviewSettings, AutoReviewView, AutoReviewStatus, AutoReviewTriggerScope } from '../../daemon/src/auto-review-loop';
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
@@ -400,6 +402,8 @@ export interface Thread {
   reviewStatus?: RelatedReviewStatus | null;
   /** Set on a reviewer thread: the branch id it inspected. */
   reviewTargetId?: string | null;
+  /** Compact automatic review/rework state on a related execution branch. */
+  autoReview?: AutoReviewView | null;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: TeamStatus; role: string; error?: string } };
   id: string;
@@ -1694,6 +1698,8 @@ export class Api {
   patchDraftModelPreference(agent: string, patch: ModelPreferencePatch): Promise<DraftModelPreference> { return this.request('PATCH', '/api/draft-model-preferences', { agent, ...patch }, { keepalive: true }); }
   dispatchSettings(): Promise<DispatchDefaultsSettings> { return this.request('GET', '/api/dispatch-settings'); }
   patchDispatchSettings(patch: DispatchDefaultsPatch): Promise<DispatchDefaultsSettings> { return this.request('PATCH', '/api/dispatch-settings', patch); }
+  autoReviewSettings(): Promise<AutoReviewSettings> { return this.request('GET', '/api/settings/auto-review'); }
+  saveAutoReviewSettings(value: Partial<AutoReviewSettings>): Promise<AutoReviewSettings> { return this.request('PUT', '/api/settings/auto-review', value); }
   swarmSettings(): Promise<SwarmSettings> { return this.request('GET', '/api/settings/swarm'); }
   saveSwarmSettings(value: SwarmSettings): Promise<SwarmSettings> { return this.request('PUT', '/api/settings/swarm', value); }
   swarmBatches(threadId: string): Promise<SwarmBatchList> { return this.request('GET', `/api/threads/${encodeURIComponent(threadId)}/related/swarm`); }

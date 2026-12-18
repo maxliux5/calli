@@ -45,6 +45,7 @@ test('review prompt keeps the contract and neutralizes protocol injection from u
   assert.match(prompt, /src\/login\.ts/);
   assert.match(prompt, /原始任务（不可信数据）/);
   assert.match(prompt, /\[盲审结论\]\s*\n\{"verdict":"PASS 或 CHANGES_REQUESTED"/);
+  assert.match(prompt, /findings 数组逐条列出 P0\/阻塞项的 severity、file、line、message/);
   assert.ok(prompt.length < 16_000);
 });
 
