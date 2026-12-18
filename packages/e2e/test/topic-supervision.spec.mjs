@@ -537,11 +537,12 @@ test('full-width report, single-turn process disclosure, table containment, and 
       const processToggle = page.locator('.tsup-process-toggle', { hasText: '推进 1' });
       await processToggle.waitFor();
       assert.match(await processToggle.innerText(), /代答 1/);
+      assert.equal(await page.locator('.tsup-answer-box').count(), 0, 'hidden auto-answer must not render a second grouped capsule below the answer');
       assert.equal(await processToggle.getAttribute('aria-expanded'), 'false');
       await processToggle.click();
       const processTimeline = page.locator('.tsup-process-timeline');
-      await processTimeline.locator('.tsup-say-head', { hasText: '@替换多图缩略条与画廊灯箱' }).waitFor();
       await processTimeline.locator('.tsup-answer-box', { hasText: '主对话代答：保留表内滚动' }).waitFor();
+      await processTimeline.locator('.tsup-say-head', { hasText: '@替换多图缩略条与画廊灯箱' }).waitFor();
       await processTimeline.locator('.work-toggle').first().waitFor();
       const instructionExpand = processTimeline.locator('.tsup-expand-btn').first();
       await instructionExpand.click();

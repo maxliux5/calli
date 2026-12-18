@@ -150,24 +150,31 @@ export function supervisionTurnHasBlocker(items: readonly Item[]): boolean {
   });
 }
 
-function substantiveSupervisionAnswer(items: readonly Item[]): boolean {
-  return items.some((it) => {
-    if (it.kind !== 'assistant' || !it.text.trim() || isDuplicateErrorEcho(items, it)) return false;
-    const text = it.text.trim();
-    if (text.length >= 80) return true;
-    if (/^\s{0,3}#{1,6}\s+/m.test(text) || /^\s*\|.*\|/m.test(text) || /```/.test(text)) return true;
-    if (/^\s*(?:[-*+]|\d+\.)\s+\S/m.test(text)) return true;
-    return ANOMALY_RE.test(text) || NEEDS_YOU_RE.test(text);
-  });
+function hasVisibleAssistantAnswer(items: readonly Item[]): boolean {
+  return items.some((it) => it.kind === 'assistant' && Boolean(it.text.trim()) && !isDuplicateErrorEcho(items, it));
 }
 
 /** Items moved into the expandable process timeline for an automatic supervision wake. */
 function isBackgroundProcessItem(item: Item): boolean {
   if (item.kind === 'work') return item.done;
-  if (item.kind === 'supervision') return item.data.action !== 'finish';
+  if (item.kind === 'supervision') {
+    return item.data.action === 'say'
+      || item.data.action === 'answer'
+      || item.data.action === 'accept'
+      || item.data.action === 'stop'
+      || item.data.action === 'watch';
+  }
   if (item.kind === 'input') return item.answer !== null;
   if (item.kind === 'approval') return item.decision !== null;
   return item.kind === 'stopped';
+}
+
+/** Filter before answer/branch grouping so hidden entries cannot create a second grouped card. */
+export function visibleSupervisionItems(items: Item[], model?: SupervisionTurnModel): Item[] {
+  if (!model) return items;
+  return items.filter((item) => !model.processKeys.has(item.key)
+    && !model.hiddenAssistantKeys.has(item.key)
+    && !model.hiddenActionKeys.has(item.key));
 }
 
 export interface SupervisionActionCounts {
@@ -250,14 +257,13 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
   )).map((it) => it.key));
 
   const blocker = supervisionTurnHasBlocker(items);
-  const substantive = substantiveSupervisionAnswer(items);
   const settled = items.some((it) =>
     it.kind === 'actions'
     || (it.kind === 'assistant' && it.done)
     || (it.kind === 'work' && it.done)
     || it.kind === 'stopped'
     || (it.kind === 'supervision' && it.data.action === 'finish'));
-  const foldable = settled && !blocker && !substantive;
+  const foldable = settled && !blocker && (Boolean(silentSupervisionTurn(items)) || !hasVisibleAssistantAnswer(items));
   const processItems = items.filter(isBackgroundProcessItem);
   const processKeys = new Set(processItems.map((it) => it.key));
   const source = foldable ? null : patrolTurnMeta(items);

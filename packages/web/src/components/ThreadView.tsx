@@ -76,7 +76,7 @@ import { extractWorkImagePaths } from '../work-images';
 import { ImageQuoteOverlay, NoteImageThumb } from './NoteImageThumb';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconImage, IconInfo, IconPaperclip, IconQuote, IconRead, IconRefresh, IconSparkle, IconTray, IconWorktree } from './icons';
-import { combineSupervisionCounts, groupSupervisionItems, latestSupervisionStamp, planSupervisionTimeline, supervisionWakeLabel, type SupervisionTurnModel } from '../supervision';
+import { combineSupervisionCounts, groupSupervisionItems, latestSupervisionStamp, planSupervisionTimeline, supervisionWakeLabel, visibleSupervisionItems, type SupervisionTurnModel } from '../supervision';
 import {
   SupervisionAcceptLine,
   SupervisionAnswerGroup,
@@ -473,8 +473,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   // newer turn is running). Where the agent can end a copy at an earlier turn, every answer offers one.
   const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;
 
-  const renderItems = (list: Item[], supervision?: SupervisionTurnModel) =>
-    groupSupervisionItems(list).map((entry) => {
+  const renderItems = (list: Item[], supervision?: SupervisionTurnModel) => {
+    const originalIndexes = new Map(list.map((item, index) => [item.key, index]));
+    const visibleList = visibleSupervisionItems(list, supervision);
+    return groupSupervisionItems(visibleList).map((entry) => {
       if (entry.kind === 'supervision-answers') {
         return (
           <SupervisionAnswerGroup
@@ -498,10 +500,8 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           />
         );
       }
-      const { item, originalIndex: idx } = entry;
-      if (supervision?.processKeys.has(item.key)
-        || supervision?.hiddenAssistantKeys.has(item.key)
-        || supervision?.hiddenActionKeys.has(item.key)) return null;
+      const { item, originalIndex } = entry;
+      const idx = originalIndexes.get(item.key) ?? originalIndex;
       switch (item.kind) {
         case 'supervision':
           if (item.data.action === 'say') return <SupervisionInstructionCard key={item.key} data={item.data} onOpenThread={onOpenThread} />;
@@ -693,6 +693,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           );
       }
     });
+  };
 
   return (
     <div className="thread" ref={threadRef} {...gestures}>

@@ -1020,19 +1020,20 @@ export function TopicSupervisionDock({
   };
 
   const hasRunning = buckets.working.some((b) => b.status === 'running');
+  const showBuckets = buckets.total > 0 && (buckets.working.length > 0 || buckets.done.length > 0 || !suppressNeeds);
 
   const watchControl = watch ? (
     <Popover
       label={t('supervise.watchPillLabel')}
       placement="above"
       align="start"
-      triggerClassName={`tsup-dock-watch-bar${buckets.total > 0 ? ' is-icon' : ' is-label'}`}
+      triggerClassName={`tsup-dock-watch-bar${showBuckets ? ' is-icon' : ' is-label'}`}
       triggerLabel={t('supervise.watchIconLabel')}
       triggerTitle={t('supervise.watchIconLabel')}
       trigger={
         <>
           <IconRefresh size={14} />
-          {buckets.total === 0 && <span>{t('supervise.watchShort')}</span>}
+          {!showBuckets && <span>{t('supervise.watchShort')}</span>}
         </>
       }
     >
@@ -1065,9 +1066,9 @@ export function TopicSupervisionDock({
     <div className="tsup-dock" role="region" aria-label={t('supervise.dockLabel')}>
       <div className="tsup-dock-pills tsup-dock-capsule">
         {watchControl}
-        {watch && buckets.total > 0 && <span className="tsup-dock-sep" aria-hidden="true" />}
+        {watch && showBuckets && <span className="tsup-dock-sep" aria-hidden="true" />}
 
-        {buckets.total > 0 && (buckets.working.length > 0 || buckets.done.length > 0 || !suppressNeeds) && (
+        {showBuckets && (
           <>
           {!suppressNeeds && <Popover
             label={t('supervise.bucketNeedsYou')}

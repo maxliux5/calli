@@ -13,6 +13,7 @@ import {
   supervisionTurnModel,
   topicFamilyBuckets,
   unseenDoneThreads,
+  visibleSupervisionItems,
 } from '../src/supervision';
 import { groupByTurn, type Item } from '../src/timeline';
 import { SupervisionTurnHeader, TopicSupervisionDock } from '../src/components/SupervisionFeed';
@@ -360,6 +361,42 @@ test('consecutive pure background turns merge, while a substantive answer starts
   }
 });
 
+test('pre-filtering prevents a hidden auto-answer from creating a duplicate group, while branch cards stay visible', () => {
+  const turnId = 'group-filter';
+  const answer = answerItem(turnId, turnId, 'b1', '分支 A', 1);
+  const branch: Item = {
+    kind: 'supervision', key: `branch-${turnId}`, turnId,
+    data: { action: 'branch', targetId: 'b2', targetTitle: '分支 B', tag: '续接', wake: 'continued', at: '2026-12-18T14:04:00.000Z' },
+  };
+  const items: Item[] = [
+    wakeUser(turnId), doneWork(turnId), sayItem(turnId), answer, branch,
+    assistantItem(turnId, '验收结论已经写入正文，所有检查通过。'),
+    { kind: 'actions', key: `actions-${turnId}`, turnId, text: '验收结论已经写入正文，所有检查通过。' },
+  ];
+  const model = supervisionTurnModel(items);
+  assert.equal(model.processKeys.has(answer.key), true);
+  assert.equal(model.processKeys.has(branch.key), false, 'dispatch branch cards are not background process events');
+
+  const visible = visibleSupervisionItems(items, model);
+  const grouped = groupSupervisionItems(visible);
+  assert.equal(grouped.some((entry) => entry.kind === 'supervision-answers'), false);
+  assert.equal(grouped.some((entry) => entry.kind === 'item' && entry.item.key === answer.key), false);
+  const branchGroup = grouped.find((entry) => entry.kind === 'supervision-branches');
+  assert.ok(branchGroup, 'branch event still reaches the normal branch-card grouping');
+  if (branchGroup?.kind === 'supervision-branches') assert.deepEqual(branchGroup.entries.map((entry) => entry.targetId), ['b2']);
+});
+
+test('a short non-silent conclusion stays in the conversation instead of being folded by length', () => {
+  const turnId = 'short-answer';
+  const text = '验收通过：两个问题已修复，测试和截图均已补齐。';
+  const items = [wakeUser(turnId, '督办验收'), assistantItem(turnId, text)];
+  const model = supervisionTurnModel(items);
+  assert.equal(model.foldable, false);
+  assert.equal(model.source?.category, 'update');
+  assert.equal(model.hiddenAssistantKeys.size, 0);
+  assert.ok(visibleSupervisionItems(items, model).some((item) => item.kind === 'assistant' && item.text === text));
+});
+
 test('a visible answer keeps pending decisions outside the process disclosure', () => {
   const turnId = 'body-1';
   const approval: Item = {
@@ -410,8 +447,8 @@ test('bottom watch control is one compact capsule segment, with a short label on
     supervision: { active: true, mode: 'loop', goal: '跟进一个很长的目标', nextAt: null, attempts: 1, maxAttempts: 8, intervalMinutes: 30 },
   });
   const api = {} as Api;
-  const render = (threads: Thread[]) => renderToStaticMarkup(createElement(TopicSupervisionDock, {
-    api, thread: main, threads, onOpenThread: () => undefined, onRefresh: async () => undefined, onError: () => undefined,
+  const render = (threads: Thread[], suppressNeeds = false) => renderToStaticMarkup(createElement(TopicSupervisionDock, {
+    api, thread: main, threads, suppressNeeds, onOpenThread: () => undefined, onRefresh: async () => undefined, onError: () => undefined,
   }));
 
   const icon = render([main, dockThread('child', { supervised: true })]);
@@ -426,4 +463,10 @@ test('bottom watch control is one compact capsule segment, with a short label on
   assert.match(label, /tsup-dock-watch-bar is-label/);
   assert.match(label, /持续督办/);
   assert.doesNotMatch(label, /tsup-dock-sep/);
+
+  const onlyNeeds = dockThread('needs-only', { supervised: true, waiting: true, waitingReason: 'question' });
+  const suppressed = render([main, onlyNeeds], true);
+  assert.match(suppressed, /tsup-dock-watch-bar is-label/);
+  assert.doesNotMatch(suppressed, /tsup-dock-sep/, 'no orphan separator when the entire bucket row is suppressed');
+  assert.doesNotMatch(suppressed, /class="tsup-dock-pill(?:\s|")/, 'no status segment when the entire bucket row is suppressed');
 });
