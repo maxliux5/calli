@@ -7,6 +7,7 @@ import { Store } from '../src/store.js';
 import { PushService, type PushDecisionAction } from '../src/push.js';
 import { TaskSupervision } from '../src/task-supervision.js';
 import {
+  buildAgentDoneCard,
   buildDecisionBriefCard,
   buildResolvedCard,
   splitSummaryBlocks,
@@ -281,7 +282,7 @@ test('SuperAgent batch confirm restores archived target, starts it, and reports 
   try {
     const archived = h.thread('worker_archived', true);
     h.push.sendSuperagentBatch('batch_archived', '1 件待你处理', '请确认是否继续', 'router-1', {
-      threadId: archived, routerId: 'router-1', recommendation: '按修复方案执行', kind: 'needs_user',
+      threadId: archived, routerId: 'router-1', recommendation: '按修复方案执行', kind: 'review',
     });
     let row = h.store.getLarkCardDecisionByKey('batch_archived', APP_ID)!;
     let card = h.queuedCard('batch_archived');
@@ -290,7 +291,8 @@ test('SuperAgent batch confirm restores archived target, starts it, and reports 
     assert.equal(h.updates[0]?.threadId, archived);
     assert.equal(h.updates[0]?.patch.archived, false);
     assert.equal(h.starts[0]?.threadId, archived);
-    assert.match(h.starts[0]?.input.text, /按修复方案执行/);
+    assert.equal(h.starts[0]?.input.text, '已确认，请继续推进。');
+    assert.ok(!h.starts[0]?.input.text.includes('按修复方案执行'));
     assert.equal(h.starts[0]?.input.queue, true);
     assertGrey(response, '已开始运行');
 
@@ -308,7 +310,7 @@ test('SuperAgent batch confirm restores archived target, starts it, and reports 
   } finally { h.close(); }
 });
 
-test('SuperAgent flush passes thread/router/recommendation/kind into the batch decision payload', () => {
+test('SuperAgent wires only review actions; native pending needs_user reminders get no cd action', () => {
   const h = setup();
   try {
     h.store.saveHubSetting('superagent.settings', { notifyMergeMs: 0 });
@@ -323,19 +325,31 @@ test('SuperAgent flush passes thread/router/recommendation/kind into the batch d
       },
     } as any);
     supervision.queueDecisionNotice({
-      key: 'notice_wire_1', matterId: 'matter_1', title: '待确认方案',
-      kind: 'needs_user', detail: '等待拍板', recommendation: '按方案 A 执行', threadId: 'worker_1',
+      key: 'notice_wire_review', matterId: 'matter_1', title: '待验收',
+      kind: 'review', detail: '验收证据已核对', recommendation: '按方案 A 执行', threadId: 'worker_review',
     });
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.[3], 'router-1');
     assert.deepEqual(calls[0]?.[4], {
-      threadId: 'worker_1',
+      threadId: 'worker_review',
       routerId: 'router-1',
       recommendation: '按方案 A 执行',
-      kind: 'needs_user',
-      instruction: '针对「待确认方案」，我已确认，请按建议继续推进。建议：按方案 A 执行',
+      kind: 'review',
     });
+
+    supervision.queueDecisionNotice({
+      key: 'notice_wire_pending', matterId: 'matter_1', title: '待批准',
+      kind: 'needs_user', detail: '等待批准：危险命令（不应进入提示词）', recommendation: '允许一次', threadId: 'worker_pending',
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]?.[4], undefined, 'pure pending approval batch has no generic thread action');
     supervision.dispose();
+
+    h.push.sendSuperagentBatch('batch_needs_user', '待批准', '等待原生审批', 'router-1', {
+      threadId: 'worker_pending', routerId: 'router-1', kind: 'needs_user',
+    });
+    assert.equal(h.store.getLarkCardDecisionByKey('batch_needs_user', APP_ID), null);
+    assert.ok(!callbackValues(h.queuedCard('batch_needs_user').raw).some(value => value.a === 'cd'));
   } finally { h.close(); }
 });
 
@@ -380,6 +394,52 @@ test('AgentDone [进度] 需要你 gets 确定/暂不执行; confirm starts next
     response = await click(h.push, row, 'cancel');
     assert.equal(h.starts.length, 1, 'cancel must not start a turn');
     assertGrey(response, '✓ 已取消');
+  } finally { h.close(); }
+});
+
+test('needs-you AgentDone stays independent when later ordinary completions update the digest', async () => {
+  const h = setup();
+  try {
+    const decisionThread = h.thread('worker_digest_decision');
+    const normalThread1 = h.thread('worker_digest_normal_1');
+    const normalThread2 = h.thread('worker_digest_normal_2');
+    const sent: Array<{ messageId: string; content: string }> = [];
+    const updates: Array<{ messageId: string; content: string }> = [];
+    const client = {
+      sendMessage: async (_type: string, _recipient: string, _kind: string, content: string) => {
+        const messageId = `om_sent_${sent.length + 1}`;
+        sent.push({ messageId, content });
+        return { messageId, chatId: CHAT };
+      },
+      updateCard: async (messageId: string, content: string) => { updates.push({ messageId, content }); },
+    };
+    (h.push as any).ensureNativeClient = () => client;
+    const settings = (h.push as any).settings();
+    const entry = (threadId: string, answer: string) => ({
+      threadId, threadTitle: threadId, agent: 'claude', durationMs: 1000,
+      answer, openUrl: `https://calli.example/#/thread/${threadId}`, atMs: NOW,
+    });
+
+    await (h.push as any).deliverAgentDoneNative(
+      entry(decisionThread, '需要你拍板。\n[进度] 需要你：选择方案'), 'digest_decision_1', settings,
+    );
+    const decisionMessageId = sent[0]!.messageId;
+    const decisionRow = h.store.getLarkCardDecisionByKey('digest_decision_1', APP_ID)!;
+    assert.ok(JSON.parse(sent[0]!.content).body.elements.some((el: any) => JSON.stringify(el).includes('"a":"cd"')));
+
+    await (h.push as any).deliverAgentDoneNative(entry(normalThread1, '普通完成 1'), 'digest_normal_1', settings);
+    await (h.push as any).deliverAgentDoneNative(entry(normalThread2, '普通完成 2'), 'digest_normal_2', settings);
+
+    assert.equal(sent.length, 2, 'decision card and first ordinary card are separate messages');
+    assert.equal(updates.length, 1, 'second ordinary entry updates the ordinary digest');
+    assert.equal(updates[0]!.messageId, sent[1]!.messageId);
+    assert.ok(updates.every(update => update.messageId !== decisionMessageId), 'decision card is never digest-overwritten');
+
+    (h.push as any).patchDecisionCard = async () => undefined;
+    const response = await click(h.push, decisionRow, 'ok');
+    assertGrey(response, '✓ 已允许');
+    assert.equal(h.starts.length, 1);
+    assert.equal(h.starts[0]?.threadId, decisionThread);
   } finally { h.close(); }
 });
 
@@ -472,6 +532,81 @@ test('start failure rolls executing back to pending and never returns a fake all
   } finally { h.close(); }
 });
 
+test('cancelling an already-handled proactive run shows info/已处理 instead of allowed success', async () => {
+  const h = setup();
+  try {
+    h.runs.push({ id: 'run_handled_elsewhere', status: 'answered', kind: 'investigate', brief: { options: [] } });
+    const key = 'proactive_handled_elsewhere';
+    h.push.sendDecisionBrief(key, '调查决策', '摘要', 'router-1', null, undefined, {
+      kind: 'proactive', targetId: 'run_handled_elsewhere', askedSummary: '',
+    });
+    const row = h.store.getLarkCardDecisionByKey(key, APP_ID)!;
+    const response = await click(h.push, row, 'cancel');
+    assert.equal(response.toast?.type, 'info');
+    assert.equal(response.toast?.content, '该决策已在其他入口处理');
+    assert.equal(h.dismissals.length, 0);
+    assert.equal(h.answers.length, 0);
+    const raw = assertGrey(response, '✓ 已处理');
+    assert.ok(!JSON.stringify(raw).includes('已允许'));
+    const stored = h.store.getLarkCardDecision(row.decisionId, APP_ID)!;
+    assert.equal(stored.status, 'cancelled');
+    assert.equal(stored.result, '该决策已在其他入口处理');
+  } finally { h.close(); }
+});
+
+test('completion failure after a successful start never rolls the decision back to pending', async () => {
+  const h = setup();
+  try {
+    const target = h.thread('worker_completion_failure');
+    const { row } = h.sendThreadDecision('completion-failure-key', target);
+    const original = h.store.completeLarkCardDecision.bind(h.store);
+    let failures = 0;
+    (h.store as any).completeLarkCardDecision = (...args: any[]) => {
+      if (failures++ === 0) throw new Error('disk full after turn accepted');
+      return original(...args as [string, string, 'allowed' | 'cancelled', string | null, number?]);
+    };
+    const response = await click(h.push, row, 'ok');
+    assert.equal(response.toast?.type, 'info');
+    assert.match(response.toast?.content ?? '', /操作已执行/);
+    assert.equal(h.starts.length, 1);
+    const stored = h.store.getLarkCardDecision(row.decisionId, APP_ID)!;
+    assert.equal(stored.status, 'executing', 'no release after the side effect succeeded');
+  } finally { h.close(); }
+});
+
+test('missing thread/run becomes an invalid terminal card; deleting a thread removes only pending decisions', async () => {
+  const h = setup();
+  try {
+    const missingThread = h.sendThreadDecision('missing-thread-key', 'thread_no_longer_exists');
+    let response = await click(h.push, missingThread.row, 'ok');
+    assert.equal(response.toast?.type, 'info');
+    const raw = assertGrey(response, '已失效');
+    assert.ok(JSON.stringify(raw).includes('— 已失效'));
+    assert.equal(h.starts.length, 0);
+    let stored = h.store.getLarkCardDecision(missingThread.row.decisionId, APP_ID)!;
+    assert.equal(stored.status, 'cancelled');
+    assert.equal(stored.result, '目标已不存在，决策已失效');
+    response = await click(h.push, missingThread.row, 'ok');
+    assert.equal(response.toast?.content, '该决策已失效');
+    assert.equal(h.starts.length, 0);
+
+    h.runs.length = 0;
+    const proactiveKey = 'missing-proactive-run';
+    h.push.sendDecisionBrief(proactiveKey, '调查决策', '摘要', 'router-1', null, undefined, {
+      kind: 'proactive', targetId: 'run_no_longer_exists', askedSummary: '',
+    });
+    const proactiveRow = h.store.getLarkCardDecisionByKey(proactiveKey, APP_ID)!;
+    response = await click(h.push, proactiveRow, 'ok');
+    assertGrey(response, '已失效');
+    assert.equal(h.answers.length, 0);
+
+    const liveThread = h.thread('worker_deleted_pending');
+    const pending = h.sendThreadDecision('delete-thread-pending', liveThread);
+    h.store.deleteThread(liveThread);
+    assert.equal(h.store.getLarkCardDecision(pending.row.decisionId, APP_ID), null);
+  } finally { h.close(); }
+});
+
 test('summary titles lose inline emphasis, informational sections are not 待决, CLI strips callbacks, resolved card keeps multiline summary', () => {
   const body = [
     '## 结论',
@@ -496,6 +631,11 @@ test('summary titles lose inline emphasis, informational sections are not 待决
   const option = blocks.find(block => block.section === '可选方案' && block.level === 'action');
   assert.ok(option, 'option section remains 待决');
 
+  const falsePositives = splitSummaryBlocks('筛选 30 分钟\n回复 3 天内\n精选 10 条', true);
+  assert.equal(falsePositives[0]?.level, 'info', 'time/filter/count phrases are not option replies');
+  const realChoice = splitSummaryBlocks('请回复方案 1', true);
+  assert.equal(realChoice[0]?.level, 'action', '回复方案 1 remains a real choice instruction');
+
   const openUrl = 'https://calli.example/#/thread/worker_1';
   const card = buildDecisionBriefCard({
     title: '调查决策', body, openUrl, nowMs: NOW,
@@ -517,4 +657,17 @@ test('summary titles lose inline emphasis, informational sections are not 待决
   assert.ok(resolved.json.includes('第二行：保留摘要。'));
   assert.ok(resolved.json.includes('✓ 已允许 · 直接修复'));
   assert.ok(resolved.json.includes('已开始运行'));
+  const summaryElement = ((resolved.raw.body as any).elements as any[])
+    .find(el => el.tag === 'markdown' && String(el.content).includes('第一行'));
+  const summaryLines = String(summaryElement.content).split('\n');
+  assert.equal(summaryLines.length, 2);
+  assert.ok(summaryLines.every(line => line.startsWith("<font color='grey'>") && line.endsWith('</font>')));
+
+  const privacy = buildAgentDoneCard({
+    threadTitle: '待决策', agent: 'claude', durationMs: 1000, time: '10:00', nowMs: NOW,
+    answer: 'secret body', openUrl, privacyMode: true, canReply: true,
+    needsDecision: true, decision: { id: 'decision_privacy_1' },
+  });
+  assert.ok(privacy.json.includes('有待你决定的事项，请打开会话或点击下方确认'));
+  assert.ok(!privacy.json.includes('任务已完成'));
 });

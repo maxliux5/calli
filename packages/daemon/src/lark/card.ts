@@ -1266,6 +1266,8 @@ export function buildResolvedCard(opts: {
   subtitle?: string;
   /** One light line under the decision result, for example 已开始运行 / 已排队等待运行. */
   statusNote?: string;
+  /** Neutral mark for terminal states that are neither an approval nor a cancellation. */
+  mark?: '✓' | '—';
 }): BuiltCard {
   const title = opts.threadTitle || 'Calli';
   const card = new CardBuilder(title, 'grey', `${opts.outcome} · ${title}`)
@@ -1276,9 +1278,13 @@ export function buildResolvedCard(opts: {
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   if (summary) {
-    card.markdown(`<font color='grey'>${escapeMarkdown(clipRunes(summary, 400))}</font>`);
+    // Feishu lark_md does not reliably carry one <font> span across newlines.
+    const lines = clipRunes(summary, 400).split('\n').map((line) => line
+      ? `<font color='grey'>${escapeMarkdown(line)}</font>`
+      : '');
+    card.markdown(lines.join('\n'));
   }
-  card.markdown(`**✓ ${escapeMarkdown(redactSensitive(opts.outcome))}**`);
+  card.markdown(`**${opts.mark ?? '✓'} ${escapeMarkdown(redactSensitive(opts.outcome))}**`);
   const meta = [
     opts.statusNote ? escapeMarkdown(redactSensitive(opts.statusNote)) : '',
     opts.openUrl ? `[打开会话](${linkAddress(opts.openUrl)})` : '',
@@ -1360,13 +1366,15 @@ export function buildAgentDoneCard(opts: {
     clipped = [...clean].length > limit;
     body = clipRunes(clean, limit);
     if (opts.privacyMode) {
-      card.note('任务已完成。已开启隐私模式，正文请在 Calli 中查看。');
+      card.note(opts.needsDecision
+        ? '有待你决定的事项，请打开会话或点击下方确认。已开启隐私模式，正文不外发。'
+        : '任务已完成。已开启隐私模式，正文请在 Calli 中查看。');
     } else if (body) {
       const { lead, rest } = splitLeadAndRest(body, AGENT_DONE_LEAD);
       card.markdown(cardMarkdown(lead));
       if (rest) card.panel('展开全文', false, cardMarkdown(rest));
     } else {
-      card.note('任务已完成（无文字回答）。');
+      card.note(opts.needsDecision ? '有待你决定的事项，请打开会话查看。' : '任务已完成（无文字回答）。');
     }
     card.meta(
       when,
@@ -1624,7 +1632,7 @@ function summaryLevel(text: string): DigestLevel {
 const DECISION_SECTION_RE = /待决|待确认|待拍板|待选择|待验收|需要你(?:定|决定|确认|选择|拍板|批准|处理)|请(?:选择|确认|拍板|批准|决定)|可选方案|方案选择|决策|拍板|选项|如何选择|是否执行/;
 const EVIDENCE_SECTION_RE = /证据|出处|依据|背景|分析|摘要|现状|说明|缺口|时间线|事实|归因/;
 const RESULT_SECTION_RE = /结论|核验|核查|结果|进展|完成/;
-const EXPLICIT_DECISION_RE = /待你(?:决定|确认|选择|拍板|批准)|请(?:你|您)?(?:选择|确认|拍板|批准|决定)|需要你(?:决定|确认|选择|拍板|批准)|是否(?:继续|执行|合并|采用|同意)|回复\s*\d+|选\s*\d+/;
+const EXPLICIT_DECISION_RE = /待你(?:决定|确认|选择|拍板|批准)|请(?:你|您)?(?:选择|确认|拍板|批准|决定)|需要你(?:决定|确认|选择|拍板|批准)|是否(?:继续|执行|合并|采用|同意)|回复\s*(?:方案|选项)?\s*[1-9]\d?(?!\s*(?:\d|[天时分秒条次个周月年%项]))|(?<![筛精])选\s*(?:择|项)?\s*[1-9]\d?(?!\s*(?:\d|[天时分秒条次个周月年%项]))/;
 
 function cleanSummaryTitle(line: string): string {
   return line

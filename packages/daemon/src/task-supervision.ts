@@ -907,20 +907,22 @@ export class TaskSupervision {
     }).join('\n');
 
     const routerId = this.personal.router.status().threadId;
-    const threadIds = [...new Set(batch.map(item => item.threadId).filter((id): id is string => Boolean(id)))];
+    // `needs_user` rows are fallback reminders for live native approval/question/plan requests.
+    // Sending a new turn there cannot resolve the pending request and would be blocked, so only
+    // review items that can advance through the thread receive a generic cd action.
+    const actionable = batch.filter(item => item.kind === 'review');
+    const threadIds = [...new Set(actionable.map(item => item.threadId).filter((id): id is string => Boolean(id)))];
     const targetThreadId = threadIds.length === 1 ? threadIds[0] : null;
-    const recommendation = batch.length === 1
-      ? batch[0].recommendation
-      : batch.map(item => item.recommendation).filter((text): text is string => Boolean(text)).join('；');
-    const decision: SuperagentBatchDecision = {
+    const recommendation = actionable
+      .map(item => item.recommendation)
+      .filter((text): text is string => Boolean(text))
+      .join('；');
+    const decision: SuperagentBatchDecision | undefined = actionable.length ? {
       threadId: targetThreadId,
       routerId,
       recommendation,
-      kind: batch.length === 1 ? batch[0].kind : 'batch',
-      instruction: batch.length === 1
-        ? `针对「${batch[0].title}」，我已确认，请按建议继续推进。${recommendation ? `建议：${recommendation}` : batch[0].detail}`
-        : `我已确认这份待决汇总（${batch.length} 项），请按其中各项建议继续推进。${recommendation ? `建议：${recommendation}` : ''}`,
-    };
+      kind: actionable.length === 1 ? 'review' : 'batch',
+    } : undefined;
     const record = this.push?.sendSuperagentBatch(key, title, body, routerId, decision) ?? null;
     if (record) {
       const notified = this.notifiedKeys();

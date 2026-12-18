@@ -1614,6 +1614,9 @@ export class Store {
     this.feishuTables();
     this.db.prepare('DELETE FROM feishu_pending WHERE thread_id = ?').run(id);
     this.db.prepare('DELETE FROM feishu_topics WHERE thread_id = ?').run(id);
+    // Only unclaimed thread actions disappear with the thread. Executing/terminal rows remain as
+    // crash and idempotency tombstones; proactive rows target a run id and are intentionally untouched.
+    this.db.prepare("DELETE FROM lark_card_decisions WHERE kind = 'thread' AND target_id = ? AND status = 'pending'").run(id);
     this.deleteLarkCommandSessions(id);
     // Never discard an uncertain send tombstone: it is the permanent guard against a blind retry.
     this.db.prepare("DELETE FROM lark_confirmed_replies WHERE thread_id = ? AND status IN ('pending', 'failed', 'cancelled')").run(id);
