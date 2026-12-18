@@ -156,7 +156,7 @@ function seedSupervisionScenario(dbPath, mainId, branchRunId, branchDoneId) {
   db.close();
 }
 
-test('topic main-chat supervision matches Persona UX: inline branch cards, unified answer capsule, faded loop bar, in-place approval, and desktop/mobile light/dark', async () => {
+test('direction A: direct answers, merged background process, compact capsule, live approval, and desktop/mobile themes', async () => {
   const postJson = async (path, body) => {
     const res = await api(daemon, path, { method: 'POST', body: JSON.stringify(body) });
     const data = await res.json();
@@ -208,6 +208,11 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   // Desktop 1440×900 (light & dark)
   const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await desktopCtx.newPage();
+  // Isolate the topic dock from the separate global queue; all supervision and decision
+  // endpoints remain real, so this still exercises the dock's live in-place approval.
+  await page.route('**/api/personal/pending', (route) => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify({ items: [] }),
+  }));
   await openUi(page, daemon);
   await page.goto(`${daemon.base}/#/thread/${encodeURIComponent(main.id)}`);
   await page.locator('.tsup-answer-box', { hasText: '主对话已代答 4 项' }).waitFor({ timeout: 10_000 });
@@ -236,22 +241,29 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   assert.match(await expandBtn.innerText(), /展开/);
   await page.locator('.tsup-watch-line', { hasText: '已验收分支「分支 · 历史归档」· 回归单测已核验' }).waitFor();
 
-  // 4. Silent background turn folded into ONE borderless routine line.
-  const silentPill = page.locator('.tsup-silent-wrap > .tsup-pill');
-  await silentPill.waitFor();
-  assert.match(await silentPill.innerText(), /回归测试运行正常/);
+  // 4. Completed silent background turn joins the quiet process disclosure.
+  const backgroundToggle = page.locator('.tsup-process-toggle', { hasText: '后台跟进' }).first();
+  await backgroundToggle.waitFor();
+  assert.equal(await backgroundToggle.getAttribute('aria-expanded'), 'false');
+  await backgroundToggle.click();
+  await page.locator('.tsup-process-result', { hasText: '回归测试运行正常，无新增阻塞' }).waitFor();
+  await page.locator('.tsup-process-timeline .work-toggle').first().waitFor();
+  await backgroundToggle.click();
+  assert.equal(await backgroundToggle.getAttribute('aria-expanded'), 'false');
 
-  // 5. Persona Screenshot 1 dock: faded loop wakeup bar above clean 3 status pills.
+  // 5. The watch goal is one icon segment inside the single status capsule.
   const dock = page.locator('.tsup-dock');
   await dock.waitFor();
-  await dock.locator('.tsup-dock-watch-bar', { hasText: /循环唤醒.*每小时定时查看 PR 问题/ }).waitFor();
+  await dock.locator('.tsup-dock-watch-bar.is-icon').waitFor();
+  assert.equal(await dock.locator('.tsup-dock-watch-row').count(), 0);
+  assert.equal(await dock.locator('.tsup-dock-watch-text').count(), 0);
   await dock.locator('.tsup-dock-pill', { hasText: '要你处理 1' }).waitFor();
   await dock.locator('.tsup-dock-pill', { hasText: '进行中 1' }).waitFor();
   await dock.locator('.tsup-dock-pill', { hasText: '已完成 1' }).waitFor();
 
   // 6. Desktop '+' menu exposes "督办" (invoke-only: pre-fills supervision prompt & focuses composer).
   await page.locator('.composer-add').click();
-  const desktopSupItem = page.locator('.command-menu button[role="option"]', { hasText: '督办' });
+  const desktopSupItem = page.locator('.command-menu button[role="option"]', { hasText: /^督办\s*派发子分支/ });
   await desktopSupItem.waitFor({ timeout: 5_000 });
   await desktopSupItem.click();
   const desktopDraft = await page.locator('.composer-box textarea').inputValue();
@@ -260,7 +272,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
 
   // Also works via '/' slash command search on desktop (replaces '/督办' cleanly without leaving the slash query).
   await page.locator('.composer-box textarea').fill('/督办');
-  const slashSupItem = page.locator('.command-menu button[role="option"]', { hasText: '督办' });
+  const slashSupItem = page.locator('.command-menu button[role="option"]', { hasText: /^督办\s*派发子分支/ });
   await slashSupItem.waitFor({ timeout: 5_000 });
   await slashSupItem.click();
   const slashDraft = await page.locator('.composer-box textarea').inputValue();
@@ -272,7 +284,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   assert.equal(deskOverflow, false, 'desktop must not overflow horizontally');
 
   // Capture desktop light screenshot (with unified answer capsule expanded).
-  await page.screenshot({ path: join(shotsDir, 'desktop-light.png') });
+  await page.screenshot({ path: join(shotsDir, 'compact-flow-desktop-light.png') });
 
   // Collapse answer capsule, switch to dark, open Needs-You popover, verify REAL live in-place approval card!
   await page.locator('.tsup-answer-toggle', { hasText: '主对话已代答 4 项' }).click();
@@ -290,7 +302,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await page.locator('.trace-line', { hasText: '主对话代批' }).waitFor({ timeout: 10_000 });
   assert.equal(await page.locator('.tsup-dock').count(), 0, 'child branch must not render family supervision dock');
   await page.locator('.composer-add').click();
-  assert.equal(await page.locator('.command-menu button[role="option"]', { hasText: '督办' }).count(), 0, 'child branch must not offer supervise action');
+  assert.equal(await page.locator('.command-menu button[role="option"]', { hasText: /^督办\s*派发子分支/ }).count(), 0, 'child branch must not offer supervise action');
   await page.keyboard.press('Escape');
   await page.locator('.topbar-more').click();
   await page.getByRole('menuitem', { name: '移出主对话督办', exact: true }).waitFor();
@@ -300,7 +312,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await page.goto(`${daemon.base}/#/thread/${encodeURIComponent(manualFork.id)}`);
   await page.locator('.topbar-title', { hasText: '手动平行探索' }).waitFor({ timeout: 10_000 });
   await page.locator('.composer-add').click();
-  await page.locator('.command-menu button[role="option"]', { hasText: '督办' }).waitFor();
+  await page.locator('.command-menu button[role="option"]', { hasText: /^督办\s*派发子分支/ }).waitFor();
   await page.keyboard.press('Escape');
   await page.locator('.topbar-more').click();
   await page.getByRole('menuitem', { name: '纳入主对话督办', exact: true }).waitFor();
@@ -311,6 +323,9 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   // Mobile 390×844 (light & dark) + real IN-PLACE approval resolution + stop watch via faded bar!
   const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const mpage = await mobileCtx.newPage();
+  await mpage.route('**/api/personal/pending', (route) => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify({ items: [] }),
+  }));
   await openUi(mpage, daemon);
   await mpage.goto(`${daemon.base}/#/thread/${encodeURIComponent(main.id)}`);
   await mpage.locator('.tsup-answer-box', { hasText: '主对话已代答 4 项' }).waitFor({ timeout: 10_000 });
@@ -320,7 +335,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   assert.equal(mobOverflow, false, 'mobile must not overflow horizontally');
   const smallSupTargets = await mpage.evaluate(() => {
     const out = [];
-    for (const el of document.querySelectorAll('.tsup-dock button, .tsup-row button, .tsup-silent-wrap button')) {
+    for (const el of document.querySelectorAll('.tsup-dock button, .tsup-row button, .tsup-process-toggle, .tsup-process-timeline button')) {
       const r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
       if (r.height < 32 || r.width < 32) out.push(`${el.className}: ${Math.round(r.width)}x${Math.round(r.height)}`);
@@ -328,11 +343,11 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
     return out;
   });
   assert.deepEqual(smallSupTargets, [], `supervision mobile controls below 32px: ${smallSupTargets.join(', ')}`);
-  await mpage.screenshot({ path: join(shotsDir, 'mobile-light.png') });
+  await mpage.screenshot({ path: join(shotsDir, 'compact-flow-mobile-light.png') });
 
   await mpage.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
   await mpage.waitForTimeout(200);
-  await mpage.screenshot({ path: join(shotsDir, 'mobile-dark.png') });
+  await mpage.screenshot({ path: join(shotsDir, 'compact-flow-mobile-dark.png') });
 
   // Resolve branchQ's REAL live approval IN PLACE right inside the Needs-You popover!
   await mpage.locator('.tsup-dock-pill', { hasText: '要你处理 1' }).click();
@@ -344,9 +359,9 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   const afterApprove = await (await api(daemon, `/api/threads/${main.id}/supervision`)).json();
   assert.equal(afterApprove.threads.find((item) => item.id === branchQ.id)?.pending?.length, 0, 'in-place approval must resolve on daemon');
 
-  // Close Needs-You popover and stop supervision watch directly from the faded loop bar.
+  // Close Needs-You popover and stop supervision watch from the compact icon segment.
   await mpage.keyboard.press('Escape');
-  await mpage.locator('.tsup-dock-watch-bar').click();
+  await mpage.locator('.tsup-dock-watch-bar.is-icon').click();
   await mpage.locator('.tsup-watch-stop').click();
   await mpage.waitForFunction(() => !document.querySelector('.tsup-dock-watch-bar'), { timeout: 5_000 });
   const afterStop = await (await api(daemon, `/api/threads/${main.id}/supervision`)).json();
@@ -354,7 +369,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
 
   // Mobile '+' menu exposes "督办" and pre-fills composer cleanly on both branched and fresh threads.
   await mpage.locator('.composer-add').click();
-  const mobileSupItem = mpage.locator('.composer-add-menu button[role="menuitem"]', { hasText: '督办' });
+  const mobileSupItem = mpage.locator('.composer-add-menu button[role="menuitem"]', { hasText: /^督办\s*派发子分支/ });
   await mobileSupItem.waitFor({ timeout: 5_000 });
   await mpage.waitForTimeout(200);
   await mpage.screenshot({ path: join(shotsDir, 'mobile-plus-menu.png') });
@@ -367,14 +382,14 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await mpage.goto(`${daemon.base}/#/thread/${encodeURIComponent(fresh.id)}`);
   await mpage.locator('.composer-add').waitFor({ timeout: 10_000 });
   await mpage.locator('.composer-add').click();
-  await mpage.locator('.composer-add-menu button[role="menuitem"]', { hasText: '督办' }).click();
+  await mpage.locator('.composer-add-menu button[role="menuitem"]', { hasText: /^督办\s*派发子分支/ }).click();
   const freshDraft = await mpage.locator('.composer-box textarea').inputValue();
   assert.match(freshDraft, /帮我督办这件事.*拆出子分支执行并盯完/);
 
   await mobileCtx.close();
 });
 
-test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist Blue dock work in light theme', async () => {
+test('full-width report, single-turn process disclosure, table containment, and compact dock in light and dark themes', async () => {
   const postJson = async (path, body) => {
     const res = await api(daemon, path, { method: 'POST', body: JSON.stringify(body) });
     assert.equal(res.status, 201, `POST ${path} failed: ${res.status}`);
@@ -431,6 +446,33 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
     displayText: '定时巡检 · 检查接力分支',
     channel: { kind: 'supervise', count: 1, mode: 'loop', label: '定时巡检 · 检查接力分支' },
   }, '2026-12-07T02:52:00.000Z');
+  append('p-t2', 'tool.start', { id: 'patrol-tool', kind: 'execute', title: 'calli related', status: 'completed' }, '2026-12-07T02:52:00.200Z');
+  append('p-t2', 'tool.end', { id: 'patrol-tool', kind: 'execute', title: 'calli related', status: 'completed', output: '{}' }, '2026-12-07T02:52:01.000Z');
+  append('p-t2', 'supervision.action', {
+    action: 'say',
+    targetId: branchWait.id,
+    targetTitle: '替换多图缩略条与画廊灯箱',
+    interrupted: false,
+    text: [
+      '请继续核对四列报告在手机上的横向滚动，确认页面本身不溢出。',
+      '先检查正文宽度、表格外层滚动容器和底部胶囊，再补做桌面 780px 与 960px 两档测量。',
+      '完成后保留真实截图、scrollWidth/clientWidth 数据和最终测试结果；不要修改与本次督办降噪无关的样式。',
+      '如果发现正文被截断或页面被表格撑宽，直接修复并重新验证亮色、深色和触控目标。',
+    ].join('\n'),
+    at: '2026-12-07T02:52:01.200Z',
+  }, '2026-12-07T02:52:01.200Z');
+  append('p-t2', 'supervision.action', {
+    action: 'answer',
+    targetId: branchWait.id,
+    targetTitle: '替换多图缩略条与画廊灯箱',
+    requestId: 'patrol-answer-1',
+    requestKind: 'question',
+    question: '表格采用哪种滚动方式？',
+    picked: '保留表内滚动',
+    allowed: true,
+    reason: '避免撑破会话页面',
+    at: '2026-12-07T02:52:01.400Z',
+  }, '2026-12-07T02:52:01.400Z');
   append('p-t2', 'message.delta', {
     text: [
       '### 巡检结论',
@@ -456,12 +498,15 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
   for (const mobile of [false, true]) {
     const name = mobile ? 'phone' : 'desktop';
     const ctx = await browser.newContext({
-      viewport: mobile ? { width: 390, height: 844 } : { width: 1400, height: 900 },
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
       isMobile: mobile,
       hasTouch: mobile,
       colorScheme: 'light',
     });
     const page = await ctx.newPage();
+    await page.route('**/api/personal/pending', (route) => route.fulfill({
+      status: 200, contentType: 'application/json', body: JSON.stringify({ items: [] }),
+    }));
     try {
       await openUi(page, daemon);
       await page.goto(`${daemon.base}/#/thread/${encodeURIComponent(main.id)}`);
@@ -474,47 +519,61 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
       await card.locator('.tsup-dispatch-detail-btn', { hasText: '详情' }).waitFor();
       await card.locator('.tsup-dispatch-reason.is-warn', { hasText: '等待你的确认或授权' }).waitFor();
 
-      // Patrol anomaly card renders with @督办巡检 tag, category chip and a real 4-column report.
-      const patrol = page.getByTestId('supervision-patrol-card');
-      await patrol.waitFor({ timeout: 10_000 });
-      await patrol.locator('.tsup-patrol-tag', { hasText: '@督办巡检' }).waitFor();
-      await patrol.locator('.tsup-patrol-chip', { hasText: '巡检发现异常' }).waitFor();
-      const patrolBody = patrol.locator('.tsup-patrol-body');
-      const toggle = patrol.locator('.tsup-patrol-toggle');
-      const table = patrol.locator('.markdown table').first();
-      const heading = patrol.locator('.markdown h3').first();
+      // The report is an ordinary full-width answer, with one quiet source line and no clamp.
+      const answer = page.locator('.row.assistant.tsup-supervision-answer', { hasText: '巡检结论' });
+      await answer.waitFor({ timeout: 10_000 });
+      const source = page.getByTestId('supervision-source-line');
+      await source.locator('.tsup-source-text', { hasText: '巡检发现异常' }).waitFor();
+      assert.equal(await page.getByTestId('supervision-patrol-card').count(), 0);
+      assert.equal(await answer.locator('.tsup-patrol-body.clamped').count(), 0);
+      assert.equal(await page.locator('.channel-note').count(), 0, 'source line replaces the repeated wake channel note');
+      const table = answer.locator('.markdown table').first();
+      const heading = answer.locator('.markdown h3').first();
       await table.waitFor({ state: 'attached' });
-      assert.equal(await table.locator('thead th').count(), 4, 'patrol report table must have 4 columns');
+      assert.equal(await table.locator('thead th').count(), 4, 'report table must have 4 columns');
+      assert.equal(await heading.isVisible(), true, 'report heading is visible without expanding a card');
+
+      // Completed work, the steering instruction and auto-answer share one process disclosure.
+      const processToggle = page.locator('.tsup-process-toggle', { hasText: '推进 1' });
+      await processToggle.waitFor();
+      assert.match(await processToggle.innerText(), /代答 1/);
+      assert.equal(await processToggle.getAttribute('aria-expanded'), 'false');
+      await processToggle.click();
+      const processTimeline = page.locator('.tsup-process-timeline');
+      await processTimeline.locator('.tsup-say-head', { hasText: '@替换多图缩略条与画廊灯箱' }).waitFor();
+      await processTimeline.locator('.tsup-answer-box', { hasText: '主对话代答：保留表内滚动' }).waitFor();
+      await processTimeline.locator('.work-toggle').first().waitFor();
+      const instructionExpand = processTimeline.locator('.tsup-expand-btn').first();
+      await instructionExpand.click();
+      await processTimeline.locator('.tsup-copy-btn', { hasText: '复制' }).waitFor();
+      await instructionExpand.click();
+      await processToggle.click();
+      await processTimeline.waitFor({ state: 'detached' });
 
       const normalTypography = await page.locator('.row.assistant .markdown').evaluateAll((nodes) => {
-        const el = nodes.find((node) => !node.closest('.tsup-patrol-card'));
+        const el = nodes.find((node) => !node.closest('.tsup-supervision-answer'));
         if (!el) return null;
         const style = getComputedStyle(el);
         return { fontSize: style.fontSize, lineHeight: style.lineHeight };
       });
       assert.ok(normalTypography, 'an ordinary assistant answer should provide the typography baseline');
 
-      const measure = () => patrol.evaluate((el) => {
-        const body = el.querySelector('.tsup-patrol-body');
-        const tableEl = el.querySelector('.tsup-patrol-body table');
-        const scrollEl = el.querySelector('.tsup-patrol-body .md-table-wrap') || tableEl;
+      const measure = () => answer.evaluate((el) => {
+        const body = el.querySelector('.markdown');
+        const tableEl = el.querySelector('.markdown table');
+        const scrollEl = el.querySelector('.markdown .md-table-wrap') || tableEl;
         const thread = el.closest('.thread');
-        const cardStyle = getComputedStyle(el);
         const bodyStyle = getComputedStyle(body);
         const tableStyle = getComputedStyle(scrollEl);
-        const cardRect = el.getBoundingClientRect();
-        const tableRect = scrollEl.getBoundingClientRect();
+        const answerRect = el.getBoundingClientRect();
         return {
-          cardWidth: cardRect.width,
-          cardClientWidth: el.clientWidth,
-          cardScrollWidth: el.scrollWidth,
+          answerWidth: answerRect.width,
+          answerClientWidth: el.clientWidth,
+          answerScrollWidth: el.scrollWidth,
           threadWidth: thread.getBoundingClientRect().width,
           bodyHeight: body.getBoundingClientRect().height,
           fontSize: bodyStyle.fontSize,
           lineHeight: bodyStyle.lineHeight,
-          paddingLeft: parseFloat(cardStyle.paddingLeft),
-          tableLeft: tableRect.left - cardRect.left,
-          tableRight: cardRect.right - tableRect.right,
           tableClientWidth: scrollEl.clientWidth,
           tableScrollWidth: scrollEl.scrollWidth,
           tableOverflowX: tableStyle.overflowX,
@@ -522,46 +581,28 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
         };
       });
 
-      // Collapsed by default: full conversation-column width and ordinary assistant body type.
-      assert.match(await patrolBody.getAttribute('class'), /\bclamped\b/);
-      assert.equal(await heading.isVisible(), false, 'collapsed preview keeps the first paragraph, not the heading');
-      assert.equal(await table.isVisible(), false, 'collapsed preview hides the table instead of cutting through it');
-      await patrol.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      await answer.scrollIntoViewIfNeeded();
       await page.waitForTimeout(120);
-      const collapsed = await measure();
-      assert.ok(Math.abs(collapsed.cardWidth - collapsed.threadWidth) <= 1,
-        `card ${collapsed.cardWidth} should fill thread ${collapsed.threadWidth}`);
-      assert.ok(collapsed.cardWidth > (mobile ? 300 : 700), `unexpected narrow card: ${collapsed.cardWidth}`);
-      assert.equal(collapsed.fontSize, normalTypography.fontSize, 'patrol body must use ordinary answer font size');
-      assert.equal(collapsed.lineHeight, normalTypography.lineHeight, 'patrol body must use ordinary answer line height');
-      assert.equal(collapsed.pageOverflow, false, 'collapsed patrol must not overflow the page');
-      assert.ok(collapsed.cardScrollWidth <= collapsed.cardClientWidth + 1, 'collapsed content must not leak out of the card');
-      await page.screenshot({ path: join(outDir, `patrol-${name}-collapsed-light.png`) });
-      await patrol.screenshot({ path: join(outDir, `patrol-${name}-collapsed-card-light.png`) });
+      const direct = await measure();
+      assert.ok(Math.abs(direct.answerWidth - direct.threadWidth) <= 1,
+        `answer ${direct.answerWidth} should fill thread ${direct.threadWidth}`);
+      assert.ok(direct.answerWidth > (mobile ? 300 : 700), `unexpected narrow answer: ${direct.answerWidth}`);
+      assert.equal(direct.fontSize, normalTypography.fontSize, 'supervision answer uses ordinary body type');
+      assert.equal(direct.lineHeight, normalTypography.lineHeight, 'supervision answer uses ordinary line height');
+      assert.equal(direct.pageOverflow, false, 'direct answer must not overflow the page');
+      assert.ok(direct.answerScrollWidth <= direct.answerClientWidth + 1, 'wide content must stay inside the answer frame');
+      await page.screenshot({ path: join(outDir, `supervision-${name}-light.png`) });
+      await answer.screenshot({ path: join(outDir, `supervision-${name}-answer-light.png`) });
 
-      // Expanded: the table stays inside the card and scrolls internally if the phone is too narrow.
-      await toggle.click();
-      await page.waitForFunction(() => !document.querySelector('.tsup-patrol-body.clamped'));
-      await patrol.evaluate((el) => el.scrollIntoView({ block: 'center' }));
-      await page.waitForTimeout(120);
-      const expanded = await measure();
-      assert.match(await toggle.innerText(), /收起/);
-      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
-      assert.equal(await heading.isVisible(), true, 'expanded report shows its heading');
-      assert.ok(expanded.bodyHeight > collapsed.bodyHeight + 8, 'expanded report should be taller than the clamp');
-      assert.ok(Math.abs(expanded.cardWidth - collapsed.cardWidth) <= 1, 'expanding must not change card width');
-      assert.ok(expanded.tableLeft >= expanded.paddingLeft - 1, 'table starts inside card padding');
-      assert.ok(expanded.tableRight >= expanded.paddingLeft - 1, 'table ends inside card padding');
-      assert.equal(expanded.pageOverflow, false, 'expanded table must not overflow the page');
-      assert.ok(expanded.cardScrollWidth <= expanded.cardClientWidth + 1, 'expanded table must not leak out of the card');
-      assert.equal(expanded.tableOverflowX, 'auto');
+      // The four-column table uses the ordinary answer frame and scrolls internally on phones.
+      assert.equal(direct.tableOverflowX, 'auto');
       if (!mobile) {
-        assert.ok(expanded.tableScrollWidth <= expanded.tableClientWidth + 1,
-          `desktop 4-column table should fit without inner scrolling: ${expanded.tableScrollWidth}/${expanded.tableClientWidth}`);
+        assert.ok(direct.tableScrollWidth <= direct.tableClientWidth + 1,
+          `desktop 4-column table should fit without inner scrolling: ${direct.tableScrollWidth}/${direct.tableClientWidth}`);
       } else {
-        assert.ok(expanded.tableScrollWidth > expanded.tableClientWidth + 1,
-          `phone 4-column table should keep its minimum width and scroll internally: ${expanded.tableScrollWidth}/${expanded.tableClientWidth}`);
-        const tableFrame = patrol.locator('.md-table-wrap');
+        assert.ok(direct.tableScrollWidth > direct.tableClientWidth + 1,
+          `phone 4-column table should keep its minimum width and scroll internally: ${direct.tableScrollWidth}/${direct.tableClientWidth}`);
+        const tableFrame = answer.locator('.md-table-wrap');
         const scrollLeft = await tableFrame.evaluate((el) => {
           el.scrollLeft = 80;
           return el.scrollLeft;
@@ -574,15 +615,13 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
           return cell.left >= frame.left - 1 && cell.right <= frame.right + 1;
         });
         assert.equal(fourthVisible, true, 'scrolling the phone table right must reveal the fourth column');
-        await patrol.screenshot({ path: join(outDir, 'patrol-phone-table-right-light.png') });
+        await page.screenshot({ path: join(outDir, 'supervision-phone-table-right-light.png') });
         await tableFrame.evaluate((el) => { el.scrollLeft = 0; });
       }
-      const stableHeight = await patrolBody.evaluate((el) => new Promise((resolve) => {
+      const stableHeight = await answer.locator('.markdown').evaluate((el) => new Promise((resolve) => {
         requestAnimationFrame(() => requestAnimationFrame(() => resolve(el.getBoundingClientRect().height)));
       }));
-      assert.ok(Math.abs(stableHeight - expanded.bodyHeight) <= 1, 'expanded card height should be stable');
-      await page.screenshot({ path: join(outDir, `patrol-${name}-expanded-light.png`) });
-      await patrol.screenshot({ path: join(outDir, `patrol-${name}-expanded-card-light.png`) });
+      assert.ok(Math.abs(stableHeight - direct.bodyHeight) <= 1, 'answer height should be stable');
 
       if (!mobile) {
         // Exercise both ends of the desktop reading measure without depending on sidebar breakpoints.
@@ -594,49 +633,55 @@ test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist
             return thread && Math.abs(thread.getBoundingClientRect().width - w) <= 2;
           }, width, { timeout: 5000 });
           const fit = await measure();
-          assert.ok(Math.abs(fit.cardWidth - fit.threadWidth) <= 1, `${width}px: card fills the column`);
+          assert.ok(Math.abs(fit.answerWidth - fit.threadWidth) <= 1, `${width}px: answer fills the column`);
           assert.ok(fit.tableScrollWidth <= fit.tableClientWidth + 1,
             `${width}px column should show the 4-column table without inner scrolling: ${fit.tableScrollWidth}/${fit.tableClientWidth}`);
           assert.equal(fit.pageOverflow, false, `${width}px: no page overflow`);
         }
         await main.evaluate((el) => el.style.removeProperty('--content-w'));
-        await page.waitForFunction(() => {
-          const card = document.querySelector('.tsup-patrol-card');
-          return card && card.getBoundingClientRect().width > 850;
-        }, null, { timeout: 5000 });
         await page.waitForTimeout(150);
       }
 
-      // The pending request is either in the dock or, on trees with the global queue, the bar above the composer.
-      await page.waitForFunction(() => Boolean(
-        document.querySelector('.pdecision-bar')
-        || document.querySelector('.tsup-dock-pill.is-needs.attention'),
-      ));
+      // The isolated queue leaves the topic Needs-You segment visible and live.
+      await page.waitForFunction(() => Boolean(document.querySelector('.tsup-dock-pill.is-needs.attention')));
       const geom = await page.evaluate(() => ({
         bg: getComputedStyle(document.body).backgroundColor,
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
       }));
       assert.equal(geom.bg, 'rgb(255, 255, 255)');
       assert.equal(geom.overflow, false);
-      await page.screenshot({ path: join(outDir, `supervision-${name}-light.png`) });
+      const dock = page.locator('.tsup-dock');
+      await dock.locator('.tsup-dock-watch-bar.is-icon').waitFor();
+      assert.equal(await dock.locator('.tsup-dock-watch-row').count(), 0);
+      const dockGeom = await dock.locator('.tsup-dock-capsule').evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          height: rect.height,
+          clientWidth: el.clientWidth,
+          scrollWidth: el.scrollWidth,
+          wrap: getComputedStyle(el).flexWrap,
+          dockBottom: el.closest('.tsup-dock').getBoundingClientRect().bottom,
+          composerTop: document.querySelector('.composer-box')?.getBoundingClientRect().top ?? Number.POSITIVE_INFINITY,
+        };
+      });
+      assert.equal(dockGeom.wrap, 'nowrap');
+      assert.ok(dockGeom.height <= 44, `dock should stay one compact line: ${dockGeom.height}px`);
+      assert.ok(dockGeom.dockBottom <= dockGeom.composerTop + 1, 'dock must remain above the composer without covering it');
+      assert.ok(dockGeom.scrollWidth <= dockGeom.clientWidth + 1,
+        `dock segments must not overflow: ${dockGeom.scrollWidth}/${dockGeom.clientWidth}`);
+      await answer.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      await page.waitForTimeout(120);
+      await page.screenshot({ path: join(outDir, `${name}-light.png`) });
 
-      // Dark expanded and collapsed states use the same geometry.
+      // Dark theme keeps the same full-width report and single-row capsule.
       await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
       await page.waitForTimeout(160);
-      await patrol.evaluate((el) => el.scrollIntoView({ block: 'center' }));
-      await page.screenshot({ path: join(outDir, `patrol-${name}-expanded-dark.png`) });
-      await patrol.screenshot({ path: join(outDir, `patrol-${name}-expanded-card-dark.png`) });
-      await toggle.click();
-      await page.waitForFunction(() => document.querySelector('.tsup-patrol-body.clamped'));
-      await patrol.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      const dark = await measure();
+      assert.equal(dark.pageOverflow, false);
+      assert.ok(Math.abs(dark.answerWidth - direct.answerWidth) <= 1);
+      await answer.evaluate((el) => el.scrollIntoView({ block: 'center' }));
       await page.waitForTimeout(120);
-      assert.match(await toggle.innerText(), /展开/);
-      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-      const darkCollapsed = await measure();
-      assert.equal(darkCollapsed.pageOverflow, false);
-      assert.ok(Math.abs(darkCollapsed.cardWidth - collapsed.cardWidth) <= 1);
-      await page.screenshot({ path: join(outDir, `patrol-${name}-collapsed-dark.png`) });
-      await patrol.screenshot({ path: join(outDir, `patrol-${name}-collapsed-card-dark.png`) });
+      await page.screenshot({ path: join(outDir, `${name}-dark.png`) });
     } finally {
       await ctx.close();
     }

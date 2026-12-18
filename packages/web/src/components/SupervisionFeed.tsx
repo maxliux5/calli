@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import type { AgentInfo, Api, Thread, TopicPendingRequest, TopicSupervisionBranch } from '../api';
 import { t } from '../i18n';
 import { folderName } from '../paths';
@@ -10,11 +10,12 @@ import {
   topicFamilyBuckets,
   unseenDoneThreads,
   type PatrolTurnMeta,
+  type SupervisionActionCounts,
   type SupervisionAnswerEntry,
   type SupervisionBranchEntry,
 } from '../supervision';
 export { isPureWorkerBranch, topicFamilyBuckets };
-import { clockLabel, type SupervisionAction } from '../timeline';
+import { clockLabel, type Item, type SupervisionAction } from '../timeline';
 import { Popover } from './Popover';
 import { ThinResultCard } from './ThinResultCard';
 import {
@@ -28,6 +29,7 @@ import {
   IconFork,
   IconHand,
   IconHandover,
+  IconInfo,
   IconRefresh,
   IconStop,
 } from './icons';
@@ -414,29 +416,25 @@ export function SupervisionInstructionCard({
           <div className={`tsup-say-text${longText && !expanded ? ' clamped' : ''}`}>
             {data.text}
           </div>
-          {(longText || expanded) && (
-            <div className="tsup-say-actions">
-              {longText && (
-                <button
-                  type="button"
-                  className="tsup-expand-btn"
-                  aria-expanded={expanded}
-                  onClick={() => setExpanded((v) => !v)}
-                >
-                  <span>{expanded ? t('supervise.collapse') : t('supervise.expand')}</span>
-                  <span className={`tsup-down-chevron${expanded ? ' open' : ''}`} aria-hidden="true">
-                    <IconChevron size={11} />
-                  </span>
-                </button>
-              )}
-              {expanded && (
-                <button type="button" className="tsup-copy-btn" onClick={copyInstruction}>
-                  <IconCopy size={12} />
-                  <span>{copied ? t('supervise.copied') : t('supervise.copyText')}</span>
-                </button>
-              )}
-            </div>
-          )}
+          <div className="tsup-say-actions">
+            {longText && (
+              <button
+                type="button"
+                className="tsup-expand-btn"
+                aria-expanded={expanded}
+                onClick={() => setExpanded((v) => !v)}
+              >
+                <span>{expanded ? t('supervise.collapse') : t('supervise.expand')}</span>
+                <span className={`tsup-down-chevron${expanded ? ' open' : ''}`} aria-hidden="true">
+                  <IconChevron size={11} />
+                </span>
+              </button>
+            )}
+            <button type="button" className="tsup-copy-btn" onClick={copyInstruction}>
+              <IconCopy size={12} />
+              <span>{copied ? t('supervise.copied') : t('supervise.copyText')}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -511,100 +509,113 @@ export function SupervisionWatchLine({
   );
 }
 
-/**
- * LoopX-style borderless soft-grey inline patrol card wrapping non-silent
- * supervision wake replies with a semantic category chip and 2-line clamp + expand toggle.
- */
-export function SupervisionPatrolCard({
-  meta,
-  children,
-}: {
-  meta: PatrolTurnMeta;
-  children: ReactNode;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const headline =
-    meta.category === 'anomaly'
-      ? t('supervise.patrolAnomaly')
-      : meta.category === 'needs_you'
-        ? t('supervise.patrolNeedsYou')
-        : meta.category === 'summary'
-          ? t('supervise.patrolSummary')
-          : t('supervise.patrolUpdate');
+/** Lightweight provenance above a full-width supervision answer. */
+function SupervisionSourceLine({ meta, label }: { meta: PatrolTurnMeta; label: string }) {
   const time = meta.at ? clockLabel(meta.at) : '';
-
+  const text = meta.category === 'needs_you'
+    ? t('supervise.patrolNeedsYou')
+    : meta.category === 'anomaly'
+      ? t('supervise.patrolAnomaly')
+      : meta.category === 'summary'
+        ? t('supervise.patrolSummary')
+        : label || t('supervise.patrolUpdate');
   return (
-    <div className="row tsup-row">
-      <aside className={`tsup-patrol-card is-${meta.tone}`} data-testid="supervision-patrol-card">
-        <div className="tsup-patrol-head">
-          <span className="tsup-patrol-tag">{t('supervise.patrolTag')}</span>
-          <span className={`tsup-patrol-chip is-${meta.tone}`}>{headline}</span>
-          {time && <time className="tsup-patrol-time">{time}</time>}
-        </div>
-        <div className={`tsup-patrol-body${expanded ? '' : ' clamped'}`}>
-          {children}
-        </div>
-        <button
-          type="button"
-          className="tsup-patrol-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {expanded ? t('supervise.collapse') : t('supervise.expand')}
-        </button>
-      </aside>
+    <div className={`tsup-source-line is-${meta.tone}`} data-testid="supervision-source-line">
+      <span className="tsup-source-mark" aria-hidden="true">
+        {meta.category === 'needs_you' ? <IconHand size={12} />
+          : meta.category === 'anomaly' ? <IconInfo size={12} />
+            : meta.category === 'summary' ? <IconRefresh size={12} />
+              : <IconCheck size={12} />}
+      </span>
+      <span className="tsup-source-text">{text}</span>
+      {time && <time className="tsup-source-time">{time}</time>}
     </div>
   );
 }
 
-/**
- * Whole-turn fold for background supervision turns finished with `visibility: "silent"`.
- * Styled as LoopX's borderless quiet routine fold while preserving the
- * `.tsup-pill` class contract and 32px mobile tap height.
- */
-export function SilentSupervisionTurn({
-  summary,
-  mode,
-  at,
-  answerCount,
-  sayCount,
-  children,
-}: {
-  summary: string;
-  mode: 'watch' | 'loop';
+export interface SupervisionProcessRound {
+  key: string;
+  turnId: string;
+  label: string;
   at: string;
-  answerCount: number;
-  sayCount: number;
-  children: () => ReactNode;
+  summary: string;
+  items: Item[];
+}
+
+function processCountLabel(counts: SupervisionActionCounts): string {
+  const parts: string[] = [];
+  if (counts.say) parts.push(t('supervise.shortPushes', counts.say));
+  if (counts.answer) parts.push(t('supervise.shortAnswers', counts.answer));
+  if (counts.accept) parts.push(t('supervise.processAccepts', counts.accept));
+  if (counts.stop) parts.push(t('supervise.processStops', counts.stop));
+  return parts.join(' · ');
+}
+
+/** One quiet disclosure for a single turn or a run of consecutive background turns. */
+export function SupervisionTurnHeader({
+  turnId,
+  source,
+  sourceLabel,
+  rounds,
+  counts,
+  at,
+  renderItems,
+}: {
+  turnId: string;
+  source: PatrolTurnMeta | null;
+  sourceLabel: string;
+  rounds: SupervisionProcessRound[];
+  counts: SupervisionActionCounts;
+  at: string;
+  renderItems: (items: Item[]) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const time = clockLabel(at);
-  const counts: string[] = [];
-  if (answerCount > 0) counts.push(t('supervise.shortAnswers', answerCount));
-  if (sayCount > 0) counts.push(t('supervise.shortPushes', sayCount));
-  const prefix = mode === 'loop' ? t('supervise.silentLoop', time) : t('supervise.silentWatch', time);
+  const panelId = useId();
+  const hasProcess = rounds.length > 0;
+  if (!source && !hasProcess) return null;
+  const countText = processCountLabel(counts);
+  const multi = rounds.length > 1;
+  const processTitle = source
+    ? countText || t('supervise.processInline')
+    : [multi ? t('supervise.processRounds', rounds.length) : t('supervise.processBackground'), countText].filter(Boolean).join(' · ');
+  const time = !source && at ? clockLabel(at) : '';
 
   return (
-    <div className="row tsup-silent-wrap">
-      <button
-        type="button"
-        className="tsup-pill tsup-routine-toggle"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="tsup-routine-quote" aria-hidden="true">&gt;</span>
-        <span className="tsup-pill-text">
-          <span className="tsup-pill-title">{prefix}</span>
-          {' · '}
-          {summary}
-          {counts.length > 0 ? ` (${counts.join(' · ')})` : ''}
-        </span>
-        <span className="tsup-pill-chevron">
-          <IconChevron size={12} open={open} />
-        </span>
-      </button>
-      {open && <div className="tsup-silent-body">{children()}</div>}
-    </div>
+    <>
+      <div className="tsup-turn-head" data-turn={turnId}>
+        {source && <SupervisionSourceLine meta={source} label={sourceLabel} />}
+        {hasProcess && (
+          <button
+            type="button"
+            className={`tsup-process-toggle${source ? ' is-inline' : ''}`}
+            aria-expanded={open}
+            aria-controls={panelId}
+            aria-label={t('supervise.processAria')}
+            title={t('supervise.processAria')}
+            onClick={() => setOpen((value) => !value)}
+          >
+            <IconRefresh size={12} />
+            <span className="tsup-process-summary">{processTitle}</span>
+            {time && <time className="tsup-process-time">{time}</time>}
+            <span className="tsup-pill-chevron"><IconChevron size={12} open={open} /></span>
+          </button>
+        )}
+      </div>
+      {open && hasProcess && (
+        <div id={panelId} className="tsup-process-timeline" role="group" aria-label={t('supervise.processAria')}>
+          {rounds.map((round) => (
+            <section className="tsup-process-event" key={round.key} data-turn={round.turnId}>
+              <div className="tsup-process-event-head">
+                {round.at && <time>{clockLabel(round.at)}</time>}
+                <strong>{round.label}</strong>
+              </div>
+              {round.summary && <div className="tsup-process-result">{round.summary}</div>}
+              {renderItems(round.items)}
+            </section>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -954,11 +965,8 @@ function NeedsYouPopover({
 }
 
 /**
- * LoopX Mist Blue bottom dock directly above the composer:
- * - Optional faded 1-line recurring-loop / watch strip on top showing next time + goal text.
- * - Clean frameless pill strip below: Mist Blue "Needs you", soft grey "In progress" (with
- *   breathing green dot when running), optional green highlight on unseen newly-finished branches,
- *   and "Done". Derived synchronously from loaded threads (zero layout shift).
+ * Compact topic-status dock above the composer. Watch, pending decisions, running branches and
+ * newly finished branches share one capsule; full goal and decision details stay in popovers.
  */
 export function TopicSupervisionDock({
   api,
@@ -1011,58 +1019,56 @@ export function TopicSupervisionDock({
     onOpenThread(id);
   };
 
-  const watchBannerText = watch
-    ? (watch.mode === 'loop' && watch.nextAt
-        ? t('supervise.watchBannerLoop', clockLabel(watch.nextAt), watch.goal || t('supervise.loopDefaultGoal', watch.intervalMinutes ?? 30))
-        : t('supervise.watchBannerEvent', watch.goal || t('supervise.watchDefaultGoal')))
-    : null;
-
   const hasRunning = buckets.working.some((b) => b.status === 'running');
+
+  const watchControl = watch ? (
+    <Popover
+      label={t('supervise.watchPillLabel')}
+      placement="above"
+      align="start"
+      triggerClassName={`tsup-dock-watch-bar${buckets.total > 0 ? ' is-icon' : ' is-label'}`}
+      triggerLabel={t('supervise.watchIconLabel')}
+      triggerTitle={t('supervise.watchIconLabel')}
+      trigger={
+        <>
+          <IconRefresh size={14} />
+          {buckets.total === 0 && <span>{t('supervise.watchShort')}</span>}
+        </>
+      }
+    >
+      {(close) => (
+        <div className="tsup-pop">
+          <div className="tsup-watch-detail">
+            <div className="tsup-watch-goal">
+              {watch.goal || (watch.mode === 'loop' ? t('supervise.loopDefaultGoal', watch.intervalMinutes ?? 30) : t('supervise.watchDefaultGoal'))}
+            </div>
+            <div className="tsup-watch-meta">
+              {watch.mode === 'loop' && watch.nextAt
+                ? t('supervise.watchMetaLoop', clockLabel(watch.nextAt), watch.attempts, watch.maxAttempts)
+                : t('supervise.watchMetaEvent', watch.attempts, watch.maxAttempts)}
+            </div>
+            <button
+              type="button"
+              className="tsup-watch-stop"
+              disabled={stopping}
+              onClick={() => void stopWatch(close)}
+            >
+              {t('supervise.stopWatch')}
+            </button>
+          </div>
+        </div>
+      )}
+    </Popover>
+  ) : null;
 
   return (
     <div className="tsup-dock" role="region" aria-label={t('supervise.dockLabel')}>
-      {watch && watchBannerText && (
-        <div className="tsup-dock-watch-row">
-          <Popover
-            label={t('supervise.watchPillLabel')}
-            placement="above"
-            align="start"
-            triggerClassName="tsup-dock-watch-bar"
-            trigger={
-              <>
-                <IconRefresh size={12} />
-                <span className="tsup-dock-watch-text">{watchBannerText}</span>
-              </>
-            }
-          >
-            {(close) => (
-              <div className="tsup-pop">
-                <div className="tsup-watch-detail">
-                  <div className="tsup-watch-goal">
-                    {watch.goal || (watch.mode === 'loop' ? t('supervise.loopDefaultGoal', watch.intervalMinutes ?? 30) : t('supervise.watchDefaultGoal'))}
-                  </div>
-                  <div className="tsup-watch-meta">
-                    {watch.mode === 'loop' && watch.nextAt
-                      ? t('supervise.watchMetaLoop', clockLabel(watch.nextAt), watch.attempts, watch.maxAttempts)
-                      : t('supervise.watchMetaEvent', watch.attempts, watch.maxAttempts)}
-                  </div>
-                  <button
-                    type="button"
-                    className="tsup-watch-stop"
-                    disabled={stopping}
-                    onClick={() => void stopWatch(close)}
-                  >
-                    {t('supervise.stopWatch')}
-                  </button>
-                </div>
-              </div>
-            )}
-          </Popover>
-        </div>
-      )}
+      <div className="tsup-dock-pills tsup-dock-capsule">
+        {watchControl}
+        {watch && buckets.total > 0 && <span className="tsup-dock-sep" aria-hidden="true" />}
 
-      {buckets.total > 0 && (buckets.working.length > 0 || buckets.done.length > 0 || !suppressNeeds) && (
-        <div className="tsup-dock-pills">
+        {buckets.total > 0 && (buckets.working.length > 0 || buckets.done.length > 0 || !suppressNeeds) && (
+          <>
           {!suppressNeeds && <Popover
             label={t('supervise.bucketNeedsYou')}
             placement="above"
@@ -1145,8 +1151,9 @@ export function TopicSupervisionDock({
               />
             )}
           </Popover>
-        </div>
-      )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

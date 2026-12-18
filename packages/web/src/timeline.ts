@@ -409,19 +409,55 @@ export function turnChannel(raw: unknown): TurnChannel | null {
   };
 }
 
+// Daemon labels are parsed as protocol data, not authored interface copy.
+const labelPhrase = (...codes: number[]) => String.fromCodePoint(...codes);
+const SUP_LABEL_REVIEW_PASSED = labelPhrase(0x76f2, 0x5ba1, 0x901a, 0x8fc7);
+const SUP_LABEL_REVIEW_STOPPED = labelPhrase(0x76f2, 0x5ba1, 0x7194, 0x65ad);
+const SUP_LABEL_ACCEPT = labelPhrase(0x9a8c, 0x6536);
+const SUP_LABEL_CLOSING = labelPhrase(0x6536, 0x5c3e);
+const SUP_LABEL_LOOP = [labelPhrase(0x5faa, 0x73af, 0x5524, 0x9192), labelPhrase(0x5b9a, 0x65f6, 0x5de1, 0x68c0)];
+const SUP_LABEL_ACTIVE = labelPhrase(0x4e2a, 0x5206, 0x652f, 0x6709, 0x65b0, 0x52a8, 0x6001);
+const SUP_LABEL_PATROL = labelPhrase(0x5de1, 0x68c0);
+
+export type SupervisionWakeKind = 'review-passed' | 'review-stopped' | 'closing' | 'accepted' | 'loop' | 'active' | 'patrol' | 'custom';
+
+/** Classifies daemon wake labels without copying their long goal back into the conversation. */
+export function supervisionWakeKind(label: string | undefined, mode: 'watch' | 'loop' | undefined): SupervisionWakeKind {
+  const text = label ?? '';
+  if (text.includes(SUP_LABEL_REVIEW_PASSED)) return 'review-passed';
+  if (text.includes(SUP_LABEL_REVIEW_STOPPED)) return 'review-stopped';
+  if (text.includes(SUP_LABEL_CLOSING)) return 'closing';
+  if (text.includes(SUP_LABEL_ACCEPT)) return 'accepted';
+  if (mode === 'loop' || SUP_LABEL_LOOP.some((part) => text.includes(part))) return 'loop';
+  if (text.includes(SUP_LABEL_ACTIVE)) return 'active';
+  if (text.includes(SUP_LABEL_PATROL) || !text) return 'patrol';
+  return 'custom';
+}
+
 /** The quiet line for what a channel brought; null for a channel this client has no words for. */
-export function channelLabel(kind: string, count: number, label?: string): string | null {
+export function channelLabel(kind: string, count: number, label?: string, mode?: 'watch' | 'loop'): string | null {
   if (kind === 'lark') return t('view.channelLark', count);
   if (kind === 'worker') return t('view.channelWorker', count);
   if (kind === 'meeting-prep') return t('view.channelMeetingPrep', count);
-  if (kind === 'supervise') return label?.trim() || t('supervise.channelWake', count);
+  if (kind === 'supervise') {
+    switch (supervisionWakeKind(label, mode)) {
+      case 'review-passed': return t('supervise.wakeReviewPassed');
+      case 'review-stopped': return t('supervise.wakeReviewStopped');
+      case 'closing': return t('supervise.wakeClosing');
+      case 'accepted': return t('supervise.wakeAccepted');
+      case 'loop': return t('supervise.wakeLoop');
+      case 'active': return t('supervise.wakeActive', count);
+      case 'patrol': return count > 0 ? t('supervise.channelWake', count) : t('supervise.wakePatrol');
+      case 'custom': return label!.length <= 20 && !/[：:]/.test(label!) ? label!.trim() : t('supervise.wakePatrol');
+    }
+  }
   return null;
 }
 
 /** What a channel turn shows, in order: a person's words stay words, the rest are quiet lines. */
 export function channelRows(channel: TurnChannel, text: string): Array<{ kind: 'person' | 'note'; text: string }> {
   if (channel.parts) return channel.parts.map(part => part.kind === 'person' ? { kind: 'person', text: part.text } : { kind: 'note', text: channelLabel(part.kind, part.count) ?? '' });
-  return [{ kind: 'note', text: channelLabel(channel.kind, channel.count, channel.label) ?? text }];
+  return [{ kind: 'note', text: channelLabel(channel.kind, channel.count, channel.label, channel.mode) ?? text }];
 }
 
 export function messageOriginFromEvent(data: Record<string, any>): MessageOrigin | undefined {

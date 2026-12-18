@@ -76,15 +76,14 @@ import { extractWorkImagePaths } from '../work-images';
 import { ImageQuoteOverlay, NoteImageThumb } from './NoteImageThumb';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconImage, IconInfo, IconPaperclip, IconQuote, IconRead, IconRefresh, IconSparkle, IconTray, IconWorktree } from './icons';
-import { groupSupervisionItems, patrolTurnMeta, silentSupervisionTurn, type PatrolTurnMeta } from '../supervision';
+import { combineSupervisionCounts, groupSupervisionItems, latestSupervisionStamp, planSupervisionTimeline, supervisionWakeLabel, type SupervisionTurnModel } from '../supervision';
 import {
-  SilentSupervisionTurn,
   SupervisionAcceptLine,
   SupervisionAnswerGroup,
   SupervisionBranchCards,
   SupervisionInstructionCard,
-  SupervisionPatrolCard,
   SupervisionStopLine,
+  SupervisionTurnHeader,
   SupervisionWatchLine,
 } from './SupervisionFeed';
 import { t } from '../i18n';
@@ -474,7 +473,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   // newer turn is running). Where the agent can end a copy at an earlier turn, every answer offers one.
   const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;
 
-  const renderItems = (list: Item[], patrolMeta?: PatrolTurnMeta | null) =>
+  const renderItems = (list: Item[], supervision?: SupervisionTurnModel) =>
     groupSupervisionItems(list).map((entry) => {
       if (entry.kind === 'supervision-answers') {
         return (
@@ -500,12 +499,20 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
         );
       }
       const { item, originalIndex: idx } = entry;
+      if (supervision?.processKeys.has(item.key)
+        || supervision?.hiddenAssistantKeys.has(item.key)
+        || supervision?.hiddenActionKeys.has(item.key)) return null;
       switch (item.kind) {
         case 'supervision':
           if (item.data.action === 'say') return <SupervisionInstructionCard key={item.key} data={item.data} onOpenThread={onOpenThread} />;
           if (item.data.action === 'stop') return <SupervisionStopLine key={item.key} data={item.data} onOpenThread={onOpenThread} />;
           if (item.data.action === 'accept') return <SupervisionAcceptLine key={item.key} data={item.data} onOpenThread={onOpenThread} />;
           if (item.data.action === 'watch') return <SupervisionWatchLine key={item.key} data={item.data} />;
+          if (item.data.action === 'finish') {
+            return item.data.visibility === 'user' && item.data.summary
+              ? <div key={item.key} className="row tsup-row"><div className="tsup-watch-line"><IconInfo size={13} /><span>{item.data.summary}</span></div></div>
+              : null;
+          }
           return null;
         case 'voice-recap': return <VoiceRecap key={item.key} item={item} render={renderItems} />;
         case 'handover-summary': return <HandoverSummary key={item.key} item={item} />;
@@ -529,12 +536,15 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
             </div>
           );
           // Nobody said this either: a channel handed over what it read. A quiet line, not a bubble.
-          if (item.channel) return channelRows(item.channel, item.text).map((row, index) => row.kind === 'person'
+          if (item.channel) {
+            if (item.channel.kind === 'supervise' && supervision?.channelNoteHidden) return null;
+            return channelRows(item.channel, item.text).map((row, index) => row.kind === 'person'
             ? <div key={`${item.key}:${index}`} className="row user" data-turn={item.turnId}>
               {index === 0 && item.attachedContext && <ContextGroup items={item.attachedContext} origin={originForUserItem(item)} />}
               <div className="bubble">{row.text}</div><UserOrigin item={item} />
             </div>
             : <div key={`${item.key}:${index}`} className="row channel-note" data-turn={item.turnId}>{item.channel!.kind === 'supervise' ? <IconRefresh size={13} /> : <IconTray size={13} />}<span>{row.text}</span></div>);
+          }
           if (item.coordination) return <DeliveredNote key={item.key} turnId={item.turnId} note={item.coordination} text={item.text} memberThreadId={memberThreadId} onOpenMemberThread={onOpenMemberThread} />;
           // Notes (and the older single quote) ride in the message text; drawn apart here.
           const draft = parseReferenceDraft(item.text);
@@ -601,15 +611,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           return <ProposalCard key={item.key} text={item.text} streaming={!item.done} />;
         case 'assistant': {
           if (!item.text) return null;
-          const body = <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} threadLinks={threadLinks} />;
-          if (patrolMeta) {
-            return (
-              <SupervisionPatrolCard key={item.key} meta={patrolMeta}>
-                {body}
-              </SupervisionPatrolCard>
-            );
-          }
-          return body;
+          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} threadLinks={threadLinks} supervision={supervision?.wake === true} />;
         }
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
@@ -718,25 +720,57 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           </div>
         )}
         {beforeItems}
-        {shown.map((g) => {
-          // 按每组首条消息保持身份；前插历史不能重建旧消息和重置已加载的图片。
-          const silent = silentSupervisionTurn(g.items);
-          if (silent) {
+        {planSupervisionTimeline(shown).map((entry) => {
+          if (entry.kind === 'background') {
+            const first = entry.turns[0]!;
+            const rounds = entry.turns.map((group, index) => {
+              const model = entry.models[index]!;
+              return {
+                key: group.items[0]?.key || group.turnId,
+                turnId: group.turnId,
+                label: supervisionWakeLabel(group.items),
+                at: model.at,
+                summary: model.summary,
+                items: model.processItems,
+              };
+            });
             return (
-              <SilentSupervisionTurn
-                key={g.items[0].key}
-                summary={silent.summary}
-                mode={silent.mode}
-                at={silent.at}
-                answerCount={silent.answerCount}
-                sayCount={silent.sayCount}
-              >
-                {() => renderItems(g.items)}
-              </SilentSupervisionTurn>
+              <SupervisionTurnHeader
+                key={entry.key}
+                turnId={first.turnId}
+                source={null}
+                sourceLabel=""
+                rounds={rounds}
+                counts={combineSupervisionCounts(entry.models)}
+                at={latestSupervisionStamp(entry.models)}
+                renderItems={(processItems) => renderItems(processItems)}
+              />
             );
           }
-          const patrol = patrolTurnMeta(g.items);
-          return <Fragment key={g.items[0].key}>{renderItems(g.items, patrol)}</Fragment>;
+          const g = entry.group;
+          const model = entry.model;
+          const rounds = model.foldable || model.processItems.length > 0 ? [{
+            key: g.items[0]?.key || g.turnId,
+            turnId: g.turnId,
+            label: supervisionWakeLabel(g.items),
+            at: model.at,
+            summary: model.summary,
+            items: model.processItems,
+          }] : [];
+          return (
+            <Fragment key={g.items[0].key}>
+              <SupervisionTurnHeader
+                turnId={g.turnId}
+                source={model.source}
+                sourceLabel={supervisionWakeLabel(g.items)}
+                rounds={rounds}
+                counts={model.counts}
+                at={model.at}
+                renderItems={(processItems) => renderItems(processItems)}
+              />
+              {renderItems(g.items, model)}
+            </Fragment>
+          );
         })}
         {advance && <div className="advance-line">
           <span role="status">{advanceStatus(advance)}</span>
@@ -1409,6 +1443,7 @@ interface AssistantProps {
   messageKey?: string;
   text: string;
   done: boolean;
+  supervision?: boolean;
   roots: string[];
   loadFile: (path: string) => Promise<Blob>;
   onOpenGallery: (images: LightboxImage[], index: number) => void;
@@ -1420,7 +1455,7 @@ interface AssistantProps {
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
  */
-const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpenGallery, messageKey, threadLinks }: AssistantProps) {
+const AssistantMessage = memo(function AssistantMessage({ text, done, supervision = false, roots, loadFile, onOpenGallery, messageKey, threadLinks }: AssistantProps) {
   // Looked for once the message is complete: a path that is still being typed would not be found.
   const plugins = useMemo(() => {
     const mentions = threadLinks ? threadMentions(threadLinks) : null;
@@ -1430,7 +1465,7 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
   }, [done, text, roots, threadLinks]);
   const images = useMemo(() => ({ roots, load: loadFile, onOpenGallery }), [roots, loadFile, onOpenGallery]);
   return (
-    <div className="row assistant" data-message-key={messageKey}>
+    <div className={`row assistant${supervision ? ' tsup-supervision-answer' : ''}`} data-message-key={messageKey}>
       <div className="markdown">
         <FileImages.Provider value={images}>
           <Markdown remarkPlugins={plugins} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>

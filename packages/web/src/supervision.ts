@@ -1,5 +1,5 @@
 import type { Thread } from './api';
-import type { Item, SupervisionAction } from './timeline';
+import { channelLabel, type Item, type SupervisionAction, type TurnGroup } from './timeline';
 
 export type SupervisionAnswerEntry = Extract<SupervisionAction, { action: 'answer' }>;
 export type SupervisionBranchEntry = Extract<SupervisionAction, { action: 'branch' }>;
@@ -44,14 +44,15 @@ const ANOMALY_RE = /\u5f02\u5e38|\u5faa\u73af|\u5361\u4f4f|\u963b\u585e|\u5931\u
 const NEEDS_YOU_RE = /\u9700\u8981\u4f60|\u62cd\u677f|\u786e\u8ba4|\u6388\u6743|\u5ba1\u6279|\u7ea2\u7ebf|wait(?:ing)?\s+for\s+you|approval|confirm/i;
 
 /**
- * Classifies a non-silent supervision wake turn that produced a user-visible assistant reply so the
- * timeline can wrap it in the LoopX-style patrol card with a semantic category chip.
+ * Classifies a non-silent supervision wake turn that produced a visible assistant reply so the
+ * timeline can show a lightweight semantic source line above the full-width answer.
  */
-export function patrolTurnMeta(turnItems: Item[]): PatrolTurnMeta | null {
+export function patrolTurnMeta(turnItems: readonly Item[]): PatrolTurnMeta | null {
   const first = turnItems[0];
   if (!first || first.kind !== 'user' || first.channel?.kind !== 'supervise') return null;
   if (silentSupervisionTurn(turnItems)) return null;
-  const answer = turnItems.find((it): it is Extract<Item, { kind: 'assistant' }> => it.kind === 'assistant' && Boolean(it.text.trim()));
+  const answer = turnItems.find((it): it is Extract<Item, { kind: 'assistant' }> =>
+    it.kind === 'assistant' && Boolean(it.text.trim()) && !isDuplicateErrorEcho(turnItems, it));
   if (!answer) return null;
   const hasError = turnItems.some((it) => it.kind === 'error');
   const text = answer.text;
@@ -70,6 +71,263 @@ export function patrolTurnMeta(turnItems: Item[]): PatrolTurnMeta | null {
     return { category: 'summary', tone: 'info', at };
   }
   return { category: 'update', tone: 'ok', at };
+}
+
+const ERROR_ECHO_LEAD = /\bapi\s+error\b|\bhttp\s*[45]\d{2}\b|^\s*[45]\d{2}\s+(?:bad|gateway|service|internal)/im;
+const ERROR_ECHO_GENERIC = /\b[45]\d{2}\b|\bapi\s+error\b|\bhttp\s+error\b|\bbad\s+gateway\b|\bservice\s+unavailable\b|\binternal\s+server\s+error\b|\bgateway\s+timeout\b|\brequest\s+failed\b|\berror\b|\bfailed\b|\bfailure\b|\bretrying?\b|\bretry\b/gi;
+const echoPhrase = (...codes: number[]) => String.fromCodePoint(...codes);
+const ERROR_ECHO_PHRASES = [
+  echoPhrase(0x670d, 0x52a1, 0x5f02, 0x5e38),
+  echoPhrase(0x8bf7, 0x6c42, 0x5931, 0x8d25),
+  echoPhrase(0x63a5, 0x53e3, 0x9519, 0x8bef),
+  echoPhrase(0x540e, 0x53f0, 0x5de1, 0x68c0),
+  echoPhrase(0x76d1, 0x7763, 0x5de1, 0x68c0),
+  echoPhrase(0x5de1, 0x68c0, 0x5931, 0x8d25),
+  echoPhrase(0x7763, 0x529e, 0x5931, 0x8d25),
+  echoPhrase(0x81ea, 0x52a8, 0x91cd, 0x8bd5),
+  echoPhrase(0x6b63, 0x5728, 0x91cd, 0x8bd5),
+  echoPhrase(0x7a0d, 0x540e, 0x91cd, 0x8bd5),
+  echoPhrase(0x5df2, 0x91cd, 0x8bd5),
+  echoPhrase(0x91cd, 0x8bd5, 0x4e2d),
+  echoPhrase(0x9519, 0x8bef, 0x8be6, 0x60c5),
+  echoPhrase(0x67e5, 0x770b, 0x8be6, 0x60c5),
+];
+
+function normalizeEchoText(text: string): string {
+  return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+/**
+ * A failed supervision wake can contain both the native error notice and the provider error
+ * pasted into an assistant message. Hide only that second echo; structured reports and any
+ * substantial explanation remain in the conversation.
+ */
+export function isDuplicateErrorEcho(turnItems: readonly Item[], assistant: Extract<Item, { kind: 'assistant' }>): boolean {
+  const errors = turnItems.filter((it): it is Extract<Item, { kind: 'error' }> => it.kind === 'error' && !it.sessionInUse);
+  const text = assistant.text.trim();
+  if (!errors.length || !text || /```|^\s*\|.*\|/m.test(text)) return false;
+
+  const rawMessages = errors.flatMap((error) => [error.message, error.detail ?? '', error.summary ?? ''])
+    .filter((message) => message.trim().length >= 4)
+    .sort((a, b) => b.length - a.length);
+  const normalizedText = normalizeEchoText(text);
+  const normalizedAllMessages = errors.flatMap((error) => [error.message, error.detail ?? '', error.summary ?? ''])
+    .map(normalizeEchoText)
+    .filter(Boolean);
+  const identicalWholeMessage = normalizedAllMessages.some((message) => message === normalizedText);
+  const exactMessage = identicalWholeMessage || rawMessages.some((message) => normalizedText.includes(normalizeEchoText(message)));
+  const phraseLead = ERROR_ECHO_PHRASES.some((phrase) => text.includes(phrase));
+  if (!exactMessage && !ERROR_ECHO_LEAD.test(text) && !phraseLead) return false;
+
+  let residual = text;
+  for (const message of rawMessages) residual = residual.split(message).join(' ');
+  for (const phrase of ERROR_ECHO_PHRASES) residual = residual.split(phrase).join(' ');
+  residual = residual.replace(ERROR_ECHO_GENERIC, ' ').replace(/https?:\/\/\S+/g, ' ');
+  let normalizedResidual = normalizeEchoText(residual);
+  for (const message of rawMessages) {
+    const normalizedMessage = normalizeEchoText(message);
+    if (normalizedMessage) normalizedResidual = normalizedResidual.split(normalizedMessage).join('');
+  }
+  return normalizedResidual.length < 24;
+}
+
+function supervisionFirstUser(items: readonly Item[]): Extract<Item, { kind: 'user' }> | null {
+  const first = items[0];
+  return first?.kind === 'user' && first.channel?.kind === 'supervise' ? first : null;
+}
+
+/** Pending decisions and live work must never disappear into a background disclosure. */
+export function supervisionTurnHasBlocker(items: readonly Item[]): boolean {
+  return items.some((it) => {
+    if (it.kind === 'error' || it.kind === 'waiting') return true;
+    if (it.kind === 'work' && !it.done) return true;
+    if (it.kind === 'assistant' && !it.done) return true;
+    if (it.kind === 'proposal' && !it.done) return true;
+    if (it.kind === 'input' && it.answer === null) return true;
+    if (it.kind === 'approval' && it.decision === null) return true;
+    if (it.kind === 'supervision' && it.data.action === 'finish' && it.data.visibility === 'user') return true;
+    return false;
+  });
+}
+
+function substantiveSupervisionAnswer(items: readonly Item[]): boolean {
+  return items.some((it) => {
+    if (it.kind !== 'assistant' || !it.text.trim() || isDuplicateErrorEcho(items, it)) return false;
+    const text = it.text.trim();
+    if (text.length >= 80) return true;
+    if (/^\s{0,3}#{1,6}\s+/m.test(text) || /^\s*\|.*\|/m.test(text) || /```/.test(text)) return true;
+    if (/^\s*(?:[-*+]|\d+\.)\s+\S/m.test(text)) return true;
+    return ANOMALY_RE.test(text) || NEEDS_YOU_RE.test(text);
+  });
+}
+
+/** Items moved into the expandable process timeline for an automatic supervision wake. */
+function isBackgroundProcessItem(item: Item): boolean {
+  if (item.kind === 'work') return item.done;
+  if (item.kind === 'supervision') return item.data.action !== 'finish';
+  if (item.kind === 'input') return item.answer !== null;
+  if (item.kind === 'approval') return item.decision !== null;
+  return item.kind === 'stopped';
+}
+
+export interface SupervisionActionCounts {
+  say: number;
+  answer: number;
+  accept: number;
+  stop: number;
+}
+
+export interface SupervisionTurnModel {
+  wake: boolean;
+  source: PatrolTurnMeta | null;
+  foldable: boolean;
+  processItems: Item[];
+  processKeys: Set<string>;
+  hiddenAssistantKeys: Set<string>;
+  hiddenActionKeys: Set<string>;
+  channelNoteHidden: boolean;
+  at: string;
+  summary: string;
+  counts: SupervisionActionCounts;
+}
+
+function latestStamp(items: readonly Item[]): string {
+  let best = '';
+  let bestMs = Number.NEGATIVE_INFINITY;
+  const consider = (value: string | null | undefined) => {
+    if (!value) return;
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms) ? ms >= bestMs : !best) {
+      best = value;
+      if (Number.isFinite(ms)) bestMs = ms;
+    }
+  };
+  for (const it of items) {
+    if (it.kind === 'work') consider(it.endedAt || it.startedAt);
+    else if (it.kind === 'actions') consider(it.at);
+    else if (it.kind === 'supervision') consider(it.data.at);
+  }
+  return best;
+}
+
+function actionCounts(items: readonly Item[]): SupervisionActionCounts {
+  const counts = { say: 0, answer: 0, accept: 0, stop: 0 };
+  for (const it of items) {
+    if (it.kind !== 'supervision') continue;
+    if (it.data.action === 'say') counts.say++;
+    else if (it.data.action === 'answer') counts.answer++;
+    else if (it.data.action === 'accept') counts.accept++;
+    else if (it.data.action === 'stop') counts.stop++;
+  }
+  return counts;
+}
+
+export function supervisionWakeLabel(items: readonly Item[]): string {
+  const first = supervisionFirstUser(items);
+  return first ? channelLabel('supervise', first.channel?.count ?? 0, first.channel?.label, first.channel?.mode) ?? '' : '';
+}
+
+/** Builds the visibility split for one turn without changing ordinary human conversation turns. */
+export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnModel {
+  const first = supervisionFirstUser(items);
+  const wake = first !== null;
+  const emptyCounts = { say: 0, answer: 0, accept: 0, stop: 0 };
+  if (!wake) {
+    return {
+      wake: false, source: null, foldable: false, processItems: [], processKeys: new Set(),
+      hiddenAssistantKeys: new Set(), hiddenActionKeys: new Set(), channelNoteHidden: false,
+      at: '', summary: '', counts: emptyCounts,
+    };
+  }
+
+  const hiddenAssistants = items.filter((it): it is Extract<Item, { kind: 'assistant' }> =>
+    it.kind === 'assistant' && isDuplicateErrorEcho(items, it));
+  const hiddenAssistantKeys = new Set(hiddenAssistants.map((it) => it.key));
+  const hiddenTexts = new Set(hiddenAssistants.map((it) => it.text.trim()));
+  const assistantCount = items.filter((it) => it.kind === 'assistant' && it.text.trim()).length;
+  const hiddenActionKeys = new Set(items.filter((it) => it.kind === 'actions' && (
+    (assistantCount === 1 && hiddenAssistantKeys.size === 1) || hiddenTexts.has(it.text.trim())
+  )).map((it) => it.key));
+
+  const blocker = supervisionTurnHasBlocker(items);
+  const substantive = substantiveSupervisionAnswer(items);
+  const settled = items.some((it) =>
+    it.kind === 'actions'
+    || (it.kind === 'assistant' && it.done)
+    || (it.kind === 'work' && it.done)
+    || it.kind === 'stopped'
+    || (it.kind === 'supervision' && it.data.action === 'finish'));
+  const foldable = settled && !blocker && !substantive;
+  const processItems = items.filter(isBackgroundProcessItem);
+  const processKeys = new Set(processItems.map((it) => it.key));
+  const source = foldable ? null : patrolTurnMeta(items);
+  const at = latestStamp(items);
+  const finish = [...items].reverse().find((it): it is Extract<Item, { kind: 'supervision' }> & { data: Extract<SupervisionAction, { action: 'finish' }> } =>
+    it.kind === 'supervision' && it.data.action === 'finish' && Boolean(it.data.summary?.trim()));
+  const shortAnswer = items.find((it): it is Extract<Item, { kind: 'assistant' }> =>
+    it.kind === 'assistant' && Boolean(it.text.trim()) && !hiddenAssistantKeys.has(it.key));
+  const summary = finish?.data.summary?.trim() || (foldable ? shortAnswer?.text.trim() || '' : '');
+
+  return {
+    wake: true,
+    source,
+    foldable,
+    processItems,
+    processKeys,
+    hiddenAssistantKeys,
+    hiddenActionKeys,
+    channelNoteHidden: foldable || source !== null || processItems.length > 0,
+    at,
+    summary,
+    counts: actionCounts(items),
+  };
+}
+
+export type SupervisionTimelineEntry =
+  | { kind: 'turn'; key: string; group: TurnGroup; model: SupervisionTurnModel }
+  | { kind: 'background'; key: string; turns: TurnGroup[]; models: SupervisionTurnModel[] };
+
+/** Merges adjacent settled, content-free supervision wakes into one disclosure. */
+export function planSupervisionTimeline(groups: readonly TurnGroup[]): SupervisionTimelineEntry[] {
+  const out: SupervisionTimelineEntry[] = [];
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i]!;
+    const model = supervisionTurnModel(group.items);
+    if (!model.foldable) {
+      out.push({ kind: 'turn', key: group.items[0]?.key || group.turnId, group, model });
+      continue;
+    }
+    const turns = [group];
+    const models = [model];
+    while (i + 1 < groups.length) {
+      const next = groups[i + 1]!;
+      const nextModel = supervisionTurnModel(next.items);
+      if (!nextModel.foldable) break;
+      turns.push(next);
+      models.push(nextModel);
+      i++;
+    }
+    out.push({ kind: 'background', key: `background:${group.items[0]?.key || group.turnId}`, turns, models });
+  }
+  return out;
+}
+
+export function combineSupervisionCounts(models: readonly SupervisionTurnModel[]): SupervisionActionCounts {
+  const total = { say: 0, answer: 0, accept: 0, stop: 0 };
+  for (const model of models) {
+    total.say += model.counts.say;
+    total.answer += model.counts.answer;
+    total.accept += model.counts.accept;
+    total.stop += model.counts.stop;
+  }
+  return total;
+}
+
+export function latestSupervisionStamp(models: readonly SupervisionTurnModel[]): string {
+  for (let i = models.length - 1; i >= 0; i--) {
+    if (models[i]!.at) return models[i]!.at;
+  }
+  return '';
 }
 
 const SEEN_DONE_KEY = 'calli.supervision.seenDone';
@@ -129,7 +387,7 @@ export function groupSupervisionItems(list: Item[]): GroupedRenderEntry[] {
   const out: GroupedRenderEntry[] = [];
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
-    if (item.kind === 'supervision' && item.data.action === 'finish') continue;
+    if (item.kind === 'supervision' && item.data.action === 'finish' && item.data.visibility === 'silent') continue;
     if (item.kind === 'supervision' && item.data.action === 'answer') {
       const prev = out[out.length - 1];
       if (prev?.kind === 'supervision-answers' && prev.targetId === item.data.targetId && prev.turnId === item.turnId) {
@@ -170,7 +428,7 @@ export function groupSupervisionItems(list: Item[]): GroupedRenderEntry[] {
  * Returns fold metadata when a completed background supervision/loop wakeup turn explicitly finished
  * with `visibility: "silent"` and had no errors or later `visibility: "user"` promotion.
  */
-export function silentSupervisionTurn(turnItems: Item[]): SilentSupervisionMeta | null {
+export function silentSupervisionTurn(turnItems: readonly Item[]): SilentSupervisionMeta | null {
   const first = turnItems[0];
   if (!first || first.kind !== 'user' || first.channel?.kind !== 'supervise') return null;
   if (turnItems.some((it) => it.kind === 'waiting' || it.kind === 'error' || (it.kind === 'work' && !it.done))) {

@@ -1,8 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Thread } from '../src/api';
-import { groupSupervisionItems, patrolTurnMeta, silentSupervisionTurn, topicFamilyBuckets, unseenDoneThreads } from '../src/supervision';
-import type { Item } from '../src/timeline';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { Api, Thread } from '../src/api';
+import {
+  combineSupervisionCounts,
+  groupSupervisionItems,
+  isDuplicateErrorEcho,
+  patrolTurnMeta,
+  planSupervisionTimeline,
+  silentSupervisionTurn,
+  supervisionTurnModel,
+  topicFamilyBuckets,
+  unseenDoneThreads,
+} from '../src/supervision';
+import { groupByTurn, type Item } from '../src/timeline';
+import { SupervisionTurnHeader, TopicSupervisionDock } from '../src/components/SupervisionFeed';
 
 const answerItem = (key: string, turnId: string, targetId: string, targetTitle: string, idx: number): Item => ({
   kind: 'supervision',
@@ -22,7 +35,7 @@ const answerItem = (key: string, turnId: string, targetId: string, targetTitle: 
   },
 });
 
-test('groupSupervisionItems merges consecutive auto-answers on the same branch and hides bare finish items', () => {
+test('groupSupervisionItems merges consecutive auto-answers on the same branch and hides silent finish markers', () => {
   const items: Item[] = [
     answerItem('e1', 't1', 'b1', '分支 A', 1),
     answerItem('e2', 't1', 'b1', '分支 A', 2),
@@ -223,4 +236,194 @@ test('patrolTurnMeta classifies non-silent supervision wake turns and ignores si
   );
   assert.equal(unseen.length, 1);
   assert.equal(unseenDoneThreads(unseen, { d1: Date.parse('2026-12-07T03:05:00.000Z') }).length, 0);
+});
+
+function wakeUser(turnId: string, label = '督办巡检 · 跟进刚派发的任务：一个很长的目标', mode: 'watch' | 'loop' = 'watch'): Item {
+  return {
+    kind: 'user', key: `user-${turnId}`, turnId, text: 'wake', images: [],
+    channel: { kind: 'supervise', count: 2, mode, label },
+  };
+}
+
+function assistantItem(turnId: string, text: string, done = true): Item {
+  return { kind: 'assistant', key: `answer-${turnId}-${text.length}`, turnId, text, done };
+}
+
+function sayItem(turnId: string, targetId = 'b1'): Item {
+  return {
+    kind: 'supervision', key: `say-${turnId}`, turnId,
+    data: { action: 'say', targetId, targetTitle: '分支 A', interrupted: false, text: '继续完成本地验证', at: '2026-12-18T14:00:00.000Z' },
+  };
+}
+
+function doneWork(turnId: string): Item {
+  return { kind: 'work', key: `work-${turnId}`, turnId, done: true } as Item;
+}
+
+test('duplicate provider error echoes hide only when no substantial analysis follows', () => {
+  const turnId = 'err-1';
+  const error: Item = { kind: 'error', key: 'error-1', turnId, message: 'API Error: 502 Bad Gateway' };
+  const echo = assistantItem(turnId, 'API Error: 502 Bad Gateway');
+  assert.equal(isDuplicateErrorEcho([wakeUser(turnId), error, echo], echo as Extract<Item, { kind: 'assistant' }>), true);
+
+  const analysis = assistantItem(turnId, 'API Error: 502 Bad Gateway\n\n已核对网关与上游日志，确认是临时连接重置；重试后恢复，不需要改代码。');
+  assert.equal(isDuplicateErrorEcho([wakeUser(turnId), error, analysis], analysis as Extract<Item, { kind: 'assistant' }>), false);
+
+  const table = assistantItem(turnId, 'API Error: 502 Bad Gateway\n\n| 分支 | 结论 |\n| --- | --- |\n| A | 已恢复 |');
+  assert.equal(isDuplicateErrorEcho([wakeUser(turnId), error, table], table as Extract<Item, { kind: 'assistant' }>), false);
+  assert.equal(isDuplicateErrorEcho([wakeUser(turnId), echo], echo as Extract<Item, { kind: 'assistant' }>), false, 'without a native error the assistant text must stay visible');
+
+  const shortTurn = 'err-short';
+  const shortEcho = assistantItem(shortTurn, '502');
+  assert.equal(isDuplicateErrorEcho([
+    wakeUser(shortTurn),
+    { kind: 'error', key: 'error-short', turnId: shortTurn, message: '502' },
+    shortEcho,
+  ], shortEcho as Extract<Item, { kind: 'assistant' }>), true, 'a very short identical error code is still an echo');
+
+  const model = supervisionTurnModel([
+    wakeUser(turnId), error, echo,
+    { kind: 'actions', key: 'actions-1', turnId, text: 'API Error: 502 Bad Gateway', at: '2026-12-18T14:00:00.000Z' },
+  ]);
+  assert.deepEqual([...model.hiddenAssistantKeys], [echo.key]);
+  assert.deepEqual([...model.hiddenActionKeys], ['actions-1']);
+  assert.equal(model.source, null);
+  assert.equal(model.channelNoteHidden, false, 'an error-only turn keeps its short wake label and native error');
+});
+
+test('completed background turns fold, but live work, pending requests, errors and human turns stay visible', () => {
+  const silent: Item = {
+    kind: 'supervision', key: 'finish-1', turnId: 'bg-1',
+    data: { action: 'finish', visibility: 'silent', summary: '无新增阻塞', at: '2026-12-18T14:01:00.000Z' },
+  };
+  const folded = supervisionTurnModel([wakeUser('bg-1'), doneWork('bg-1'), sayItem('bg-1'), silent]);
+  assert.equal(folded.foldable, true);
+  assert.equal(folded.channelNoteHidden, true);
+  assert.deepEqual(folded.counts, { say: 1, answer: 0, accept: 0, stop: 0 });
+  assert.ok(folded.processKeys.has('work-bg-1'));
+  assert.ok(folded.processKeys.has('say-bg-1'));
+  assert.equal(folded.summary, '无新增阻塞');
+
+  const running = supervisionTurnModel([wakeUser('run-1'), { kind: 'work', key: 'work-run', turnId: 'run-1', done: false } as Item]);
+  assert.equal(running.foldable, false);
+  assert.equal(running.processKeys.has('work-run'), false);
+
+  const approval: Item = {
+    kind: 'approval', key: 'approval-1', turnId: 'ap-1', approvalId: 'a1', title: 'npm test',
+    options: [], decision: null, diffs: [], command: 'npm test',
+  };
+  const pending = supervisionTurnModel([wakeUser('ap-1'), approval]);
+  assert.equal(pending.foldable, false);
+  assert.equal(pending.processKeys.has(approval.key), false);
+
+  const failed = supervisionTurnModel([wakeUser('err-2'), silent, { kind: 'error', key: 'error-2', turnId: 'err-2', message: 'boom' }]);
+  assert.equal(failed.foldable, false);
+
+  const human = supervisionTurnModel([{ kind: 'user', key: 'human', turnId: 'h1', text: '继续', images: [] }, silent]);
+  assert.equal(human.wake, false);
+  assert.equal(human.foldable, false);
+
+  const userFinish: Item = {
+    kind: 'supervision', key: 'finish-user', turnId: 'promoted-1',
+    data: { action: 'finish', visibility: 'user', summary: '需要你决定是否改用沙箱账号', at: '2026-12-18T14:03:00.000Z' },
+  };
+  const promotedItems = [wakeUser('promoted-1'), userFinish];
+  const promoted = supervisionTurnModel(promotedItems);
+  assert.equal(promoted.foldable, false);
+  assert.equal(promoted.processKeys.has(userFinish.key), false);
+  assert.ok(groupSupervisionItems(promotedItems).some((entry) => entry.kind === 'item' && entry.item.key === userFinish.key));
+});
+
+test('consecutive pure background turns merge, while a substantive answer starts its own visible turn', () => {
+  const turns: Item[] = [];
+  for (const id of ['bg-a', 'bg-b', 'body-c']) {
+    turns.push(wakeUser(id, id === 'body-c' ? '督办验收' : undefined));
+    if (id === 'body-c') turns.push(assistantItem(id, '验收完成：四个检查全部通过，构建与浏览器验证均有记录，可以合入。'.repeat(4)));
+    else turns.push({
+      kind: 'supervision', key: `finish-${id}`, turnId: id,
+      data: { action: 'finish', visibility: 'silent', summary: `${id} summary`, at: '2026-12-18T14:02:00.000Z' },
+    });
+  }
+  const plan = planSupervisionTimeline(groupByTurn(turns));
+  assert.equal(plan.length, 2);
+  assert.equal(plan[0]?.kind, 'background');
+  if (plan[0]?.kind === 'background') {
+    assert.equal(plan[0].turns.length, 2);
+    assert.equal(plan[0].models.length, 2);
+    assert.deepEqual(combineSupervisionCounts(plan[0].models), { say: 0, answer: 0, accept: 0, stop: 0 });
+  }
+  assert.equal(plan[1]?.kind, 'turn');
+  if (plan[1]?.kind === 'turn') {
+    assert.equal(plan[1].model.foldable, false);
+    assert.ok(plan[1].model.source);
+    assert.equal(plan[1].model.channelNoteHidden, true);
+  }
+});
+
+test('a visible answer keeps pending decisions outside the process disclosure', () => {
+  const turnId = 'body-1';
+  const approval: Item = {
+    kind: 'approval', key: 'approval-body', turnId, approvalId: 'a2', title: 'deploy',
+    options: [], decision: null, diffs: [], command: 'deploy',
+  };
+  const model = supervisionTurnModel([
+    wakeUser(turnId, '督办验收'),
+    doneWork(turnId),
+    sayItem(turnId),
+    approval,
+    assistantItem(turnId, '已完成检查，但发布命令仍需要你确认。'),
+    { kind: 'actions', key: 'actions-body', turnId, text: '已完成检查，但发布命令仍需要你确认。' },
+  ]);
+  assert.equal(model.foldable, false);
+  assert.ok(model.processKeys.has('work-body-1'));
+  assert.ok(model.processKeys.has('say-body-1'));
+  assert.equal(model.processKeys.has(approval.key), false);
+  assert.ok(model.source);
+});
+
+test('source header renders directly without the old clamped patrol card', () => {
+  const html = renderToStaticMarkup(createElement(SupervisionTurnHeader, {
+    turnId: 'source-1',
+    source: { category: 'update', tone: 'ok', at: '2026-12-18T14:00:00.000Z' },
+    sourceLabel: '督办验收',
+    rounds: [],
+    counts: { say: 0, answer: 0, accept: 0, stop: 0 },
+    at: '',
+    renderItems: () => null,
+  }));
+  assert.match(html, /tsup-source-line/);
+  assert.match(html, /督办验收/);
+  assert.doesNotMatch(html, /tsup-patrol-card/);
+  assert.doesNotMatch(html, /clamped/);
+});
+
+function dockThread(id: string, patch: Partial<Thread> = {}): Thread {
+  return {
+    id, title: id, forkGroup: 'main', supervised: false, archivedAt: null,
+    status: 'idle', doneAt: null, waiting: false, report: null,
+    supervision: null, ...patch,
+  } as Thread;
+}
+
+test('bottom watch control is one compact capsule segment, with a short label only without branches', () => {
+  const main = dockThread('main', {
+    supervision: { active: true, mode: 'loop', goal: '跟进一个很长的目标', nextAt: null, attempts: 1, maxAttempts: 8, intervalMinutes: 30 },
+  });
+  const api = {} as Api;
+  const render = (threads: Thread[]) => renderToStaticMarkup(createElement(TopicSupervisionDock, {
+    api, thread: main, threads, onOpenThread: () => undefined, onRefresh: async () => undefined, onError: () => undefined,
+  }));
+
+  const icon = render([main, dockThread('child', { supervised: true })]);
+  assert.match(icon, /tsup-dock-pills tsup-dock-capsule/);
+  assert.match(icon, /tsup-dock-watch-bar is-icon/);
+  assert.match(icon, /tsup-dock-sep/);
+  assert.doesNotMatch(icon, /tsup-dock-watch-row/);
+  assert.doesNotMatch(icon, /tsup-dock-watch-text/);
+  assert.match(icon, /aria-label="持续督办：查看目标或停止"/);
+
+  const label = render([main]);
+  assert.match(label, /tsup-dock-watch-bar is-label/);
+  assert.match(label, /持续督办/);
+  assert.doesNotMatch(label, /tsup-dock-sep/);
 });

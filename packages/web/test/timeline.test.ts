@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { channelRows, turnChannel } from '../src/timeline.js';
+import { channelLabel, channelRows, turnChannel } from '../src/timeline.js';
 import {
   buildTimeline,
   errorSummary,
@@ -1317,6 +1317,19 @@ test('a turn a channel started is marked by its source, never by its words', () 
   const prep = user({ text: 'raw', displayText: '会前准备 · 2 场会议', channel: { kind: 'mixed', count: 2, parts: [{ kind: 'meeting-prep', count: 2 }, { kind: 'person', text: '顺便看下周报' }] } }).channel;
   assert.deepEqual(channelRows(prep, 'raw'), [{ kind: 'note', text: '会前准备 · 2 场会议' }, { kind: 'person', text: '顺便看下周报' }], 'a meeting-prep part is a quiet line, not dropped');
   assert.equal(user({ text: 'x', channel: { count: 2 } }).channel, undefined);
+});
+
+test('supervision wake labels keep a short status and never repeat the long goal', () => {
+  const longGoal = '跟进刚派发的任务：' + '很长的任务目标'.repeat(12);
+  assert.equal(channelLabel('supervise', 2, `督办验收 · ${longGoal}`, 'watch'), '督办验收');
+  assert.equal(channelLabel('supervise', 2, `督办收尾 · ${longGoal}`, 'watch'), '督办收尾');
+  assert.equal(channelLabel('supervise', 2, `循环唤醒 · ${longGoal}`, 'loop'), '循环唤醒');
+  assert.equal(channelLabel('supervise', 2, `自动盲审通过 · 2 个分支待验收`, 'watch'), '自动盲审通过');
+  assert.equal(channelLabel('supervise', 2, `自动盲审熔断 · 2 个分支待介入`, 'watch'), '自动盲审熔断');
+  assert.equal(channelLabel('supervise', 2, `督办巡检 · 2 个分支有新动态`, 'watch'), '督办巡检 · 2 个分支有新动态');
+  const patrol = channelLabel('supervise', 2, `督办巡检 · ${longGoal}`, 'watch');
+  assert.equal(patrol, '督办巡检 · 2 个接力分支');
+  assert.ok(!patrol?.includes('很长的任务目标'));
 });
 
 test('a mixed batch keeps its parts in order: a person\'s words stay words, the rest are quiet lines', () => {
