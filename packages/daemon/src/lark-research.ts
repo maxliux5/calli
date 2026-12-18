@@ -11,6 +11,7 @@ import {
   buildResearchPrompt,
   defaultSelfTriggerSettings,
   formatResearchDisplayText,
+  researchTriggerText,
   type LarkResearchContext,
   type LarkResearchImage,
   type LarkResearchStart,
@@ -56,6 +57,13 @@ function draftMetadata(context: LarkResearchContext, answer: string): MentionDra
   return metadata.replyable ? metadata : undefined;
 }
 
+function researchTurnMetadata(context: LarkResearchContext, route?: Parameters<typeof formatResearchDisplayText>[1]) {
+  return {
+    displayText: researchTriggerText(context),
+    origin: { kind: 'lark' as const },
+    attachedContext: [{ label: '飞书调研上下文', text: formatResearchDisplayText(context, route) }],
+  };
+}
 type Manager = Pick<ThreadManager, 'personal' | 'listAgents' | 'createThread' | 'canSeeImages' | 'checkImages' | 'startTurn' | 'subscribe'>
   & Partial<Pick<ThreadManager, 'lark' | 'workdirsConfig' | 'askOnce' | 'allowedWorkdirs'>>;
 type Job = { context: LarkResearchContext; threadId: string; turnId: string | null; settled: boolean };
@@ -220,7 +228,7 @@ export class LarkResearchCoordinator {
         text: context.kind === 'mention_draft'
           ? buildMentionDraftPrompt(promptContext)
           : buildResearchPrompt(promptContext, modelSupportsImages),
-        displayText: formatResearchDisplayText(promptContext, this.displayRoute(route)),
+        ...researchTurnMetadata(promptContext, this.displayRoute(route)),
         ...(images.length ? { images: images.map(image => ({ data: image.data })) } : {}),
         proactive: true,
       }, undefined, false, undefined, turnId => { job.turnId = turnId; });
@@ -273,7 +281,7 @@ export class LarkResearchCoordinator {
       text: context.kind === 'mention_draft'
         ? buildMentionDraftPrompt(promptContext)
         : buildResearchPrompt(promptContext, vision),
-      displayText: formatResearchDisplayText(promptContext, this.displayRoute(route)),
+      ...researchTurnMetadata(promptContext, this.displayRoute(route)),
       ...(images.length ? { images: images.map(image => ({ data: image.data })) } : {}),
       proactive: true,
     });

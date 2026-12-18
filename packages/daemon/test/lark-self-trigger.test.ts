@@ -590,8 +590,11 @@ test('research coordinator inherits global permission, shows source messages vis
   assert.equal(h.creates[0].scratch, true, 'opens an independent scratch thread outside personal');
   assert.equal(h.creates[0].cwd, '');
   assert.equal(h.starts[0].channel, undefined, 'does not collapse into a lark signal pill');
-  assert.match(h.starts[0].displayText, /来自飞书「测试群」的调研/);
-  assert.match(h.starts[0].displayText, /查一下这个问题/);
+  assert.equal(h.starts[0].displayText, '我看看', 'the bubble contains only the trigger words');
+  const contextText = h.starts[0].attachedContext[0].text as string;
+  assert.match(contextText, /来自飞书「测试群」的调研/);
+  assert.match(contextText, /查一下这个问题/);
+  assert.equal(h.starts[0].origin.kind, 'lark');
   assert.equal(h.starts[0].proactive, true);
   assert.equal(h.starts[0].images, undefined);
   assert.match(h.starts[0].text, /read-only research/);
@@ -693,8 +696,11 @@ test('remote research creates an independent thread, sends visible context witho
   assert.equal(turn.body.proactive, true);
   assert.equal(turn.body.channel, undefined);
   assert.equal(turn.body.permissionMode, undefined);
-  assert.match(turn.body.displayText, /路由目标：Devbox（固定目标机器）/);
-  assert.match(turn.body.displayText, /来自飞书「测试群」/);
+  assert.equal(turn.body.displayText, '我看看');
+  assert.equal(turn.body.origin.kind, 'lark');
+  const contextText = turn.body.attachedContext[0].text as string;
+  assert.match(contextText, /路由目标：Devbox（固定目标机器）/);
+  assert.match(contextText, /来自飞书「测试群」/);
   assert.equal(turn.body.images.length, 1, 'remote agent capabilities decide image forwarding');
   await waitFor(() => h.pushes.length === 1);
   assert.equal(h.pushes[0][0], 'lark-self-trigger:remote-1:remote-turn-1');
@@ -758,8 +764,10 @@ test('a remote create RPC failure falls back to a local research thread with a t
   assert.equal(result?.threadId, 'research-1');
   assert.equal(h.creates.length, 1);
   assert.equal(h.creates[0].scratch, true);
-  assert.match(h.starts[0].displayText.split('\n')[0], /^原目标机器「Devbox」当前离线\/不可达，已自动回退本机调研$/);
-  assert.match(h.starts[0].displayText.split('\n')[1], /^路由目标：本机/);
+  assert.equal(h.starts[0].displayText, '我看看');
+  const contextLines = (h.starts[0].attachedContext[0].text as string).split('\n');
+  assert.match(contextLines[0], /^原目标机器「Devbox」当前离线\/不可达，已自动回退本机调研$/);
+  assert.match(contextLines[1], /^路由目标：本机/);
   h.coordinator.dispose();
 });
 

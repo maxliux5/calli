@@ -2642,6 +2642,7 @@ export class PushService {
       text,
       human: true,
       queue: true,
+      origin: { kind: 'lark' },
       originRef: route.routeId,
       ...(isRouter ? { fromUser: true } : {}),
     });

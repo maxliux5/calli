@@ -66,6 +66,18 @@ export type EventType =
   /** An extension was installed, removed, enabled or disabled. Broadcast only, never stored in an event log. */
   | 'extensions.changed';
 
+/** Structured source mark for a user turn. Older events are inferred by the web timeline. */
+export interface TurnOrigin {
+  kind: 'lark' | 'schedule' | 'voice' | 'terminal' | 'channel';
+}
+
+export function normalizeTurnOrigin(value: unknown): TurnOrigin | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const row = value as { kind?: unknown };
+  if (typeof row.kind !== 'string' || !['lark', 'schedule', 'voice', 'terminal', 'channel'].includes(row.kind)) return undefined;
+  return { kind: row.kind as TurnOrigin['kind'] };
+}
+
 /** Attribution when a supervising conversation answers a child thread's pending prompt or approval. */
 export interface SupervisorAttribution {
   kind: 'supervisor';

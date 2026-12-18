@@ -365,6 +365,11 @@ export interface LarkResearchRouteDisplay {
   fallbackNote?: string;
 }
 
+/** The trigger itself stays in the bubble; captured messages and routing details ride in the disclosure. */
+export function researchTriggerText(context: LarkResearchContext): string {
+  return cleanDisplayText(context.trigger.text) || context.trigger.text || context.title;
+}
+
 /** Readable user-bubble view of the captured Lark context so the thread opens with the source messages visible. */
 export function formatResearchDisplayText(context: LarkResearchContext, route?: string | LarkResearchRouteDisplay | null): string {
   const chat = context.trigger.chatName ? `「${context.trigger.chatName}」` : '';

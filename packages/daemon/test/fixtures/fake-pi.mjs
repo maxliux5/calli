@@ -581,8 +581,9 @@ rl.on('line', (line) => {
       // Whole word only: protocol envelopes (the Router's INTRO names push.failure) must not
       // turn an unrelated reply into a failure, while fail markers anywhere (work fail,
       // router-fixture-fail in a signal ref) still do.
-      if (/\bfail\b/.test(askBody)) {
-        out({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'provider exploded' } });
+      const unsupportedModel = askBody.includes('calli-fixture-model-unsupported');
+      if (/\bfail\b/.test(askBody) || unsupportedModel) {
+        out({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: unsupportedModel ? "model 'gpt-x' is not supported" : 'provider exploded' } });
         running = false;
         return out({ type: 'agent_settled', aborted: false });
       }

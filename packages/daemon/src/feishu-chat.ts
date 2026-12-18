@@ -396,7 +396,7 @@ export class FeishuChat {
       list.push(message.messageId);
       this.awaiting.set(threadId, list);
       const isRouter = this.manager.personal.router.status().threadId === threadId;
-      await this.manager.startTurn(threadId, { text, human: true, originRef: message.messageId, ...(isRouter ? { fromUser: true } : {}), queue: true });
+      await this.manager.startTurn(threadId, { text, human: true, origin: { kind: 'lark' }, originRef: message.messageId, ...(isRouter ? { fromUser: true } : {}), queue: true });
     } catch (e) {
       const reason = e instanceof HttpError ? e.message : 'failed';
       this.record(message.messageId, 'in', threadId, title, 'failed', reason);

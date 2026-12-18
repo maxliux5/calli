@@ -1344,6 +1344,10 @@ export function createHttpServer(deps: HttpDeps): Server {
           return sendJson(res, 200, await collaboration.enable(threadId, body));
         }
       }
+      if (method === 'POST' && sub === 'restore-last-good' && !parts[4]) {
+        return sendJson(res, 200, await manager.restoreLastGood(threadId));
+      }
+
       if (method === 'GET' && !sub) return sendJson(res, 200, manager.threadView(threadId));
 
       if (method === 'DELETE' && !sub) {
@@ -1581,6 +1585,8 @@ export function createHttpServer(deps: HttpDeps): Server {
           collaboration: body.collaboration,
           workMode: body.workMode,
           ...(typeof body.displayText === 'string' ? { displayText: body.displayText.slice(0, 30_000) } : {}),
+          ...(body.origin !== undefined ? { origin: body.origin } : {}),
+          ...(body.attachedContext !== undefined ? { attachedContext: body.attachedContext } : {}),
           ...(body.proactive === true ? { proactive: true } : { fromUser: true }),
           ...(body.delegate === true ? { delegate: true } : {}),
         }));

@@ -5,7 +5,7 @@
 import type { ContextReference } from './context-references';
 import { diffStats } from './diff';
 import { IMAGE_FILE, relativePath } from './paths';
-import type { SupervisorAttribution, TurnChannel, TurnPart, VideoRef } from './api';
+import type { AttachedContextItem, MessageOrigin, SupervisorAttribution, TurnChannel, TurnPart, VideoRef } from './api';
 import { formatDate, formatList, t } from './i18n';
 import { withVoiceItems, type VoiceTranscript } from './voice-timeline';
 
@@ -424,6 +424,30 @@ export function channelRows(channel: TurnChannel, text: string): Array<{ kind: '
   return [{ kind: 'note', text: channelLabel(channel.kind, channel.count, channel.label) ?? text }];
 }
 
+export function messageOriginFromEvent(data: Record<string, any>): MessageOrigin | undefined {
+  const raw = data.origin;
+  if (raw && typeof raw === 'object' && ['lark', 'schedule', 'voice', 'terminal', 'channel'].includes(raw.kind)) {
+    return { kind: raw.kind };
+  }
+  if (data.fromTerminal) return { kind: 'terminal' };
+  if (data.scheduled) return { kind: 'schedule' };
+  if (data.source === 'voice' || data.voiceSummary) return { kind: 'voice' };
+  if (data.channel?.kind === 'lark' || (data.human && data.originRef)) return { kind: 'lark' };
+  if (data.channel) return { kind: 'channel' };
+  return undefined;
+}
+
+export function attachedContextFromEvent(data: Record<string, any>): AttachedContextItem[] | undefined {
+  if (!Array.isArray(data.attachedContext)) return undefined;
+  const items = data.attachedContext.slice(0, 12).flatMap((entry: unknown) => {
+    if (!entry || typeof entry !== 'object') return [];
+    const row = entry as { label?: unknown; text?: unknown };
+    if (typeof row.label !== 'string' || typeof row.text !== 'string' || !row.label.trim() || !row.text.trim()) return [];
+    return [{ label: row.label.slice(0, 120), text: row.text.slice(0, 12_000) }];
+  });
+  return items.length ? items : undefined;
+}
+
 export type Item =
   | { kind: 'handover-summary'; key: string; turnId: string; target: string; done: boolean; version: number }
   | { kind: 'notice'; key: string; turnId: string; text: string; confirmation: boolean }
@@ -441,7 +465,7 @@ export type Item =
   /** Structured topic main-chat supervision event (auto-answer, push instruction, watch toggle, silent finish). */
   | { kind: 'supervision'; key: string; turnId: string; data: SupervisionAction }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
-  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel }
+  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel; origin?: MessageOrigin; attachedContext?: AttachedContextItem[] }
   /** The turn's answer: the text after everything the agent did. */
   | { kind: 'assistant'; key: string; turnId: string; text: string; done: boolean }
   /**
@@ -937,6 +961,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         if (ev.data.imported) imported.add(turn);
         const shown = String(ev.data.displayText ?? ev.data.text ?? '');
         const delivered = ev.data.coordination ? coordinationNote(shown) : null;
+        const origin = messageOriginFromEvent(ev.data);
+        const attachedContext = attachedContextFromEvent(ev.data);
         items.push({
           kind: 'user',
           ...(ev.data.voiceSummary ? { handoverCollapsed: true } : {}),
@@ -949,6 +975,9 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           ...(Array.isArray(ev.data.videos) && ev.data.videos.length ? { videos: ev.data.videos } : {}),
           ...(ev.data.fromTerminal ? { fromTerminal: true } : {}),
           ...(ev.data.scheduled ? { scheduled: true } : {}),
+          ...(ev.data.source === 'voice' || ev.data.voiceSummary ? { voice: true } : {}),
+          ...(origin ? { origin } : {}),
+          ...(attachedContext ? { attachedContext } : {}),
           ...(ev.data.optimistic ? { optimistic: true } : {}),
           ...(ev.data.source === 'background' ? { background: true } : {}),
           ...(delivered ? { coordination: delivered.note } : {}),

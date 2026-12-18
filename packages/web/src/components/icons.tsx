@@ -402,6 +402,12 @@ export const IconInfo = (p: { size?: number }) => (
     <path d="M12 11v5.5M12 7.8v.01" />
   </Svg>
 );
+export const IconAlert = (p: { size?: number }) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M12 7.5v5.5M12 16.5v.01" />
+  </Svg>
+);
 export const IconHelp = (p: { size?: number }) => (
   <Svg {...p}>
     <circle cx="12" cy="12" r="8.5" />

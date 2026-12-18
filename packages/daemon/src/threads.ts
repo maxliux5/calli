@@ -54,7 +54,8 @@ import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } fr
 import { McpManager } from './mcp.js';
 import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
-import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type SupervisorAttribution, type TurnChannel } from './events.js';
+import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type SupervisorAttribution, type TurnChannel, type TurnOrigin, normalizeTurnOrigin } from './events.js';
+import { classifyTurnError, ModelRecoveryStore, normalizeAttachedContext, sameConfig, type AttachedContextItem, type FailureDiagnosis, type LastGoodConfig } from './model-recovery.js';
 import { TopicSupervision, type TopicWatchView } from './topic-supervision.js';
 import { AutoRecommendEngine } from './auto-recommend.js';
 import type { ReviewMetadata, ReviewStatus } from './topic-review.js';
@@ -251,6 +252,10 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   runningSince: string | null;
   /** Why the thread stopped, while its status is `error`: the latest turn's failure. */
   failure?: { code: string | null; message: string; at: string } | null;
+  /** Last configuration that completed a turn here without an error or cancellation. */
+  lastGood?: LastGoodConfig | null;
+  /** Human-readable classification of the latest failed turn. */
+  failureDiagnosis?: FailureDiagnosis | null;
 };
 
 interface QueuedTurn {
@@ -260,6 +265,8 @@ interface QueuedTurn {
   delegate?: boolean;
   displayText?: string;
   channel?: TurnChannel;
+  origin?: TurnOrigin;
+  attachedContext?: AttachedContextItem[];
   /** Later sends carrying a batch fold into this one instead of queueing behind it. */
   coalesce?: TurnBatch;
   voiceSummary?: string;
@@ -585,6 +592,7 @@ export class ThreadManager {
     this.previewNotes = new PreviewNotes(store, this);
     this.injections = new Injections(store);
     this.autoCompact = new AutoCompactGovernor(store);
+    this.recovery = new ModelRecoveryStore(store);
     this.autoHandover = new AutoHandover(store, this);
     this.quotaResume = new QuotaResume(store, this, this.autoHandover);
     this.resilience = new TurnResilience(store, this);
@@ -638,6 +646,9 @@ export class ThreadManager {
 
   /** Idle/soft-limit compaction policy, per-thread human clock and loop circuit breaker. */
   readonly autoCompact: AutoCompactGovernor;
+
+  /** Last usable model configurations, persisted in hub settings. */
+  readonly recovery: ModelRecoveryStore;
 
   /** Background lessons from accepted rework, stored outside every business repository. */
   readonly projectLessons: ProjectLessons;
@@ -2245,10 +2256,18 @@ export class ThreadManager {
     } : null;
     const failed = thread.status === 'error' ? this.store.lastTurnFailure(thread.id) : null;
     const failure = failed ? { code: failed.code, message: failed.message.slice(0, 500), at: failed.at } : null;
+    const lastGood = this.recovery.get(thread.id);
+    const failureDiagnosis = failed ? {
+      ...classifyTurnError(failed.code, failed.message),
+      agentLabel: adapter?.label ?? thread.agent,
+      rawError: failed.message.slice(0, 4000),
+      at: failed.at,
+      canRestoreLastGood: this.recovery.canRestore(thread),
+    } : null;
     const isPureWorker = Boolean(thread.forkGroup && thread.forkGroup !== thread.id && (thread.supervised || thread.forkKind === 'ask'));
     const review = this.topicSupervision.reviewFor(thread.id);
     const reviewerOf = this.topicSupervision.reviewForReviewer(thread.id);
-    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), review, reviewStatus: review?.status ?? reviewerOf?.status ?? null, reviewTargetId: reviewerOf?.targetId ?? null, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
+    return { ...thread, failure, lastGood, failureDiagnosis, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), review, reviewStatus: review?.status ?? reviewerOf?.status ?? null, reviewTargetId: reviewerOf?.targetId ?? null, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
   }
 
   /**
@@ -2847,6 +2866,34 @@ export class ThreadManager {
     return this.threadView(id);
   }
 
+  /** Restore a validated working model configuration without changing the thread's agent or session. */
+  async restoreLastGood(id: string): Promise<{ restored: true; mode: 'updated'; config: LastGoodConfig; thread: ThreadView }> {
+    const thread = this.getThread(id);
+    const candidates = this.recovery.candidates(thread);
+    if (!candidates.length) throw new HttpError(404, '这个会话还没有可恢复的可用配置', { code: 'no_last_good' });
+    for (const config of candidates) {
+      if (config.agent !== thread.agent || sameConfig(config, thread)) continue;
+      if (!this.adapters.has(config.agent)) continue;
+      try {
+        if (config.model !== null) await this.validateModel(config.agent, config.model);
+        if (config.effort !== null) await this.validateEffort(config.agent, config.model, config.effort);
+        if (config.speed) await this.validateSpeed(config.agent, config.model, config.speed);
+      } catch (error) {
+        // A removed model/effort or an agent that no longer accepts it cannot be restored. Try the
+        // next-newest global snapshot rather than writing a configuration the adapter rejects.
+        if (error instanceof HttpError && error.status === 400) continue;
+        throw error;
+      }
+      const updated = await this.updateThread(id, {
+        model: config.model,
+        effort: config.effort,
+        ...(config.speed !== undefined ? { speed: config.speed } : {}),
+      });
+      return { restored: true, mode: 'updated', config, thread: updated };
+    }
+    throw new HttpError(409, '上次可用的模型配置当前已不可用，请手动选择模型', { code: 'last_good_unavailable' });
+  }
+
   /**
    * Applies a model or effort change. If the live session cannot change it in place, the session is
    * closed and the next turn resumes the same agent session with the new setting. A turn in flight
@@ -2935,6 +2982,7 @@ export class ThreadManager {
     this.emitThreadEvent(id, null, 'thread.updated', {});
     this.queues.delete(id);
     this.modelQueues.delete(id);
+    this.recovery.forget(id);
     this.goals.delete(id);
     this.store.deleteThread(id);
     this.attachments.removeThread(id);
@@ -3752,7 +3800,7 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; human?: boolean; originRef?: string; dispatchRunId?: string; replaceKey?: string; lowPriority?: boolean; delegate?: boolean; swarm?: boolean },
+    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; origin?: TurnOrigin; attachedContext?: unknown; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; human?: boolean; originRef?: string; dispatchRunId?: string; replaceKey?: string; lowPriority?: boolean; delegate?: boolean; swarm?: boolean },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
@@ -3773,6 +3821,8 @@ export class ThreadManager {
     const mentions = Array.isArray(input.mentions) && input.mentions.length ? input.mentions : undefined;
     if ((mentions || input.collaboration) && !this.coordination) throw new HttpError(400, '协作不可用');
     let rawText = await this.coordination?.previewMentions(threadId, originalText, mentions, input.collaboration) ?? originalText;
+    const origin = normalizeTurnOrigin(input.origin);
+    const attachedContext = normalizeAttachedContext(input.attachedContext);
     const rawImages = Array.isArray(input.images) ? input.images : [];
     const storedVideos = this.attachments.videos(threadId, input.videos);
     const videoIds = storedVideos.map(v => v.id);
@@ -3822,7 +3872,7 @@ export class ThreadManager {
         : -1;
       if (replaceIndex < 0 && queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
-      const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}), ...(input.delegate ? { delegate: true } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: replaceIndex >= 0 ? queue[replaceIndex]!.id : randomUUID(), text: reference.displayText, ...(input.displayText !== undefined ? { displayText: referenceDisplay(input.displayText, reference.references) } : {}), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.human ? { human: true } : {}), ...(input.originRef ? { originRef: input.originRef } : {}), ...(input.replaceKey ? { replaceKey: input.replaceKey } : {}), ...(input.lowPriority ? { lowPriority: true } : {}) };
+      const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}), ...(input.delegate ? { delegate: true } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: replaceIndex >= 0 ? queue[replaceIndex]!.id : randomUUID(), text: reference.displayText, ...(input.displayText !== undefined ? { displayText: referenceDisplay(input.displayText, reference.references) } : {}), channel: input.channel, ...(origin ? { origin } : {}), ...(attachedContext ? { attachedContext } : {}), ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}), ...(input.human ? { human: true } : {}), ...(input.originRef ? { originRef: input.originRef } : {}), ...(input.replaceKey ? { replaceKey: input.replaceKey } : {}), ...(input.lowPriority ? { lowPriority: true } : {}) };
       if (replaceIndex >= 0) {
         const nextQueue = [...queue];
         nextQueue[replaceIndex] = queued;
@@ -4007,6 +4057,8 @@ export class ThreadManager {
         this.emitThreadEvent(threadId, turnId, 'turn.started', {
           text: promptText,
           ...(input.channel ? { channel: input.channel } : {}),
+          ...(origin ? { origin } : {}),
+          ...(attachedContext ? { attachedContext } : {}),
           ...(input.displayText !== undefined ? { hiddenPrompt: true } : {}),
           ...(bare ? { background: true } : {}),
           ...(input.voiceSummary ? { voiceSummary: input.voiceSummary } : {}),
@@ -4146,7 +4198,7 @@ export class ThreadManager {
     });
     const text = String(failed.data.displayText ?? failed.data.text ?? '');
     const turnId = randomUUID();
-    await this.startTurn(id, { text: failed.data.hiddenPrompt ? failed.data.text : text, ...(failed.data.hiddenPrompt ? { displayText: text } : {}), channel: failed.data.channel as TurnChannel | undefined, images, videos: ((failed.data.videos ?? []) as Array<{ id: string }>).map(v => v.id), autoContinuation: true }, {
+    await this.startTurn(id, { text: failed.data.hiddenPrompt ? failed.data.text : text, ...(failed.data.hiddenPrompt ? { displayText: text } : {}), channel: failed.data.channel as TurnChannel | undefined, origin: failed.data.origin as TurnOrigin | undefined, attachedContext: failed.data.attachedContext, images, videos: ((failed.data.videos ?? []) as Array<{ id: string }>).map(v => v.id), autoContinuation: true }, {
       turnId, source: { retry: failedTurn }, displayText: text,
       claim: () => this.coordination?.retryHandoverTurn(id, failedTurn, turnId),
     }, true);
@@ -4298,7 +4350,7 @@ export class ThreadManager {
     this.dispatchingQueues.add(threadId);
     if (rest.length) this.queues.set(threadId, rest);
     else this.queues.delete(threadId);
-    const input = { workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, human: next.human, originRef: next.originRef, ...(next.delegate ? { delegate: true } : {}), ...(next.dispatchRunId ? { dispatchRunId: next.dispatchRunId } : {}) };
+    const input = { workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, origin: next.origin, attachedContext: next.attachedContext, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, human: next.human, originRef: next.originRef, ...(next.delegate ? { delegate: true } : {}), ...(next.dispatchRunId ? { dispatchRunId: next.dispatchRunId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
     this.startTurn(threadId, input, undefined, true, undefined, undefined, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
@@ -4568,6 +4620,7 @@ export class ThreadManager {
         });
         if (code === 'session_in_use') await this.dropSession(thread.id, 'session_in_use');
       } else {
+        if (result.stopReason !== 'cancelled') this.recovery.record(thread);
         this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: result.stopReason });
         if (result.stopReason !== 'cancelled' && this.reportTurns.has(turnId)) this.recordProgress(thread.id, turnId);
       }

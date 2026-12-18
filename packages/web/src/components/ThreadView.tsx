@@ -1,6 +1,7 @@
 import { referencePreview, splitReferences, withReferences } from '../context-references';
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
+import { ContextGroup, UserOrigin, originForUserItem } from './MessageOrigin';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
@@ -529,7 +530,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           );
           // Nobody said this either: a channel handed over what it read. A quiet line, not a bubble.
           if (item.channel) return channelRows(item.channel, item.text).map((row, index) => row.kind === 'person'
-            ? <div key={`${item.key}:${index}`} className="row user" data-turn={item.turnId}><div className="bubble">{row.text}</div></div>
+            ? <div key={`${item.key}:${index}`} className="row user" data-turn={item.turnId}>
+              {index === 0 && item.attachedContext && <ContextGroup items={item.attachedContext} origin={originForUserItem(item)} />}
+              <div className="bubble">{row.text}</div><UserOrigin item={item} />
+            </div>
             : <div key={`${item.key}:${index}`} className="row channel-note" data-turn={item.turnId}>{item.channel!.kind === 'supervise' ? <IconRefresh size={13} /> : <IconTray size={13} />}<span>{row.text}</span></div>);
           if (item.coordination) return <DeliveredNote key={item.key} turnId={item.turnId} note={item.coordination} text={item.text} memberThreadId={memberThreadId} onOpenMemberThread={onOpenMemberThread} />;
           // Notes (and the older single quote) ride in the message text; drawn apart here.
@@ -537,6 +541,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           const { quote, body } = draft.notes.length ? { quote: null, body: draft.text } : splitUserQuote(draft.text);
           return (
             <div key={item.key} className={`row user${item.voice ? ' voice' : ''}${item.streaming ? ' draft' : ''}`} data-turn={item.turnId} data-message-key={item.key} {...(item.optimistic ? { 'data-optimistic': 'true' } : {})}>
+              {item.attachedContext && <ContextGroup items={item.attachedContext} origin={originForUserItem(item)} />}
               {item.images.length > 0 && (
                 <SentImages
                   images={item.images}
@@ -556,19 +561,15 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
               )}
               {body && (
                 <div className="bubble">
-                  {item.fromTerminal && <span className="term-chip" title={t('view.fromTerminal')}>{t('term.title')}</span>}
-                  {item.scheduled && <span className="term-chip" title={t('view.fromSchedule')}>{t('view.scheduled')}</span>}
                   {item.workMode === 'plan' && <span className="term-chip">{t('view.plan')}</span>}
                   {body}
                 </div>
               )}
-              {!body && (item.fromTerminal || item.scheduled) && (
-                <div className="bubble">
-                  {item.fromTerminal && <span className="term-chip" title={t('view.fromTerminal')}>{t('term.title')}</span>}
-                  {item.scheduled && <span className="term-chip" title={t('view.fromSchedule')}>{t('view.scheduled')}</span>}
-                </div>
+              {!body && item.workMode === 'plan' && (
+                <div className="bubble"><span className="term-chip">{t('view.plan')}</span></div>
               )}
               <div className="user-message-actions">
+              <UserOrigin item={item} />
               {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
                 <EditMessage
                   text={item.text}

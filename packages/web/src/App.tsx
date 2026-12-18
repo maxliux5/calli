@@ -125,6 +125,7 @@ import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionR
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
 import { ThreadView } from './components/ThreadView';
+import { ModelRecoveryCard } from './components/ModelRecoveryCard';
 import { currentPlan, PlanButton } from './components/PlanPanel';
 import { WritingBar } from './components/WritingBar';
 import { TurnRuler } from './components/TurnRuler';
@@ -1173,10 +1174,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [takingOver, setTakingOver] = useState(false);
   const [takeoverTarget, setTakeoverTarget] = useState<{ threadId: string; target: HandoverTarget | null } | null>(null);
   // Arming or cancelling a "wait for the quota and continue" watch on that same turn.
-  const [resumeBusy, setResumeBusy] = useState(false);
-  const [autoRetryBusy, setAutoRetryBusy] = useState(false);
-  const [advanceBusy, setAdvanceBusy] = useState(false);
-  const scrollerRef = useRef<HTMLDivElement>(null);
+  const [resumeBusy, setResumeBusy] = useState(false); const [autoRetryBusy, setAutoRetryBusy] = useState(false);
+  const [advanceBusy, setAdvanceBusy] = useState(false); const scrollerRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   useChatChromeOverlap(mainRef, true);
   useIosStatusBarReset(`${selectedId ?? ''}:${view}:${listOpen}:${theme}`);
@@ -3468,6 +3467,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }} />}
         {showcase ? showcase.composer(selectedId) : <>
         {selected?.coordination?.team && selected.coordination.rootId === selected.id && ['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) && <div className="team-task-notice">{selected.coordination.team.status === 'needs_attention' && <span>{selected.coordination.team.error}</span>}{selected.coordination.team.status === 'awaiting_confirm' && <button className="ghost" onClick={() => void api.configureCoordination(selected.id, { action: 'confirm' }).then(value => { setCoordination(value); void refreshThreads(); }).catch(handleError)}>{t('teams.confirm')}</button>}</div>}
+        {selected && !handoffActive && !sessionInUse && !voice.state.active && <ModelRecoveryCard key={`${selected.id}:${selected.failureDiagnosis?.at ?? ''}`} thread={selected} api={api} onFix={target => { if (target === 'account') openAgents(); else { document.querySelector<HTMLTextAreaElement>('.main .composer-box textarea')?.focus(); setModelSignal(n => n + 1); } }} onRestored={updated => { setThreads(prev => prev.map(t => t.id === updated.id ? updated : t)); void modelPreferences.refresh(); }} />}
         {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : handoffActive && selected && handoffTarget ? <HandoffComposer
           key={`handoff:${handoffTarget.thread.id}:${handoffTarget.mode}`}
           api={api} agents={agents} target={handoffTarget} draftKey={composerDraftKey} modelsByAgent={modelsByAgent}

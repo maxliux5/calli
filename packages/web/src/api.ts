@@ -457,6 +457,8 @@ export interface Thread {
   runningSince?: string | null;
   /** Why the thread stopped, while its status is `error`. Missing from older daemons. */
   failure?: { code: string | null; message: string; at: string } | null;
+  lastGood?: LastGoodConfig | null;
+  failureDiagnosis?: FailureDiagnosis | null;
   /** Shell command that continues this conversation in a terminal. Null before the first message. */
   resumeCommand: string | null;
   /** `cwd` with symlinks resolved, which is how agents report file paths. */
@@ -579,6 +581,19 @@ export const MAX_QUEUED = 5;
 export type TurnPart = { kind: 'person'; text: string } | { kind: 'lark' | 'worker' | 'meeting-prep'; count: number };
 /** A turn a channel started on the person's behalf (Lark batch, worker report, or supervision wakeup), not words they wrote. */
 export interface TurnChannel { kind: string; count: number; parts?: TurnPart[]; mode?: 'watch' | 'loop'; label?: string }
+export interface MessageOrigin { kind: 'lark' | 'schedule' | 'voice' | 'terminal' | 'channel' }
+export interface AttachedContextItem { label: string; text: string }
+export type RecoveryCode = 'model_unsupported' | 'not_logged_in' | 'auth_failed' | 'quota_exhausted' | 'gateway_error' | 'unknown';
+export interface LastGoodConfig { agent: string; model: string | null; effort: string | null; speed?: string | null; at: string }
+export interface FailureDiagnosis {
+  code: RecoveryCode;
+  agentLabel: string;
+  title: string;
+  hint: string;
+  rawError: string;
+  at: string;
+  canRestoreLastGood: boolean;
+}
 
 export interface QueuedMessage {
   channel?: TurnChannel;
@@ -2232,6 +2247,11 @@ export class Api {
     },
   ): Promise<Thread> {
     return this.request('PATCH', `/api/threads/${threadId}`, updates);
+  }
+
+  /** Restore the newest valid model configuration that completed a turn. */
+  restoreLastGood(threadId: string): Promise<{ restored: true; mode: 'updated'; config: LastGoodConfig; thread: Thread }> {
+    return this.request('POST', `/api/threads/${encodeURIComponent(threadId)}/restore-last-good`);
   }
 
   /** Dispatches a one-shot read-only reviewer for an idle branch in the same topic family. */
