@@ -13,6 +13,7 @@ import {
   type LarkResearchContext,
 } from '../src/channels/lark-self-trigger.js';
 import { LarkResearchCoordinator } from '../src/lark-research.js';
+import { localIso } from '../src/channels/lark-time.js';
 import { matchRepositoryRoute, resolveResearchRoute, type ResearchRouteMachine } from '../src/lark-research-router.js';
 import { Store } from '../src/store.js';
 import type { StoredEvent } from '../src/events.js';
@@ -22,6 +23,7 @@ const baseSettings: LarkChannelSettings = {
   workHours: { start: 9, end: 21, timeZone: 'Asia/Shanghai' },
   selfTriggers: { enabled: true, phrases: ['我看看', '我试试'], pollIntervalSec: 15 },
 };
+const TEST_START = Date.parse('2026-12-17T00:00:00.000Z');
 
 async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
   const started = Date.now();
@@ -31,7 +33,7 @@ async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<voi
   }
 }
 
-function setup(initial: object = {}, allowedWorkdirs?: string[]) {
+function setup(initial: object = {}, allowedWorkdirs?: string[], selfTriggerLookbackMs?: number) {
   const directory = mkdtempSync(join(tmpdir(), 'calli-self-trigger-test-'));
   const data = join(directory, 'fixture.json');
   const log = join(directory, 'calls.jsonl');
@@ -44,6 +46,7 @@ function setup(initial: object = {}, allowedWorkdirs?: string[]) {
     env: { ...process.env, FAKE_SELF_TRIGGER_DATA: data, FAKE_SELF_TRIGGER_LOG: log },
     now: () => clock,
     createResearch: async (context: LarkResearchContext) => { research.push(context); return { threadId: 'research-thread', turnId: 'turn-1' }; },
+    selfTriggerLookbackMs,
   };
   let channel = new LarkChannel(store, { directory: () => directory, manager: { allowedWorkdirs } } as any, options);
   return {
@@ -56,6 +59,19 @@ function setup(initial: object = {}, allowedWorkdirs?: string[]) {
     async restart() { await channel.dispose(); channel = new LarkChannel(store, { directory: () => directory, manager: { allowedWorkdirs } } as any, options); return channel; },
     async close() { await channel.dispose(); store.close(); rmSync(directory, { recursive: true, force: true }); },
   };
+}
+
+function searchStarts(h: ReturnType<typeof setup>): string[] {
+  return h.calls().filter(args => args[1] === '+messages-search')
+    .map(args => args[args.indexOf('--start') + 1]);
+}
+
+function cursorState(directory: string) {
+  const path = join(directory, '.calli/lark-self-trigger-cursors.json');
+  const file = JSON.parse(readFileSync(path, 'utf8')) as { identities: Record<string, Record<string, any>> };
+  const cursor = Object.values(file.identities)[0];
+  assert.ok(cursor, 'an identity cursor exists');
+  return { path, file, cursor };
 }
 
 test('whole-sentence matching strips mentions, invisible characters and incidental whitespace without joining English words', () => {
@@ -183,7 +199,7 @@ test('first scan never backfills; topic replies gather roots, links and images, 
         { message_id: 'other-person', thread_id: 'omt_topic', sender: { id: 'ou_other' }, content: '我看看' },
         { message_id: 'bare-trigger', content: '我看看' },
         { message_id: 'topic-trigger', thread_id: 'omt_topic', root_id: 'om_root', chat_id: 'oc_test', chat_name: '测试群',
-          sender: { name: '我' }, create_time: '1765929600000', content: '<at user_id="ou_bot">bot</at> 我看看哈。' },
+          sender: { name: '我' }, create_time: '2026-12-17T00:00:20.000Z', content: '<at user_id="ou_bot">bot</at> 我看看哈。' },
       ],
       messagesById: {
         'bare-trigger': { message_id: 'bare-trigger', content: '我看看' },
@@ -285,7 +301,7 @@ test('ordinary reply_to references trigger and message_position excludes later s
   try {
     h.channel.save(baseSettings);
     await h.channel.scanSelfTriggers();
-    const at = '1765929600000';
+    const at = String(TEST_START + 20_000);
     const trigger = {
       message_id: 'reply-position-trigger', chat_id: 'oc_test', reply_to: 'om_parent',
       message_position: '42', create_time: at, content: '@某人 我看看',
@@ -352,6 +368,141 @@ test("a long disabled period or downtime does not backfill old trigger messages"
     assert.equal(h.research.length, 0);
     assert.equal(h.calls().filter(args => args[1] === '+messages-search').length, 0);
     assert.equal(status.lastScanAt, '2026-12-17T00:16:00.000Z');
+  } finally { await h.close(); }
+});
+
+test('search indexing delay is recovered by overlap and seen IDs prevent a second research task', async () => {
+  const h = setup({}, undefined, 20_000);
+  try {
+    h.channel.save(baseSettings);
+    await h.channel.scanSelfTriggers();
+    const delayed = {
+      message_id: 'search-delayed', root_id: 'root-delayed', parent_id: 'root-delayed',
+      create_time: String(TEST_START + 4_000), content: '我看看',
+    };
+
+    h.advance(8);
+    h.config({ searchMessages: [] });
+    await h.channel.scanSelfTriggers();
+    assert.equal(h.research.length, 0);
+
+    h.advance(30);
+    h.config({ searchMessages: [delayed] });
+    const recovered = await h.channel.scanSelfTriggers();
+    assert.equal(recovered.count, 1);
+    assert.equal(recovered.lastError, null);
+    assert.equal(h.research.length, 1);
+    assert.equal(h.research[0].trigger.id, 'search-delayed');
+    let starts = searchStarts(h);
+    assert.equal(starts.length, 2);
+    assert.equal(Date.parse(starts[0]), TEST_START);
+    assert.equal(Date.parse(starts[1]), TEST_START, 'previous scan at T+8s minus 20s is clamped by floorAt');
+
+    h.advance(30);
+    const duplicate = await h.channel.scanSelfTriggers();
+    assert.equal(duplicate.count, 1);
+    assert.equal(h.research.length, 1, 'the overlapping row is suppressed by the durable seen ID');
+    starts = searchStarts(h);
+    assert.equal(starts.length, 3);
+    assert.equal(Date.parse(starts[2]), TEST_START + 18_000, 'later scans use previousScan minus lookbackMs');
+  } finally { await h.close(); }
+});
+
+test('floorAt prevents overlap from backfilling before first enable or a long downtime reset', async () => {
+  const h = setup();
+  try {
+    h.channel.save(baseSettings);
+    const beforeEnable = {
+      message_id: 'before-enable', root_id: 'root-before-enable', parent_id: 'root-before-enable',
+      create_time: String(TEST_START - 120_000), content: '我看看',
+    };
+    h.config({ searchMessages: [beforeEnable] });
+    await h.channel.scanSelfTriggers();
+    let state = cursorState(h.directory);
+    assert.equal(state.cursor.floorAt, new Date(TEST_START).toISOString());
+
+    h.advance(20);
+    await h.channel.scanSelfTriggers();
+    assert.equal(h.research.length, 0);
+    assert.equal(Date.parse(searchStarts(h)[0]), TEST_START);
+
+    const resetAt = TEST_START + 20_000 + 16 * 60_000;
+    h.advance(16 * 60);
+    const reset = await h.channel.scanSelfTriggers();
+    assert.equal(reset.lastScanAt, new Date(resetAt).toISOString());
+    state = cursorState(h.directory);
+    assert.equal(state.cursor.floorAt, new Date(resetAt).toISOString());
+    assert.equal(searchStarts(h).length, 1, 'the reset scan does not search');
+
+    h.advance(20);
+    h.config({
+      searchMessages: [{
+        message_id: 'before-reset', root_id: 'root-before-reset', parent_id: 'root-before-reset',
+        create_time: String(resetAt - 80_000), content: '我看看',
+      }],
+    });
+    const scanned = await h.channel.scanSelfTriggers();
+    assert.equal(scanned.count, 0);
+    assert.equal(scanned.lastError, null);
+    assert.equal(h.research.length, 0);
+    const starts = searchStarts(h);
+    assert.equal(starts.length, 2);
+    assert.equal(Date.parse(starts[1]), resetAt);
+    state = cursorState(h.directory);
+    assert.equal(state.cursor.floorAt, new Date(resetAt).toISOString());
+    assert.equal(state.cursor.lastScanAt, new Date(resetAt + 20_000).toISOString());
+  } finally { await h.close(); }
+});
+
+test('a legacy cursor without floorAt inherits lastScanAt and never opens a pre-upgrade lookback window', async () => {
+  const h = setup({}, undefined, 10 * 60_000);
+  try {
+    h.channel.save(baseSettings);
+    await h.channel.scanSelfTriggers();
+    const original = cursorState(h.directory);
+    const originalLastScanAt = original.cursor.lastScanAt as string;
+    delete original.cursor.floorAt;
+    writeFileSync(original.path, JSON.stringify(original.file));
+
+    await h.restart();
+    h.advance(20);
+    h.config({
+      searchMessages: [{
+        message_id: 'before-migration', root_id: 'root-before-migration', parent_id: 'root-before-migration',
+        create_time: String(TEST_START - 120_000), content: '我看看',
+      }],
+    });
+    const status = await h.channel.scanSelfTriggers();
+    assert.equal(status.lastError, null);
+    assert.equal(Date.parse(searchStarts(h)[0]), Date.parse(originalLastScanAt));
+    assert.equal(h.research.length, 0);
+    const migrated = cursorState(h.directory);
+    assert.equal(migrated.cursor.floorAt, originalLastScanAt);
+    assert.equal(migrated.cursor.lastScanAt, new Date(TEST_START + 20_000).toISOString());
+  } finally { await h.close(); }
+});
+
+test('minute-only create_time is never treated as precise evidence that a row predates floorAt', async () => {
+  const h = setup();
+  try {
+    const floorAt = TEST_START + 150_000;
+    h.time(new Date(floorAt).toISOString());
+    h.channel.save(baseSettings);
+    await h.channel.scanSelfTriggers();
+    const minuteOnly = localIso(new Date(TEST_START)).slice(0, 16).replace('T', ' ');
+    assert.ok(Date.parse(minuteOnly) < floorAt - 60_000, 'the fixture would be discarded if minute precision were treated as exact');
+
+    h.advance(20);
+    h.config({
+      searchMessages: [{
+        message_id: 'minute-only-time', root_id: 'root-minute-only-time', parent_id: 'root-minute-only-time',
+        create_time: minuteOnly, content: '我看看',
+      }],
+    });
+    const scanned = await h.channel.scanSelfTriggers();
+    assert.equal(scanned.count, 1);
+    assert.equal(h.research.length, 1);
+    assert.equal(h.research[0].trigger.id, 'minute-only-time');
   } finally { await h.close(); }
 });
 

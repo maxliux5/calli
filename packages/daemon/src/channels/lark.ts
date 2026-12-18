@@ -309,6 +309,7 @@ export class LarkChannel {
       timeoutMs?: number;
       materialTimeoutMs?: number;
       createResearch?: (context: LarkResearchContext) => Promise<LarkResearchStart | null>;
+      selfTriggerLookbackMs?: number;
     } = {}) {
     this.selfTrigger = new LarkSelfTrigger({
       directory: () => this.personal.directory(),
@@ -326,6 +327,7 @@ export class LarkChannel {
         if (!handler) throw new Error('personal_agent_unavailable');
         return handler(context);
       },
+      lookbackMs: this.options.selfTriggerLookbackMs,
     });
   }
   private now() { return this.options.now?.() ?? new Date(); }

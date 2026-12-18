@@ -70,6 +70,8 @@ export interface LarkResearchStart {
 type ObjectValue = Record<string, any>;
 type Cursor = {
   lastScanAt: string | null;
+  /** Earliest search start for this identity; reset whenever historical backfill is forbidden. */
+  floorAt?: string;
   seenMessageIds: string[];
   cooldowns: Record<string, string>;
   count: number;
@@ -89,6 +91,7 @@ const MAX_CONTEXT_CHARS = 12_000;
 const MAX_MESSAGE_CHARS = 1_800;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const COOLDOWN_MS = 5 * 60_000;
+const SEARCH_LOOKBACK_MS = 5 * 60_000;
 const HOUR_MS = 60 * 60_000;
 const MAX_CATCH_UP_MS = 15 * 60_000;
 const MAX_SEARCH_PAGES = 20;
@@ -251,6 +254,22 @@ function messageTime(value: unknown): string | null {
   const number = Number(raw);
   const date = new Date(Number.isFinite(number) ? number * (number < 1e11 ? 1000 : 1) : String(raw));
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+/** Return only epoch timestamps or second-precision date strings; minute-only values are too coarse for floor filtering. */
+function preciseMessageTime(row: ObjectValue): number | null {
+  const raw = row.create_time ?? row.created_at ?? row.timestamp;
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw.trim()))) {
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return null;
+    return value < 1e11 ? value * 1000 : value;
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/.test(text)) return null;
+  const value = Date.parse(text);
+  return Number.isFinite(value) ? value : null;
 }
 
 function messageUrl(row: ObjectValue): string | null {
@@ -421,6 +440,7 @@ export class LarkSelfTrigger {
     execute: (args: string[]) => Promise<string>;
     startResearch: (context: LarkResearchContext) => Promise<LarkResearchStart | null>;
     cooldownMs?: number;
+    lookbackMs?: number;
   }) {}
 
   private now(): Date { return this.options.now?.() ?? new Date(); }
@@ -505,8 +525,12 @@ export class LarkSelfTrigger {
     }
     const raw = this.cursorFile.identities[key];
     const lastScanAt = typeof raw?.lastScanAt === 'string' && Number.isFinite(Date.parse(raw.lastScanAt)) ? raw.lastScanAt : null;
+    const storedFloorAt = typeof raw?.floorAt === 'string' && Number.isFinite(Date.parse(raw.floorAt)) ? raw.floorAt : null;
+    // Old cursor files have no floor. Inherit their scan position so upgrading never opens a historical backfill window.
+    const floorAt = storedFloorAt ?? lastScanAt;
     const cursor: Cursor = {
       lastScanAt,
+      floorAt: floorAt ?? undefined,
       seenMessageIds: Array.isArray(raw?.seenMessageIds) ? raw.seenMessageIds.filter((id): id is string => validId(id)).slice(-MAX_SEEN) : [],
       cooldowns: object(raw?.cooldowns) as Record<string, string>,
       count: Number.isSafeInteger(raw?.count) && raw.count >= 0 ? raw.count : 0,
@@ -569,6 +593,7 @@ export class LarkSelfTrigger {
       // The first run for an identity starts at "now"; never backfill historical conversations.
       if (!cursor.lastScanAt) {
         cursor.lastScanAt = started;
+        cursor.floorAt = started;
         this.lastScanAt = started;
         await this.saveCursor();
         this.lastError = null;
@@ -578,12 +603,17 @@ export class LarkSelfTrigger {
       if (!Number.isFinite(previousScan) || startedAt.getTime() - previousScan > MAX_CATCH_UP_MS || previousScan - startedAt.getTime() > MAX_CATCH_UP_MS) {
         // Do not turn a long disabled period or downtime into a batch of historical research.
         cursor.lastScanAt = started;
+        cursor.floorAt = started;
         this.lastScanAt = started;
         await this.saveCursor();
         this.lastError = null;
         return this.status();
       }
-      const since = localIso(new Date(cursor.lastScanAt));
+      const floorMs = cursor.floorAt ? Date.parse(cursor.floorAt) : previousScan;
+      const lookbackMs = this.options.lookbackMs ?? SEARCH_LOOKBACK_MS;
+      // Re-scan an overlap because search indexing can make a new message visible several polls later.
+      const windowStart = Math.max(floorMs, previousScan - lookbackMs);
+      const since = localIso(new Date(windowStart));
       const rows = await this.searchRows(identity, since);
       const seen = new Set(cursor.seenMessageIds);
       let advanced = true;
@@ -592,6 +622,8 @@ export class LarkSelfTrigger {
         const id = row.message_id ?? row.id;
         if (!validId(id) || seen.has(id)) continue;
         seen.add(id);
+        const createdAt = preciseMessageTime(row);
+        if (createdAt !== null && createdAt < floorMs - 60_000) { this.remember(cursor, id); continue; }
         if (senderOpenId(row) !== identity) { this.remember(cursor, id); continue; }
         const phrase = matchSelfTriggerPhrase(contentText(row.content ?? row.body?.content ?? row.text ?? ''), this.options.settings().selfTriggers.phrases);
         if (!phrase) { this.remember(cursor, id); continue; }
