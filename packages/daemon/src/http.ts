@@ -236,51 +236,55 @@ const STATIC_COMPRESS_MIN = 1024;
 const STATIC_CACHE_MAX_ENTRIES = 64;
 const STATIC_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 type StaticEncoding = 'br' | 'gzip';
-const compressedStatic = new Map<string, Buffer>();
+const compressedStatic = new Map<string, Buffer | null>();
 let compressedStaticBytes = 0;
 
-/** True when the request accepts this coding; an explicit q=0 beats a wildcard. */
-function acceptsEncoding(header: string | undefined, encoding: StaticEncoding): boolean {
+/** This coding's q weight, with an explicit parameter beating a wildcard. */
+function encodingQuality(header: string | undefined, encoding: StaticEncoding): number {
   let explicit: number | undefined;
-  let wildcard = 0;
+  let wildcard: number | undefined;
   for (const part of String(header ?? '').split(',')) {
-    const [name, ...params] = part.trim().split(';');
+    const [rawName, ...params] = part.split(';');
+    const name = rawName.trim().toLowerCase();
     if (!name) continue;
     let quality = 1;
     for (const param of params) {
-      const [key, value] = param.trim().split('=');
-      if (key?.toLowerCase() === 'q') {
-        const parsed = Number.parseFloat(value ?? '');
-        quality = Number.isFinite(parsed) ? parsed : 0;
+      const [rawKey, value] = param.split('=');
+      if (rawKey?.trim().toLowerCase() === 'q') {
+        const parsed = Number.parseFloat((value ?? '').trim());
+        // Ignore a malformed q parameter and keep its default weight.
+        if (Number.isFinite(parsed)) quality = parsed;
       }
     }
-    if (name.toLowerCase() === encoding) explicit = quality;
+    if (name === encoding) explicit = quality;
     else if (name === '*') wildcard = quality;
   }
-  return (explicit ?? wildcard) > 0;
+  return explicit ?? wildcard ?? 0;
 }
 
-function cachedStatic(key: string): Buffer | undefined {
+function cachedStatic(key: string): Buffer | null | undefined {
   const hit = compressedStatic.get(key);
-  if (!hit) return undefined;
+  if (hit === undefined) return undefined;
   // LRU: refresh insertion order on a hit.
   compressedStatic.delete(key);
   compressedStatic.set(key, hit);
   return hit;
 }
 
-function cacheStatic(key: string, data: Buffer): void {
-  if (data.length > STATIC_CACHE_MAX_BYTES) return;
+function cacheStatic(key: string, data: Buffer | null): void {
+  if (data && data.length > STATIC_CACHE_MAX_BYTES) return;
   const previous = compressedStatic.get(key);
   if (previous) compressedStaticBytes -= previous.length;
+  // Delete first so overwriting an entry also makes it the newest in LRU order.
+  compressedStatic.delete(key);
   compressedStatic.set(key, data);
-  compressedStaticBytes += data.length;
+  compressedStaticBytes += data?.length ?? 0;
   while (compressedStatic.size > STATIC_CACHE_MAX_ENTRIES || compressedStaticBytes > STATIC_CACHE_MAX_BYTES) {
     const oldest = compressedStatic.keys().next().value;
     if (oldest === undefined) break;
     const removed = compressedStatic.get(oldest)!;
     compressedStatic.delete(oldest);
-    compressedStaticBytes -= removed.length;
+    compressedStaticBytes -= removed?.length ?? 0;
   }
 }
 
@@ -311,25 +315,41 @@ function serveStatic(req: IncomingMessage, res: ServerResponse, webDir: string, 
   };
   // Range requests keep the original byte representation; the download route handles ranges for
   // thread files, and static assets are normally fetched whole.
-  const wantEncoding = compressible && !req.headers.range
-    ? (acceptsEncoding(req.headers['accept-encoding'], 'br') ? 'br'
-      : acceptsEncoding(req.headers['accept-encoding'], 'gzip') ? 'gzip' : null)
-    : null;
-  if (!wantEncoding) {
-    res.writeHead(200, { ...headers, 'Content-Length': info.size });
+  let wantEncoding: StaticEncoding | null = null;
+  if (compressible && !req.headers.range) {
+    const accepted = req.headers['accept-encoding'];
+    const brQuality = encodingQuality(accepted, 'br');
+    const gzipQuality = encodingQuality(accepted, 'gzip');
+    if (brQuality > 0 && brQuality >= gzipQuality) wantEncoding = 'br';
+    else if (gzipQuality > 0) wantEncoding = 'gzip';
+  }
+  const sendIdentity = (raw?: Buffer): void => {
+    res.writeHead(200, { ...headers, 'Content-Length': raw?.length ?? info.size });
     if (req.method === 'HEAD') res.end();
+    else if (raw) res.end(raw);
     else createReadStream(file).pipe(res);
+  };
+  if (!wantEncoding) {
+    sendIdentity();
     return;
   }
 
   const key = `${file}\0${info.mtimeMs}\0${info.size}\0${wantEncoding}`;
   let payload = immutable ? cachedStatic(key) : undefined;
-  if (!payload) {
-    const raw = readFileSync(file);
-    payload = wantEncoding === 'br'
+  let raw: Buffer | undefined;
+  if (payload === undefined) {
+    raw = readFileSync(file);
+    const compressed = wantEncoding === 'br'
       ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } })
       : gzipSync(raw);
+    // High-entropy text can grow under compression. Cache null so a hashed asset is not
+    // recompressed on every request, but still send its original bytes.
+    payload = compressed.length < raw.length ? compressed : null;
     if (immutable) cacheStatic(key, payload);
+  }
+  if (payload === null) {
+    sendIdentity(raw);
+    return;
   }
   res.writeHead(200, {
     ...headers,

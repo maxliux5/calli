@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
+import { randomBytes } from 'node:crypto';
 import { createHttpServer } from '../src/http.js';
 
 const source = `console.log("static compression fixture");\n${'// padding so this asset passes the one-kilobyte threshold\n'.repeat(40)}`;
@@ -103,6 +104,47 @@ test('static compression leaves images, fonts and small files uncompressed', asy
   assert.equal(html.headers['content-encoding'], 'br');
   assert.equal(html.headers['cache-control'], 'no-cache');
   assert.equal(brotliDecompressSync(html.body).toString(), source);
+});
+
+test('Accept-Encoding OWS, q weights, unknown codings and Range choose the right representation', async t => {
+  const { webDir, request } = await fixture(t);
+  writeFileSync(join(webDir, 'assets', 'weights.js'), source);
+  const path = '/assets/weights.js';
+
+  // OWS before ';' must keep the explicit br;q=0 from being mistaken for an unknown name.
+  const spacedZero = await request(path, { 'Accept-Encoding': 'br ; q=0, *' });
+  assert.equal(spacedZero.headers['content-encoding'], 'gzip');
+  assert.equal(gunzipSync(spacedZero.body).toString(), source);
+
+  const relative = await request(path, { 'Accept-Encoding': 'gzip;q=1, br;q=0.5' });
+  assert.equal(relative.headers['content-encoding'], 'gzip');
+
+  const unknown = await request(path, { 'Accept-Encoding': 'foobar' });
+  assert.equal(unknown.headers['content-encoding'], undefined);
+  assert.equal(unknown.body.toString(), source);
+
+  // Static Range requests keep the existing whole-file 200 identity response.
+  const range = await request(path, { 'Accept-Encoding': 'br', Range: 'bytes=0-99' });
+  assert.equal(range.status, 200);
+  assert.equal(range.headers['content-encoding'], undefined);
+  assert.equal(Number(range.headers['content-length']), Buffer.byteLength(source));
+  assert.equal(range.body.toString(), source);
+});
+
+test('assets that do not shrink under compression fall back to the original bytes', async t => {
+  const { webDir, request } = await fixture(t);
+  const bytes = randomBytes(8192);
+  writeFileSync(join(webDir, 'assets', 'no-gain.svg'), bytes);
+  const path = '/assets/no-gain.svg';
+  // Two requests exercise both the compression miss and the cached null ("do not compress") hit.
+  for (let i = 0; i < 2; i++) {
+    const res = await request(path, { 'Accept-Encoding': 'br' });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['content-encoding'], undefined);
+    assert.equal(res.headers.vary, 'Accept-Encoding');
+    assert.equal(Number(res.headers['content-length']), bytes.length);
+    assert.deepEqual(res.body, bytes);
+  }
 });
 
 test('static path traversal is still rejected and a missing UI still 404s', async t => {
