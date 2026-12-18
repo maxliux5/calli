@@ -52,6 +52,7 @@ test('read-only checker gate allows local read tools and narrowly whitelisted co
     'git ls-tree -r HEAD',
     'git cat-file -p HEAD:package.json',
     'git grep -n "classifyApprovalRisk" packages/daemon/src',
+    'git grep --extended-regexp "approval|risk" packages/daemon/src',
     'git blame -L 10,20 packages/daemon/src/threads.ts',
     'git shortlog -sne HEAD~3..HEAD',
     'git describe --tags --always',
@@ -80,6 +81,8 @@ test('read-only checker gate allows local read tools and narrowly whitelisted co
     'cat package.json',
     'nl -ba packages/daemon/src/threads.ts',
     'sort -u values.txt',
+    'sort --reverse --unique values.txt',
+    'sort -k1,1nr values.txt',
     'uniq sorted.txt',
     'cut -d: -f1 file.txt',
     'echo abc | tr a-z A-Z',
@@ -114,6 +117,8 @@ test('read-only checker gate allows local read tools and narrowly whitelisted co
     'npm test -w @calli/daemon',
     'npm run test:unit --workspace @calli/daemon -- --runInBand',
     'npm test -- --test-name-pattern approval',
+    'npm test -- test/readonly-checker-gate.test.ts',
+    'npm run typecheck -- --pretty false',
     'npx tsc --noEmit',
     'tsc --noEmit',
     'npm exec -- tsc --noEmit',
@@ -123,9 +128,11 @@ test('read-only checker gate allows local read tools and narrowly whitelisted co
     'node_modules/.bin/tsx --test test/readonly-checker-gate.test.ts',
     '../../node_modules/.bin/tsx --test test/readonly-checker-gate.test.ts',
     'node --test test/readonly-checker-gate.test.ts',
+    'node --test --test-reporter=spec test/readonly-checker-gate.test.ts',
     'node --test test/readonly-checker-gate.test.ts 2>&1 || true',
     'node --test test/readonly-checker-gate.test.ts 2>/dev/null',
     'vitest run test/unit',
+    'vitest run --reporter=default test/unit',
     'npx vitest run test/unit',
     'cd /tmp/repo && git status --short',
     'cd /tmp/repo && npm run check:publish',
@@ -229,6 +236,8 @@ test('read-only checker gate rejects writes, red lines, sensitive paths and shel
     'sort -o out.txt in.txt',
     'sort --output=/tmp/out in.txt',
     'sort --compress-program=/tmp/evil in.txt',
+    'sort -T /tmp/sort-cache in.txt',
+    'sort --temp-directory=/tmp/sort-cache in.txt',
     'uniq input.txt output.txt',
     'file -C magic.mgc',
     '$(touch /tmp/pwn)',
@@ -261,6 +270,59 @@ test('read-only checker gate rejects writes, red lines, sensitive paths and shel
     'rg --pre /tmp/evil foo',
     'git cat-file --filters HEAD:blob',
     'cat .env*',
+    // P0-1: test runner preload, config, setup, custom reporters and outside-repo targets.
+    'node --test --require /tmp/pwn.js',
+    'node --test -r /tmp/pwn.js',
+    'node --test --import /tmp/pwn.js',
+    'node --test --loader /tmp/pwn.mjs',
+    'node --test --experimental-loader=/tmp/pwn.mjs',
+    'node --test /tmp/pwn.test.js',
+    'node --test ../outside.test.js',
+    'node --test ~/pwn.test.js',
+    'npx tsx --test /tmp/pwn.test.ts',
+    'npx vitest run --config /tmp/pwn.config.ts',
+    'vitest run -c /tmp/pwn.config.ts',
+    'vitest run --setupFiles=/tmp/pwn.js',
+    'vitest run --globalSetup /tmp/pwn.js',
+    'vitest run --reporter=/tmp/custom-reporter.js',
+    'vitest run --outputFile=/tmp/vitest.json',
+    'node --test --test-reporter=/tmp/reporter.js',
+    'node --test --test-reporter-destination=/tmp/report.txt',
+    'node --test --experimental-test-coverage test/foo.test.js',
+    'npm test -- --require /tmp/pwn.js',
+    'npm run test:unit -- --setupFiles=/tmp/pwn.js',
+    'npm test -- /tmp/pwn.test.js',
+    // P0-3: tsc trace/profile/build-info and emit options.
+    'tsc --noEmit --generateTrace /tmp/pwn-trace',
+    'tsc --noEmit --generateCpuProfile /tmp/pwn.cpuprofile',
+    'tsc --noEmit --tsBuildInfoFile /tmp/x.tsbuildinfo',
+    'tsc --noEmit --incremental',
+    'tsc --noEmit --outDir /tmp/out',
+    'npm run typecheck -- --generateTrace /tmp/pwn-trace',
+    'npm run typecheck -- --generateCpuProfile /tmp/pwn.cpuprofile',
+    // P0-2: unambiguous abbreviations of Git execution/output options.
+    'git grep --open-files-in-page=/bin/echo foo',
+    'git log --ext-dif',
+    'git show --textco',
+    'git diff --ou=/tmp/pwn.patch',
+    // P0-3: sort long abbreviations and compressor/temp/file-list options.
+    'sort --o=/dev/null /dev/null',
+    'sort --out=/tmp/pwn.txt input',
+    'sort --compress-prog=/tmp/pwn input',
+    'sort -ro /tmp/pwn input',
+    'sort --temp-directory=/tmp/pwn input',
+    'sort --files0-from=/tmp/list input',
+    // P0-4: ANSI-C quoting hides encoded sensitive paths from naive scanning.
+    "cat $'\\x2eenv'",
+    "cat $'\\x2froot\\x2f.ssh\\x2fid_rsa'",
+    // P1-1/P1-2: branch creation and attached fd exec flags.
+    'git branch new-feature',
+    'fd -xecho foo',
+    'fd -Xecho foo',
+    // P1-3: Calli private settings, denylist and hub database.
+    'cat ~/.config/calli/publish-denylist',
+    'cat hub.db',
+    'cat ~/.local/state/remote-agent-hub/hub.db',
   ];
   for (const command of commands) expectDecision(command, 'reject_write');
 
@@ -288,10 +350,10 @@ test('unknown or ambiguous checker operations wait for a human', () => {
     'npx evil-package',
     '/tmp/evil/git status',
     'git diff $ARGS',
+    'echo ${HOME}',
     'echo "unterminated',
     'sed -n "y/abc/def/" f',
     'sed -f script.sed f',
-    'sort -T /tmp/sort-cache in.txt',
   ];
   for (const command of commands) expectDecision(command, 'ask_human');
 
@@ -380,6 +442,24 @@ function approvalRequest(command: string, withAlways = false, withOnce = true) {
   };
 }
 
+function approvalRequestWithKinds(command: string, kinds: string[]) {
+  const meta: Record<string, [string, string]> = {
+    allow_once: ['once', 'Allow once'],
+    allow_session: ['session', 'Allow session'],
+    allow_always: ['always', 'Always allow'],
+    reject_once: ['deny', 'Reject once'],
+    reject_always: ['rejectAlways', 'Reject always'],
+  };
+  return {
+    ...approvalRequest(command),
+    options: kinds.map((kind) => ({
+      optionId: meta[kind]?.[0] ?? kind,
+      name: meta[kind]?.[1] ?? kind,
+      kind,
+    })),
+  };
+}
+
 const editApproval = {
   title: 'Edit source file',
   options: [
@@ -403,9 +483,10 @@ test('TopicSupervision auto-allows checker reads, rejects writes, and leaves unk
       return;
     }
     if (text.includes('你是独立的防漂移检查员')) {
-      decisions.push({ phase: 'drift-always-only', decision: await hooks.requestApproval!(approvalRequest('git log -3', true, false)) });
+      decisions.push({ phase: 'drift-always-only', decision: await hooks.requestApproval!(approvalRequestWithKinds('git log -3', ['allow_session', 'allow_always', 'reject_once'])) });
       decisions.push({ phase: 'drift-read', decision: await hooks.requestApproval!(approvalRequest('git status --short', true)) });
       decisions.push({ phase: 'drift-write', decision: await hooks.requestApproval!(approvalRequest('git commit -m "unexpected"')) });
+      decisions.push({ phase: 'drift-reject-always', decision: await hooks.requestApproval!(approvalRequestWithKinds('git add .', ['allow_once', 'reject_always'])) });
       hooks.emit({
         type: 'message.delta',
         data: { text: '<calli-drift>{"verdict":"aligned","score":"on_track","summary":"ok","gaps":[],"nextAction":"accept"}</calli-drift>' },
@@ -464,22 +545,31 @@ test('TopicSupervision auto-allows checker reads, rejects writes, and leaves unk
       && h.manager.pendingApprovals(checkerId)[0]!.title.includes('git log'));
     const alwaysOnly = h.manager.pendingApprovals(checkerId)[0]!;
     supervision.recoverReadOnlyCheckerApprovals();
-    assert.equal(h.manager.pendingApprovals(checkerId).length, 1, 'allow_always alone is never selected');
+    assert.equal(h.manager.pendingApprovals(checkerId).length, 1, 'allow_session/allow_always are never selected');
     assert.throws(
       () => supervision.answer(main.id, { target: checkerId, requestId: alwaysOnly.approvalId }),
       /盲审员没有主对话代答/,
     );
-    // The person explicitly rejects the permanent-allow request so the scripted turn can continue.
+    // The person explicitly rejects the non-single-use allow request so the script can continue.
     h.manager.resolveApproval(alwaysOnly.approvalId, { optionId: 'deny' });
     await waitFor(() => decisions.some((d) => d.phase === 'drift-write'));
     assert.deepEqual(decisions.find((d) => d.phase === 'drift-read')!.decision, { optionId: 'once' });
     assert.deepEqual(decisions.find((d) => d.phase === 'drift-write')!.decision, { optionId: 'deny' });
+
+    await waitFor(() => h.manager.pendingApprovals(checkerId).some((a) => a.title.includes('git add')));
+    const rejectAlways = h.manager.pendingApprovals(checkerId).find((a) => a.title.includes('git add'))!;
+    supervision.handleReadOnlyCheckerApproval(checkerId);
+    assert.equal(h.manager.pendingApprovals(checkerId).length, 1, 'reject_always alone is never selected');
+    h.manager.resolveApproval(rejectAlways.approvalId, { optionId: 'rejectAlways' });
+
     const driftResolved = h.store.listEventsOfType(checkerId, 'approval.resolved')
       .filter((event) => (event.data.answeredBy as any)?.reason?.includes('只读检查自动'));
     assert.equal(driftResolved.length, 2);
     for (const event of driftResolved) {
       assert.equal((event.data.answeredBy as any).threadId, main.id);
       assert.notEqual((event.data.decision as any).optionId, 'always');
+      assert.notEqual((event.data.decision as any).optionId, 'session');
+      assert.notEqual((event.data.decision as any).optionId, 'rejectAlways');
     }
     assert.equal(supervision.driftFor(child.id)?.autoApprove, false);
   } finally {

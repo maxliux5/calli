@@ -24,7 +24,7 @@ const ask = (reason: string): Verdict => ({ decision: 'ask_human', reason });
 
 // Reuses the existing sensitive-location list and adds dotenv, key and credential files. The
 // negative look-ahead keeps .env.example/.env.sample/.env.template readable.
-const EXTRA_SENSITIVE_PATH_RE = /(?:^|[/\\\s"'`=:])\.env(?:\.(?!(?:example|sample|template|dist)(?=$|[.\s"'`/\\]))[A-Za-z0-9_-]+)*(?=$|[\s"'`/\\;|&<>)*?]|$)|(?:^|[/\\])\.envrc(?=$|[\s"'`/\\])|(?:^|[/\\])id_(?:rsa|dsa|ecdsa|ed25519)(?=$|[\s"'`/\\])|(?:^|[/\\])(?:credentials|secrets?)(?:\.(?:json|ya?ml|toml|ini|txt))?(?=$|[\s"'`/\\])|\.(?:pem|p12|pfx|key)(?=$|[\s"'`/\\])|(?:^|[/\\])[A-Za-z0-9_.-]*(?:access[-_]?token|auth[-_]?token|refresh[-_]?token|api[-_]?key|client[-_]?secret)[A-Za-z0-9_.-]*\.(?:json|ya?ml|toml|ini|txt|env)(?=$|[\s"'`/\\])|(?:^|[\s"'`=:])\/(?:etc|root|boot|sys|proc)(?=$|[/\s"'`;|&<>)]|$)/i;
+const EXTRA_SENSITIVE_PATH_RE = /(?:^|[/\\\s"'`=:])\.env(?:\.(?!(?:example|sample|template|dist)(?=$|[.\s"'`/\\]))[A-Za-z0-9_-]+)*(?=$|[\s"'`/\\;|&<>)*?]|$)|(?:^|[/\\])\.envrc(?=$|[\s"'`/\\])|(?:^|[/\\])id_(?:rsa|dsa|ecdsa|ed25519)(?=$|[\s"'`/\\])|(?:^|[/\\])(?:credentials|secrets?)(?:\.(?:json|ya?ml|toml|ini|txt))?(?=$|[\s"'`/\\])|\.(?:pem|p12|pfx|key)(?=$|[\s"'`/\\])|(?:^|[/\\])[A-Za-z0-9_.-]*(?:access[-_]?token|auth[-_]?token|refresh[-_]?token|api[-_]?key|client[-_]?secret)[A-Za-z0-9_.-]*\.(?:json|ya?ml|toml|ini|txt|env)(?=$|[\s"'`/\\])|(?:^|[\s"'`=:])\/(?:etc|root|boot|sys|proc)(?=$|[/\s"'`;|&<>)]|$)|(?:^|[/\\\s"'`=:])(?:publish-denylist|hub\.db(?:-(?:wal|shm))?|\.config[/\\]calli|\.local[/\\]state[/\\]remote-agent-hub)(?=$|[\s"'`/\\;|&<>)]|$)/i;
 
 function touchesSensitivePath(text: string): boolean {
   return SENSITIVE_PATH_RE.test(text) || EXTRA_SENSITIVE_PATH_RE.test(text);
@@ -65,7 +65,7 @@ type LexResult =
   | { ok: false; verdict: Verdict };
 
 function isExpansionNext(ch: string | undefined): boolean {
-  return Boolean(ch && /[A-Za-z0-9_?#$*@!]/.test(ch));
+  return Boolean(ch && /[A-Za-z0-9_?#$*@!{]/.test(ch));
 }
 
 /**
@@ -123,6 +123,9 @@ function lexShell(command: string): LexResult {
         if (c === '`' || (c === '$' && command[i + 1] === '(')) {
           return { ok: false, verdict: reject('禁止命令替换或反引号执行') };
         }
+        if (c === '$' && (command[i + 1] === "'" || command[i + 1] === '"')) {
+          return { ok: false, verdict: reject('禁止 ANSI-C 或本地化引号编码') };
+        }
         if (c === '$' && isExpansionNext(command[i + 1])) expansion = true;
         if (c === '\\' && i + 1 < command.length) {
           value += command[i + 1];
@@ -148,6 +151,9 @@ function lexShell(command: string): LexResult {
       }
       if (c === '`' || (c === '$' && command[i + 1] === '(')) {
         return { ok: false, verdict: reject('禁止命令替换或反引号执行') };
+      }
+      if (c === '$' && (command[i + 1] === "'" || command[i + 1] === '"')) {
+        return { ok: false, verdict: reject('禁止 ANSI-C 或本地化引号编码') };
       }
       if ((c === '<' || c === '>') && command[i + 1] === '(') {
         return { ok: false, verdict: reject('禁止进程替换') };
@@ -185,19 +191,131 @@ function skipWorkspaceOption(args: string[], i: number): number | null {
   return null;
 }
 
-function validateTsc(args: string[]): Verdict {
-  const noEmit = args.some((arg) => arg === '--noEmit' || arg === '--noEmit=true');
-  const emits = args.some((arg) =>
-    arg === '--build' || arg === '-b'
-    || arg === '--noEmit=false'
-    || arg.startsWith('--outDir') || arg.startsWith('--outFile') || arg.startsWith('--out=')
-    || arg === '--out' || arg.startsWith('--declarationDir') || arg.startsWith('--tsBuildInfoFile'));
-  if (emits) return reject('TypeScript 命令可能写入编译产物');
-  if (!noEmit) return ask('tsc 只有显式 --noEmit 才允许自动执行');
-  if (args.some((arg, index) => arg === '--noEmit' && args[index + 1] === 'false')) {
-    return reject('禁止关闭 --noEmit');
+function safeRepoRelativePath(value: string): boolean {
+  if (!value || value.startsWith('-') || value.startsWith('/') || value.startsWith('~') || /^[A-Za-z]:[\\/]/.test(value)) {
+    return false;
   }
+  return !value.replace(/\\/g, '/').split('/').includes('..');
+}
+
+const TSC_WRITE_OPTION_RE = /^--(?:build|generateTrace|generateCpuProfile|tsBuildInfoFile|incremental|composite|outDir|outFile|out$|declaration|declarationDir|emitDeclarationOnly|sourceMap|inlineSourceMap)/i;
+
+function validateTsc(args: string[], requireNoEmit = true): Verdict {
+  let noEmit = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--noEmit') {
+      if (args[i + 1] === 'false') return reject('禁止关闭 --noEmit');
+      noEmit = true;
+      continue;
+    }
+    if (arg === '--noEmit=true') {
+      noEmit = true;
+      continue;
+    }
+    if (arg === '--noEmit=false' || arg === '-b' || TSC_WRITE_OPTION_RE.test(arg)) {
+      return reject(`tsc 参数可能写入产物或执行构建：${arg}`);
+    }
+    if (arg === '-p' || arg === '--project') {
+      const project = args[++i];
+      if (!project) return ask(`${arg} 缺少项目路径`);
+      if (!safeRepoRelativePath(project)) return reject('tsc 项目路径必须是仓库内相对路径');
+      continue;
+    }
+    if (arg.startsWith('--project=')) {
+      const project = arg.slice('--project='.length);
+      if (!safeRepoRelativePath(project)) return reject('tsc 项目路径必须是仓库内相对路径');
+      continue;
+    }
+    if (arg === '--pretty' || arg === '--skipLibCheck') {
+      if (args[i + 1] === 'true' || args[i + 1] === 'false') i++;
+      continue;
+    }
+    if (/^--(?:pretty|skipLibCheck)=(?:true|false)$/.test(arg)) continue;
+    if (arg === '--listFilesOnly' || arg === '--listFilesOnly=true') continue;
+    return ask(`未列入只读白名单的 tsc 参数：${arg}`);
+  }
+  if (requireNoEmit && !noEmit) return ask('tsc 只有显式 --noEmit 才允许自动执行');
   return allow('只读类型检查命令');
+}
+
+type TestRunner = 'node' | 'vitest' | 'npm-test';
+
+const NODE_TEST_VALUE_OPTIONS = new Set([
+  '--test-name-pattern', '--test-skip-pattern', '--test-concurrency', '--test-timeout', '--test-shard',
+]);
+const NODE_TEST_FLAG_OPTIONS = new Set([
+  '--test', '--test-only', '--test-force-exit', '--test-isolation=none', '--test-isolation=process',
+]);
+const VITEST_VALUE_OPTIONS = new Set(['-t', '--testNamePattern', '--test-name-pattern']);
+const VITEST_FLAG_OPTIONS = new Set([
+  '--run', '--silent', '--no-color', '--passWithNoTests', '--bail', '--sequence.shuffle=false',
+]);
+const SAFE_REPORTERS = new Set([
+  'default', 'verbose', 'dot', 'json', 'junit', 'tap', 'spec', 'github-actions', 'hanging-process',
+]);
+
+function testOptionExecutionRisk(arg: string, runner: TestRunner): string | null {
+  if (arg === '-r' || /^-r.+/.test(arg) || /^--(?:require|import|loader|experimental-loader)(?:=|$)/.test(arg)) {
+    return `${arg} 可能预加载或执行外部模块`;
+  }
+  if (/^-c.*$/.test(arg) || /^--config(?:File)?(?:=|$)/i.test(arg)) {
+    return `${arg} 可能加载外部测试配置`;
+  }
+  if (/^--(?:setupFiles|setup-files|globalSetup|global-setup)(?:=|$)/i.test(arg)) {
+    return `${arg} 可能执行外部 setup 文件`;
+  }
+  if (/^--inspect/.test(arg)) return `${arg} 开放调试执行入口`;
+  if (/^--(?:outputFile|output-file|test-reporter-destination|coverage|experimental-test-coverage)(?:=|$|\.)/i.test(arg)) {
+    return `${arg} 可能写入报告或覆盖率文件`;
+  }
+  if (runner !== 'node' && (arg === '-u' || arg === '--update' || /^--update(?:Snapshot|Snapshots)?(?:=|$)/i.test(arg))) {
+    return `${arg} 会更新快照或写入测试产物`;
+  }
+  return null;
+}
+
+function validateTestReporter(value: string): boolean {
+  return value.split(',').every((reporter) => SAFE_REPORTERS.has(reporter.trim()));
+}
+
+/** Strict test-runner args: no preload/config/setup/custom reporter/output modules. */
+function validateTestRunnerArgs(args: string[], runner: TestRunner): Verdict {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') continue;
+    const executionRisk = testOptionExecutionRisk(arg, runner);
+    if (executionRisk) return reject(executionRisk);
+
+    if (!arg.startsWith('-')) {
+      if (!safeRepoRelativePath(arg)) {
+        return reject(`测试目标必须是仓库内相对路径或名称：${arg}`);
+      }
+      continue;
+    }
+
+    const eq = arg.indexOf('=');
+    const name = eq >= 0 ? arg.slice(0, eq) : arg;
+    const inlineValue = eq >= 0 ? arg.slice(eq + 1) : undefined;
+
+    if (name === '--reporter' || name === '--test-reporter' || name === '--testReporters') {
+      const reporter = inlineValue ?? args[++i];
+      if (!reporter || !validateTestReporter(reporter)) {
+        return reject(`自定义 reporter 可能加载外部代码或写文件：${reporter ?? '(空)'}`);
+      }
+      continue;
+    }
+
+    if (NODE_TEST_VALUE_OPTIONS.has(name) || VITEST_VALUE_OPTIONS.has(name)) {
+      const value = inlineValue ?? args[++i];
+      if (!value) return ask(`${name} 缺少参数值`);
+      continue;
+    }
+    if (runner === 'npm-test' && arg === '--runInBand') continue;
+    if (NODE_TEST_FLAG_OPTIONS.has(arg) || VITEST_FLAG_OPTIONS.has(arg)) continue;
+    return ask(`未列入只读白名单的测试参数：${arg}`);
+  }
+  return allow('仓库内只读测试命令');
 }
 
 function validateNodeTest(command: 'node' | 'tsx', args: string[]): Verdict {
@@ -205,7 +323,12 @@ function validateNodeTest(command: 'node' | 'tsx', args: string[]): Verdict {
     return ask('内联脚本需要人工审批');
   }
   if (!args.includes('--test')) return ask(`${command} 只有 --test 模式才允许自动执行`);
-  return allow('只读测试命令');
+  return validateTestRunnerArgs(args, 'node');
+}
+
+function validateVitest(args: string[]): Verdict {
+  if (args[0] !== 'run') return ask('vitest 只允许 run 模式');
+  return validateTestRunnerArgs(args.slice(1), 'vitest');
 }
 
 const GIT_WRITE_SUBCOMMANDS = new Set([
@@ -239,8 +362,11 @@ function validateGitBranch(args: string[]): Verdict {
     if (arg.startsWith('-')) return ask(`未确认的 git branch 参数：${arg}`);
     positional++;
   }
-  if (positional > 0 && !args.some((arg) => arg === '--list' || arg === '-l' || arg.startsWith('--contains') || arg.startsWith('--merged') || arg.startsWith('--no-merged'))) {
-    return ask('git branch 带位置参数时可能创建或修改分支');
+  const queryMode = args.some((arg) => arg === '--list' || arg === '-l' || arg === '-a' || arg === '--all'
+    || arg === '-r' || arg === '--remotes' || arg === '--show-current'
+    || arg.startsWith('--contains') || arg.startsWith('--merged') || arg.startsWith('--no-merged'));
+  if (positional > 0 && !queryMode) {
+    return reject('git branch 带位置参数且不是查询模式，会创建或修改分支');
   }
   return allow('只读 git branch 查询');
 }
@@ -311,17 +437,16 @@ function validateGit(args: string[]): Verdict {
   if (!GIT_READ_SUBCOMMANDS.has(sub)) return ask(`未列入只读白名单的 git 子命令：${sub}`);
 
   for (const arg of rest) {
-    if (arg === '--output' || arg.startsWith('--output=')) {
-      return reject('git --output 会把输出写入文件');
+    // Git accepts unambiguous long-option abbreviations. Reject every prefix that could resolve
+    // to an output writer, pager, external converter or config loader.
+    if (arg === '--o' || /^--(?:ou|open|ext(?:$|-d)|external|textc|exec|config|paginate|pager|upload-pack|receive-pack)/i.test(arg)) {
+      return reject(`git 选项可能写文件、执行外部程序或注入配置：${arg}`);
     }
-    if (arg === '--ext-diff' || arg === '--textconv') {
-      return reject(`git ${arg} 可能执行仓库配置的外部转换器`);
+    if (sub === 'grep' && (arg === '-O' || arg.startsWith('-O'))) {
+      return reject('git grep 的 -O pager 参数可能执行外部程序');
     }
-    if (sub === 'grep' && (arg === '-O' || arg.startsWith('-O') || arg === '--open-files-in-pager' || arg.startsWith('--open-files-in-pager='))) {
-      return reject('git grep 的 pager 参数可能执行外部程序');
-    }
-    if (sub === 'cat-file' && arg === '--filters') {
-      return reject('git cat-file --filters 可能执行仓库配置的过滤器');
+    if (sub === 'cat-file' && /^--filt/.test(arg)) {
+      return reject('git cat-file --filters 或其缩写可能执行仓库配置的过滤器');
     }
   }
   return allow(`只读 git ${sub}`);
@@ -331,26 +456,55 @@ const NPM_WRITE_COMMANDS = new Set([
   'install', 'i', 'ci', 'uninstall', 'remove', 'rm', 'update', 'upgrade', 'publish', 'build',
 ]);
 
-function validateNpmTestArgs(args: string[]): Verdict {
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === '--') break;
-    const skipped = skipWorkspaceOption(args, i);
-    if (skipped !== null) {
-      if (skipped === i + 2 && i + 1 >= args.length) return ask('workspace 参数缺少包名');
-      i = skipped - 1;
+function validWorkspaceValue(value: string | undefined): boolean {
+  return Boolean(value && /^[A-Za-z0-9_@/.-]+$/.test(value) && safeRepoRelativePath(value));
+}
+
+function validateNpmTestArgs(args: string[], mode: 'test' | 'typecheck' | 'publish' = 'test'): Verdict {
+  const separator = args.indexOf('--');
+  const before = separator >= 0 ? args.slice(0, separator) : args;
+  const passthrough = separator >= 0 ? args.slice(separator + 1) : [];
+  for (let i = 0; i < before.length; i++) {
+    const arg = before[i]!;
+    if (arg === '-w' || arg === '--workspace') {
+      if (!validWorkspaceValue(before[++i])) return reject('npm workspace 必须是仓库内的合法包名或相对路径');
+      continue;
+    }
+    if (arg.startsWith('--workspace=')) {
+      if (!validWorkspaceValue(arg.slice('--workspace='.length))) return reject('npm workspace 路径不安全');
+      continue;
+    }
+    if (/^-w.+/.test(arg)) {
+      if (!validWorkspaceValue(arg.slice(2))) return reject('npm workspace 路径不安全');
       continue;
     }
     if (arg === '--script-shell' || arg.startsWith('--script-shell=')) {
       return reject('npm --script-shell 可能执行任意 shell');
     }
     if (arg.startsWith('-')) return ask(`未确认的 npm 参数：${arg}`);
-    return ask(`npm test 前出现未知位置参数：${arg}`);
+    return ask(`npm 脚本前出现未知位置参数：${arg}`);
   }
-  return allow('只读测试或检查命令');
+  if (mode === 'typecheck') return validateTsc(passthrough, false);
+  if (mode === 'publish') {
+    return passthrough.length ? ask('check:publish 不接受未确认的透传参数') : allow('发布敏感信息检查');
+  }
+  return validateTestRunnerArgs(passthrough, 'npm-test');
 }
 
 function validateNpm(args: string[]): Verdict {
+  const separator = args.indexOf('--');
+  const npmArgs = separator >= 0 ? args.slice(0, separator) : args;
+  for (let i = 0; i < npmArgs.length; i++) {
+    const arg = npmArgs[i]!;
+    if (arg === '-w' || arg === '--workspace') {
+      if (!validWorkspaceValue(npmArgs[i + 1])) return reject('npm workspace 必须是仓库内的合法包名或相对路径');
+      i++;
+    } else if (arg.startsWith('--workspace=') && !validWorkspaceValue(arg.slice('--workspace='.length))) {
+      return reject('npm workspace 路径不安全');
+    } else if (/^-w.+/.test(arg) && !validWorkspaceValue(arg.slice(2))) {
+      return reject('npm workspace 路径不安全');
+    }
+  }
   let i = 0;
   while (i < args.length) {
     const skipped = skipWorkspaceOption(args, i);
@@ -379,7 +533,8 @@ function validateNpm(args: string[]): Verdict {
     if (script !== 'typecheck' && script !== 'check:publish' && !/^test(?::[A-Za-z0-9_.*-]+)*$/.test(script)) {
       return ask(`未列入只读白名单的 npm 脚本：${script}`);
     }
-    return validateNpmTestArgs([...args.slice(i + 1, scriptIndex), ...args.slice(scriptIndex + 1)]);
+    const mode = script === 'typecheck' ? 'typecheck' : script === 'check:publish' ? 'publish' : 'test';
+    return validateNpmTestArgs([...args.slice(i + 1, scriptIndex), ...args.slice(scriptIndex + 1)], mode);
   }
   if (command === 'exec') {
     const separator = args.indexOf('--', i + 1);
@@ -396,10 +551,7 @@ function validateNpm(args: string[]): Verdict {
 function validateNpx(args: string[]): Verdict {
   const pkg = args[0];
   if (pkg === 'tsc') return validateTsc(args.slice(1));
-  if (pkg === 'vitest') {
-    if (args[1] !== 'run') return ask('npx vitest 只允许 run 模式');
-    return allow('只读测试命令');
-  }
+  if (pkg === 'vitest') return validateVitest(args.slice(1));
   if (pkg === 'tsx') return validateNodeTest('tsx', args.slice(1));
   return ask(`npx 只允许 tsc/vitest/tsx，收到：${pkg ?? '(空)'}`);
 }
@@ -424,23 +576,49 @@ function validateFind(args: string[]): Verdict {
 
 function validateFd(args: string[]): Verdict {
   for (const arg of args) {
-    if (arg === '-x' || arg === '-X' || arg.startsWith('--exec')) {
+    if (/^-x/.test(arg) || /^-X/.test(arg) || arg.startsWith('--exec')) {
       return reject(`fd ${arg} 会执行外部命令`);
     }
   }
   return allow('只读 fd 查询');
 }
 
+const SORT_LONG_FLAGS = new Set([
+  '--reverse', '--unique', '--numeric-sort', '--ignore-case', '--ignore-leading-blanks',
+  '--dictionary-order', '--general-numeric-sort', '--human-numeric-sort', '--month-sort',
+  '--random-sort', '--version-sort', '--check', '--stable', '--zero-terminated',
+  '--ignore-nonprinting',
+]);
+const SORT_LONG_VALUE_OPTIONS = new Set(['--key', '--field-separator']);
+const SORT_SHORT_FLAG_CHARS = new Set([
+  'r', 'u', 'n', 'f', 'b', 'd', 'g', 'h', 'M', 'R', 'V', 'c', 'C', 's', 'z',
+]);
+
 function validateSort(args: string[]): Verdict {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    if (arg === '-o' || arg.startsWith('-o') || arg === '--output' || arg.startsWith('--output=')) {
-      return reject('sort -o/--output 会写入文件');
+    if (arg === '-o' || arg.startsWith('-o') || arg === '-T' || arg.startsWith('-T')
+      || /^--o/.test(arg) || /^--compress/.test(arg) || /^--temp/.test(arg) || /^--files0/.test(arg)) {
+      return reject(`sort ${arg} 可能写文件、执行压缩程序或读取文件列表`);
     }
-    if (arg.startsWith('--compress-program')) return reject('sort --compress-program 可能执行外部程序');
-    if (arg === '-T' || arg === '--temporary-directory' || arg.startsWith('--temporary-directory=')) {
-      return ask('sort 自定义临时目录需要人工确认');
+    if (SORT_LONG_FLAGS.has(arg)) continue;
+    if (SORT_LONG_VALUE_OPTIONS.has(arg)) {
+      if (!args[++i]) return ask(`sort ${arg} 缺少参数值`);
+      continue;
     }
+    const longName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+    if (SORT_LONG_VALUE_OPTIONS.has(longName) && arg.includes('=')) continue;
+    if (arg === '-k' || arg === '-t') {
+      if (!args[++i]) return ask(`sort ${arg} 缺少参数值`);
+      continue;
+    }
+    if (/^-[A-Za-z]*[oT]/.test(arg)) return reject(`sort ${arg} 包含输出文件或临时目录选项`);
+    if (/^-[kt].+/.test(arg)) continue;
+    if (/^-[A-Za-z]+$/.test(arg)) {
+      const chars = arg.slice(1);
+      if ([...chars].every((ch) => SORT_SHORT_FLAG_CHARS.has(ch))) continue;
+    }
+    if (arg.startsWith('-')) return ask(`未列入只读白名单的 sort 参数：${arg}`);
   }
   return allow('只读 sort');
 }
@@ -623,9 +801,7 @@ function validateBareCommand(command: string, args: string[]): Verdict {
   if (command === 'npx') return validateNpx(args);
   if (command === 'node') return validateNodeTest('node', args);
   if (command === 'tsc') return validateTsc(args);
-  if (command === 'vitest') {
-    return args[0] === 'run' ? allow('只读测试命令') : ask('vitest 只允许 run 模式');
-  }
+  if (command === 'vitest') return validateVitest(args);
   if (command === 'perl') {
     if (args.some((arg) => /^-[A-Za-z]*i/.test(arg))) return reject('perl -i 会原地修改文件');
     return ask('perl 可执行任意代码，需要人工确认');

@@ -3187,12 +3187,11 @@ export class TopicSupervision {
       let option: ApprovalRequest['options'][number] | undefined;
       let reason: string;
       if (verdict.decision === 'allow_readonly') {
-        option = pickSingleUseAllowOption(approval.options) as ApprovalRequest['options'][number] | undefined;
-        if (!option || option.kind === 'allow_always' || /always/i.test(`${option.kind} ${option.optionId}`)) continue;
+        option = approval.options.find((candidate) => candidate.kind === 'allow_once') as ApprovalRequest['options'][number] | undefined;
+        if (!option) continue;
         reason = `只读检查自动放行：${verdict.reason}`;
       } else {
-        option = approval.options.find((candidate) => candidate.kind === 'reject_once')
-          ?? approval.options.find((candidate) => candidate.kind.startsWith('reject'));
+        option = approval.options.find((candidate) => candidate.kind === 'reject_once') as ApprovalRequest['options'][number] | undefined;
         if (!option) continue;
         reason = `只读检查自动拦截：${verdict.reason}`;
       }

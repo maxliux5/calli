@@ -79,7 +79,7 @@ export const SHELL_TOOLS = new Set([
   'command',
 ]);
 
-export const SENSITIVE_PATH_RE = /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh|\.npmrc|\.netrc|\.gitconfig|\.bashrc|\.zshrc|\.profile|\.bash_profile)(?:\/|$)|^\/(?:etc|root|boot|sys|proc)(?:\/|$)/i;
+export const SENSITIVE_PATH_RE = /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube|\.config\/gh|\.config\/calli|\.local\/state\/remote-agent-hub|\.npmrc|\.netrc|\.gitconfig|\.bashrc|\.zshrc|\.profile|\.bash_profile|publish-denylist|hub\.db(?:-(?:wal|shm))?)(?:\/|$)|^\/(?:etc|root|boot|sys|proc)(?:\/|$)/i;
 
 
 /** Checks command or tool text for red-line actions with zero negation exemptions. */
