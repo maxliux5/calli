@@ -1774,8 +1774,6 @@ export const zh = {
   'composer.delegatePlaceholder': '输入要派给子 Agent 的任务…',
   'composer.defaultDelegateMenu': '主对话派发模式（持续）',
   'composer.defaultDelegateHint': '本会话持续生效，发送后保留；关闭后不再自动派发。',
-  'composer.defaultDelegatePill': '主对话派发',
-  'composer.defaultDelegateExit': '关闭主对话派发模式',
   'composer.defaultDelegateInherit': '恢复跟随全局',
   'composer.defaultDelegateInheritHint': '清除本会话的单独设置，改用全局默认。',
   'composerMenu.actions': '操作',

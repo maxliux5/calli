@@ -1771,8 +1771,6 @@ export const ja: Messages = {
   'composer.delegatePlaceholder': '子 Agent に依頼する内容を入力…',
   'composer.defaultDelegateMenu': 'メイン会話の振り分けモード（継続）',
   'composer.defaultDelegateHint': 'この会話では送信後も継続します。オフにすると自動振り分けを停止します。',
-  'composer.defaultDelegatePill': 'メイン会話振り分け',
-  'composer.defaultDelegateExit': '継続的なメイン会話振り分けをオフにする',
   'composer.defaultDelegateInherit': '全体の既定に戻す',
   'composer.defaultDelegateInheritHint': 'この会話の個別設定を消去し、全体の既定を使用します。',
   'composerMenu.actions': '操作',

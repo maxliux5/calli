@@ -1460,13 +1460,6 @@ export function Composer({
           <button type="button" className="icon-btn" aria-label={t('composer.takeoverOff')} title={t('composer.takeoverOff')} onClick={() => setTakeoverOff(true)}><IconClose size={13} /></button>
         </div>}
         {goalState && goal?.live && <GoalCard goal={goalState} running={running} actions={goal.actions} controls={goal.controls} onAction={chooseGoal} />}
-        {persistentDelegate.supported && persistentDelegate.active && <div className="default-delegate-row">
-          <button type="button" className="plan-pill default-delegate-pill" data-testid="composer-default-delegate-pill"
-            aria-label={t('composer.defaultDelegateExit')} title={t('composer.defaultDelegateExit')}
-            disabled={persistentDelegate.busy} onClick={() => void persistentDelegate.setActive(false)}>
-            <IconFork size={15} /><span>{t('composer.defaultDelegatePill')}</span><IconClose size={13} />
-          </button>
-        </div>}
         <div
           ref={boxRef}
           className={`composer-box${dragOver ? ' drag-over' : ''}${collapsed ? ' collapsed' : ''}`}

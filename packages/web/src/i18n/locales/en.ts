@@ -1773,8 +1773,6 @@ export const en: Messages = {
   'composer.delegatePlaceholder': 'Describe the task to delegate…',
   'composer.defaultDelegateMenu': 'Main-chat delegation (persistent)',
   'composer.defaultDelegateHint': 'Stays on in this conversation after sending; turn it off here to stop automatic delegation.',
-  'composer.defaultDelegatePill': 'Main-chat delegation',
-  'composer.defaultDelegateExit': 'Turn off persistent main-chat delegation',
   'composer.defaultDelegateInherit': 'Follow global default again',
   'composer.defaultDelegateInheritHint': 'Clear this conversation’s override and use the global default.',
   'composerMenu.actions': 'Actions',

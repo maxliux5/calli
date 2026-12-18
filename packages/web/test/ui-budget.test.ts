@@ -15,7 +15,7 @@ const lines = (text: string) => text.split('\n').length;
 
 const BUDGET = {
   'App.tsx': 3800,
-  'styles.css': 15500,
+  'styles.css': 15495,
 };
 
 const RATCHET = {

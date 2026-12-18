@@ -6238,11 +6238,6 @@ div.file-card:hover { background: var(--surface); }
   color: var(--muted);
 }
 
-.composer-anchor .default-delegate-row {
-  display: flex;
-  margin: 0 4px 6px;
-}
-
 .pop > .pop-panel.composer-add-menu {
   display: flex;
   flex-direction: column;
