@@ -316,6 +316,11 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
       const [v, c] = await Promise.all([api.pushSettings(), api.pushConnection()]);
       applyPush(v);
       setConnection(c);
+      if (action === 'unpair') {
+        const f = await api.chatSettings();
+        setChat(f);
+        setSavedChat(JSON.stringify(f));
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -360,6 +365,7 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
         : t('lark.unified.consumerCli');
   const consumerClass = consumer === 'push-native' && native?.connected ? 'ok' : consumer === 'none' ? 'warn' : '';
   const platform = LARK_PLATFORMS.find(item => item.id === domain) ?? LARK_PLATFORMS[0];
+  const cliCompatibility = !showNativeSetup && value?.transport === 'cli';
 
   const applyProfile = (profile: LarkCliProfile) => {
     setAppId(profile.appId);
@@ -453,6 +459,21 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLegacyBusy(false);
+    }
+  };
+
+  const migrateLegacyOwner = async () => {
+    if (!value || !chat?.owner || credBusy) return;
+    setCredBusy(true);
+    setError('');
+    try {
+      const next = await api.savePushSettings({ ...value, recipient: chat.owner });
+      applyPush(next);
+      setConnection(await api.pushConnection());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCredBusy(false);
     }
   };
 
@@ -709,6 +730,15 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
                 </div>
               )}
             </div>
+            {showNativeSetup && !value.recipient && chat?.owner && (
+              <div className="lark-owner-alt lark-owner-migration" data-testid="lark-owner-migration">
+                <small>{t('lark.unified.legacyOwner')}</small>
+                <code className="lark-owner-id">{chat.owner}</code>
+                <button type="button" className="ghost" disabled={credBusy} onClick={() => void migrateLegacyOwner()}>
+                  {t('lark.unified.migrateOwner')}
+                </button>
+              </div>
+            )}
             {!showNativeSetup && legacy && !legacy.configured && <div className="lark-owner-alt">
               <small>{legacy.cli ? t('lark.chat.ownerEmptyHint') : t('lark.chat.cliMissing')}</small>
               {legacy.cli && <button type="button" className="text-btn" disabled={legacyBusy} onClick={() => void startLegacy('setup')}>{t('lark.chat.create')}</button>}
@@ -1078,8 +1108,10 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
                   </button>
                 </div>}
               </>}
-              <LarkCommandThreadsSection value={value.commandThreads ?? []}
-                onChange={commandThreads => setValue({ ...value, commandThreads })} />
+              {cliCompatibility ? <div className="lark-commands lark-commands-unavailable" role="status" data-testid="command-cli-only">
+                <span>{t('lark.commands.title')}<small>{t('lark.commands.cliOnly')}</small></span>
+              </div> : <LarkCommandThreadsSection value={value.commandThreads ?? []}
+                onChange={commandThreads => setValue({ ...value, commandThreads })} />}
             </div>}
           </section>
 

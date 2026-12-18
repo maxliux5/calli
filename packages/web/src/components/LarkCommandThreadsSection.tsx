@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { CommandThreadMode, CommandThreadRule } from '../api';
+import { nextEditingCommandAfterDelete, upsertCommandRule } from '../lark-command-rules';
 import { t } from '../i18n';
 import { IconEdit, IconPlus, IconTrash } from './icons';
 
@@ -29,11 +30,11 @@ function draftOf(rule: CommandThreadRule): Draft {
   };
 }
 
-function validate(draft: Draft, rules: CommandThreadRule[], editing: number | 'new'): string | null {
+function validate(draft: Draft, rules: CommandThreadRule[], originalCommand: string): string | null {
   const command = draft.command.trim().toLowerCase();
   if (!COMMAND_PATTERN.test(command)) return t('lark.commands.invalidCommand');
   if (RESERVED.includes(command)) return t('lark.commands.reserved');
-  if (rules.some((rule, index) => index !== editing && rule.command === command)) return t('lark.commands.duplicate');
+  if (rules.some(rule => rule.command !== originalCommand && rule.command === command)) return t('lark.commands.duplicate');
   if (draft.group.trim().length > 64 || /[\r\n]/.test(draft.group)) return t('lark.commands.invalidGroup');
   const ttl = Number(draft.ttlHours);
   if (!Number.isInteger(ttl) || ttl < 1 || ttl > 8760) return t('lark.commands.invalidTtl');
@@ -48,24 +49,25 @@ export function LarkCommandThreadsSection({ value, onChange }: {
   value: CommandThreadRule[];
   onChange: (next: CommandThreadRule[]) => void;
 }) {
-  const [editing, setEditing] = useState<number | 'new' | null>(null);
+  // '' means a new rule; otherwise this is the original stable command name, not a row index.
+  const [editingCommand, setEditingCommand] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(newDraft);
   const [error, setError] = useState('');
 
   const openNew = () => {
     if (value.length >= MAX_RULES) return;
     setDraft(newDraft());
-    setEditing('new');
+    setEditingCommand('');
     setError('');
   };
-  const openEdit = (index: number) => {
-    setDraft(draftOf(value[index]!));
-    setEditing(index);
+  const openEdit = (rule: CommandThreadRule) => {
+    setDraft(draftOf(rule));
+    setEditingCommand(rule.command);
     setError('');
   };
   const saveRule = () => {
-    if (editing === null) return;
-    const problem = validate(draft, value, editing);
+    if (editingCommand === null) return;
+    const problem = validate(draft, value, editingCommand);
     if (problem) { setError(problem); return; }
     const rule: CommandThreadRule = {
       command: draft.command.trim().toLowerCase(),
@@ -75,9 +77,9 @@ export function LarkCommandThreadsSection({ value, onChange }: {
       ackText: draft.ackText.trim(),
       ...(draft.group.trim() ? { group: draft.group.trim() } : {}),
     };
-    const next = editing === 'new' ? [...value, rule] : value.map((item, index) => index === editing ? rule : item);
+    const next = upsertCommandRule(value, editingCommand, rule);
     onChange(next);
-    setEditing(null);
+    setEditingCommand(null);
     setError('');
   };
 
@@ -93,23 +95,26 @@ export function LarkCommandThreadsSection({ value, onChange }: {
 
     {value.length === 0 && <p className="lark-commands-empty">{t('lark.commands.empty')}</p>}
     {value.length > 0 && <div className="lark-command-list">
-      {value.map((rule, index) => <div className="lark-command-row" key={rule.command} data-testid="command-row">
+      {value.map(rule => <div className="lark-command-row" key={rule.command} data-testid="command-row">
         <code>{rule.command}</code>
         <span>{t(`lark.commands.mode.${rule.mode}`)}</span>
         {rule.group && <span className="lark-command-meta">{rule.group}</span>}
         {rule.mode === 'per_chat_ttl' && <span className="lark-command-meta">{t('lark.commands.ttlSummary', rule.ttlHours)}</span>}
         <span className="lark-command-spacer" />
-        <button type="button" className="lark-icon-btn" aria-label={t('lark.commands.edit', rule.command)} onClick={() => openEdit(index)}>
+        <button type="button" className="lark-icon-btn" aria-label={t('lark.commands.edit', rule.command)} onClick={() => openEdit(rule)}>
           <IconEdit size={14} />
         </button>
         <button type="button" className="lark-icon-btn" aria-label={t('lark.commands.remove', rule.command)}
-          onClick={() => onChange(value.filter((_, rowIndex) => rowIndex !== index))}>
+          onClick={() => {
+            onChange(value.filter(existing => existing.command !== rule.command));
+            setEditingCommand(current => nextEditingCommandAfterDelete(current, rule.command));
+          }}>
           <IconTrash size={14} />
         </button>
       </div>)}
     </div>}
 
-    {editing !== null && <div className="lark-command-form" data-testid="command-form">
+    {editingCommand !== null && <div className="lark-command-form" data-testid="command-form">
       <label className="lark-command-field lark-command-name">
         <span>{t('lark.commands.command')}</span>
         <input value={draft.command} autoFocus spellCheck={false} placeholder="/swarm"
@@ -149,7 +154,7 @@ export function LarkCommandThreadsSection({ value, onChange }: {
       </label>
       {error && <p className="lark-command-error" role="alert">{error}</p>}
       <div className="lark-command-actions">
-        <button type="button" className="ghost" onClick={() => { setEditing(null); setError(''); }}>{t('common.cancel')}</button>
+        <button type="button" className="ghost" onClick={() => { setEditingCommand(null); setError(''); }}>{t('common.cancel')}</button>
         <button type="button" className="primary" data-testid="command-rule-save" onClick={saveRule}>{t('lark.commands.saveRule')}</button>
       </div>
     </div>}

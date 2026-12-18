@@ -860,6 +860,12 @@ export class PushService {
     this.clearOpenCards();
     const prev = this.settings();
     this.store.saveHubSetting(SETTINGS_KEY, { ...prev, recipient: '' });
+    // Native authorization used to fall back to this legacy owner. Revoking the native pairing
+    // must revoke that identity too, otherwise the UI could show "unpaired" while access survived.
+    const legacy = this.store.hubSetting<Record<string, unknown>>('feishu', {});
+    if (typeof legacy.owner === 'string' && legacy.owner) {
+      this.store.saveHubSetting('feishu', { ...legacy, owner: '' });
+    }
     this.saveNativeMeta({ chatId: '' });
     this.reconcileNativeConnection();
     return this.nativeStatus();
@@ -2293,7 +2299,9 @@ export class PushService {
   }
 
   private authorizedOwners(s: PushSettings): Set<string> {
-    return new Set([s.recipient, this.legacyFeishuSettings().owner].filter((v): v is string => Boolean(v)));
+    // Native WS messages and card actions have one explicit source of truth. The legacy chat
+    // owner is only a migration input shown in the UI, never a silent authorization fallback.
+    return new Set(s.recipient ? [s.recipient] : []);
   }
 
   private pruneRouteState(): void {

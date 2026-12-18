@@ -1002,6 +1002,8 @@ test('19. command routes isolate global/chat/per-message scopes, honor --new and
     const ack = first.replies.find(r => r.msgType === 'text');
     assert.ok(ack?.content.includes('收到，开始处理'));
     assert.equal(first.replies.find(r => r.msgType === 'interactive')?.inThread, false);
+    await pause(150);
+    assert.equal(h.lark.replies.filter(r => r.parentId === 'om_cmd_swarm_1').length, 2, 'exactly one ack and one final answer, no duplicate completion card');
     assert.equal(h.store.larkCommandSession(APP_ID, swarmKey)?.threadId, threadA);
 
     const second = await run('om_cmd_swarm_2', '/swarm second', {}, 2);
@@ -1050,27 +1052,126 @@ test('19. command routes isolate global/chat/per-message scopes, honor --new and
   } finally { await h.close(); }
 });
 
-test('20. command thread selection survives a PushService and Store restart', async () => {
+test('20. per-chat TTL command session and expires_at survive a PushService and Store restart', async () => {
   const h = await setupHarness();
   let resumed: Harness | null = null;
   try {
-    h.push.putSettings({ commandThreads: [{ command: '/work', mode: 'global' }] });
+    h.push.putSettings({ commandThreads: [{ command: '/swarm', mode: 'per_chat_ttl', ttlHours: 72 }] });
+    const rule = (h.push as any).settings().commandThreads[0] as CommandThreadRule;
+    const routeKey = commandRouteKey(rule, CHAT);
     const before = h.calls.length;
-    await h.send('om_cmd_restart_1', '/work before restart');
+    await h.send('om_cmd_restart_1', '/swarm before restart');
     await waitFor(() => h.calls.length === before + 1, 'first command turn');
     const threadId = h.calls.at(-1)!.threadId;
     await h.waitReply('om_cmd_restart_1');
+    const sessionBefore = h.store.larkCommandSession(APP_ID, routeKey);
+    assert.ok(sessionBefore?.expiresAt, 'TTL session records expires_at');
 
     const reuse = { dir: h.dir, profilePath: h.profilePath, lark: h.lark };
     await h.stop();
     resumed = await setupHarness({ reuse });
+    const sessionAfter = resumed.store.larkCommandSession(APP_ID, routeKey);
+    assert.equal(sessionAfter?.threadId, threadId);
+    assert.equal(sessionAfter?.createdAt, sessionBefore.createdAt);
+    assert.equal(sessionAfter?.expiresAt, sessionBefore.expiresAt, 'restart must not extend or rewrite the TTL window');
     const callsBefore = resumed.calls.length;
-    await resumed.send('om_cmd_restart_2', '/work after restart');
+    await resumed.send('om_cmd_restart_2', '/swarm after restart');
     await waitFor(() => resumed!.calls.length === callsBefore + 1, 'command turn after restart');
     assert.equal(resumed.calls.at(-1)!.threadId, threadId);
     await resumed.waitReply('om_cmd_restart_2');
   } finally {
     if (resumed) await resumed.close();
     else await h.close();
+  }
+});
+
+test('21. native authorization uses only push.recipient; unpair revokes the legacy owner too', async () => {
+  const h = await setupHarness();
+  try {
+    h.push.putSettings({ recipient: '', commandThreads: [{ command: '/swarm', mode: 'global' }] });
+    h.store.saveHubSetting('feishu', {
+      enabled: true, agent: 'claude', cwd: h.dir, owner: OWNER, echoWeb: false,
+    });
+    const callsBefore = h.calls.length;
+    const denyMessage = async (id: string, text: string) => {
+      (h.push as any).nonOwnerNotified.clear();
+      await h.send(id, text);
+      const replies = await h.waitReply(id);
+      assert.ok(replies[0]!.content.includes('仅服务于已绑定的主人'));
+    };
+    const deniedCard = async () => {
+      const ack = decodeCardAck(await h.lark.sendFrame('card', cardAction('om_owner_card', { a: 'ap', id: 'missing' })));
+      assert.equal(ack.toast.type, 'warning');
+    };
+
+    await denyMessage('om_legacy_owner_plain', 'legacy owner ordinary message');
+    await denyMessage('om_legacy_owner_swarm', '/swarm must not start');
+    await deniedCard();
+    assert.equal(h.calls.length, callsBefore, 'legacy owner cannot start ordinary or command turns');
+
+    // Explicitly syncing the recipient is the migration path; access then works normally.
+    h.push.putSettings({ recipient: OWNER });
+    const allowedBefore = h.calls.length;
+    await h.send('om_native_owner_allowed', '/swarm allowed after explicit sync');
+    await waitFor(() => h.calls.length === allowedBefore + 1, 'allowed native command turn');
+    await h.waitReply('om_native_owner_allowed');
+
+    h.push.unpair();
+    assert.equal((h.push as any).settings().recipient, '');
+    const legacy = h.store.hubSetting<Record<string, unknown>>('feishu', {});
+    assert.equal(legacy.owner, '', 'unpair clears the old owner so it cannot be reintroduced implicitly');
+    assert.equal(legacy.agent, 'claude');
+    assert.equal(legacy.cwd, h.dir);
+    assert.equal(legacy.enabled, true, 'other legacy settings survive');
+
+    const afterUnpair = h.calls.length;
+    await denyMessage('om_after_unpair_swarm', '/swarm after unpair');
+    await deniedCard();
+    assert.equal(h.calls.length, afterUnpair);
+  } finally { await h.close(); }
+});
+
+test('22. a stranger cannot invoke a custom command', async () => {
+  const h = await setupHarness();
+  try {
+    h.push.putSettings({ commandThreads: [{ command: '/swarm', mode: 'global' }] });
+    const payload = messageEvent('om_stranger_swarm', '/swarm not for you');
+    payload.event.sender.sender_id.open_id = STRANGER;
+    const before = h.calls.length;
+    await h.lark.sendFrame('event', payload);
+    const replies = await h.waitReply('om_stranger_swarm');
+    assert.ok(replies[0]!.content.includes('仅服务于已绑定的主人'));
+    assert.equal(h.calls.length, before);
+    assert.equal(h.store.larkCommandSession(APP_ID, commandRouteKey((h.push as any).settings().commandThreads[0], CHAT)), null);
+  } finally { await h.close(); }
+});
+
+test('23. a failing command acknowledgement does not block the turn or final answer', async () => {
+  const h = await setupHarness();
+  const messageId = 'om_ack_failure';
+  const client = (h.push as any).ensureNativeClient((h.push as any).settings());
+  const original = client.replyMessage.bind(client);
+  let ackAttempted = false;
+  (client as any).replyMessage = async (...args: any[]) => {
+    if (args[0] === messageId && args[1] === 'text') {
+      ackAttempted = true;
+      throw new Error('ack endpoint unavailable');
+    }
+    return original(...args as Parameters<typeof original>);
+  };
+  try {
+    h.push.putSettings({ commandThreads: [{ command: '/swarm', mode: 'global', ackText: '收到' }] });
+    const before = h.calls.length;
+    await h.send(messageId, '/swarm continue without ack');
+    await waitFor(() => h.calls.length === before + 1, 'turn starts after ack failure');
+    const replies = await h.waitReply(messageId, 1);
+    await pause(120);
+    assert.equal(ackAttempted, true);
+    assert.equal(h.calls.at(-1)!.text, 'continue without ack');
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0]!.msgType, 'interactive');
+  } finally {
+    (client as any).replyMessage = original;
+    await h.close();
   }
 });
