@@ -60,6 +60,8 @@ export interface LarkResearchContext {
   imageCount: number;
   images: LarkResearchImage[];
   title: string;
+  /** Mention drafts use a different final-answer contract and push metadata. */
+  kind?: 'self_trigger' | 'mention_draft';
 }
 
 export interface LarkResearchStart {

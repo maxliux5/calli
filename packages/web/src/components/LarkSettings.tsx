@@ -5,6 +5,7 @@ import { LARK_INTERVALS, LARK_ROLES, larkHealth, meetingEventCoverage, realtimeL
 import { timeAgo } from '../sessions';
 import { IconChevron, IconClose, IconMinus, IconPlus, IconSearch } from './icons';
 import { LarkSelfTriggerSettings } from './LarkSelfTriggerSettings';
+import { LarkMentionDraftSettings } from './LarkMentionDraftSettings';
 import { Popover } from './Popover';
 
 /** The channel and how it is doing, for the settings section and the line on the desk. */
@@ -139,6 +140,7 @@ export function LarkSettings({ api, draft, onDraft, onLoaded }: { api: Api; draf
         </Popover>
       </div>
       <LarkSelfTriggerSettings api={api} channel={channel} status={status} onChange={selfTriggers => save({ ...channel, selfTriggers })} />
+      <LarkMentionDraftSettings api={api} />
       <small className="personal-talk-hint">{t('personal.talkHint')}</small>
     </div>}
   </>;

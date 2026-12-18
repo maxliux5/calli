@@ -15,6 +15,7 @@ import { Popover } from './Popover';
 import { IconCheck, IconChevron, IconClock, IconCopy, IconFolder, IconLock } from './icons';
 import { ConfirmedReplySettings } from './ConfirmedReplySettings';
 import { LarkCommandThreadsSection } from './LarkCommandThreadsSection';
+import { LarkMentionDraftSettings } from './LarkMentionDraftSettings';
 import { LarkSelfTriggerSettings } from './LarkSelfTriggerSettings';
 import './push-settings.css';
 import './lark-unified.css';
@@ -1126,6 +1127,7 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
               {researchError && <p className="panel-error" role="alert">{researchError} <button type="button" className="ghost" onClick={() => void loadResearch()}>{t('common.retry')}</button></p>}
               {channel && <LarkSelfTriggerSettings api={api} channel={channel} status={larkStatus}
                 onChange={selfTriggers => setChannel({ ...channel, selfTriggers })} />}
+              <LarkMentionDraftSettings api={api} />
               <ConfirmedReplySettings api={api} />
             </div>}
           </section>

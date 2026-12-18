@@ -707,6 +707,23 @@ export interface LarkSelfTriggerStatus {
   lastError: string | null;
   count: number;
 }
+export interface LarkMentionDraftSettings {
+  enabled: boolean;
+  pollIntervalSec: number;
+  maxPerHour: number;
+  includeChats: string[];
+  excludeChats: string[];
+  ignoreAtAll: boolean;
+}
+export interface LarkMentionDraftStatus {
+  active: boolean;
+  lastScanAt: string | null;
+  lastTriggeredAt: string | null;
+  count: number;
+  hourlyCount: number;
+  lastError: string | null;
+}
+export type LarkMentionDraftView = LarkMentionDraftSettings & { status: LarkMentionDraftStatus };
 export interface LarkChannelSettings {
   enabled: boolean; people: Array<{ id: string; name: string; role?: string }>; chats: Array<{ id: string; name: string }>;
   intervalMin: number; workHours?: { start: number; end: number; timeZone: string };
@@ -1684,6 +1701,10 @@ export class Api {
   larkChannel(): Promise<LarkChannelSettings> { return this.request('GET', '/api/personal/channels/lark'); }
   saveLarkChannel(value: LarkChannelSettings): Promise<LarkChannelSettings> { return this.request('PUT', '/api/personal/channels/lark', value); }
   larkStatus(): Promise<LarkChannelStatus> { return this.request('GET', '/api/personal/channels/lark/status'); }
+  larkMentionDrafts(): Promise<LarkMentionDraftView> { return this.request('GET', '/api/channels/lark/mention-drafts'); }
+  saveLarkMentionDrafts(value: Partial<LarkMentionDraftSettings>): Promise<LarkMentionDraftView> {
+    return this.request('PUT', '/api/channels/lark/mention-drafts', value);
+  }
   runLark(): Promise<LarkChannelStatus> { return this.request('POST', '/api/personal/channels/lark/run'); }
   searchLark(kind: 'people' | 'chats', q: string): Promise<LarkSearchResult[]>;
   searchLark(kind: 'messages', q: string): Promise<LarkMessageSearchResult[]>;

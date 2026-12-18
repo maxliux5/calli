@@ -10,6 +10,7 @@ import type { Store, TodoThread, TodoRecord, SignalDisposition, SignalRecord } f
 import { isWithinWorkdirs } from '../workdirs.js';
 import { materialError, mergeMeetingReferences, readMeetingMaterial, resourceId, type MaterialCommandResult, type MeetingReference, type SignalMaterialRead } from './lark-material.js';
 import { LarkSelfTrigger, normalizeSelfTriggerSettings, type LarkResearchContext, type LarkResearchStart, type LarkSelfTriggerSettings, type LarkSelfTriggerStatus } from './lark-self-trigger.js';
+import { LarkMentionDraft, type LarkMentionDraftSettings, type LarkMentionDraftStatus } from './lark-mention-draft.js';
 import { localIso } from './lark-time.js';
 
 export interface LarkChannelSettings {
@@ -294,6 +295,7 @@ export class LarkChannel {
   private readonly materials = new Map<string, MaterialFlight>();
   private readonly materialFlights = new Set<MaterialFlight>();
   private readonly selfTrigger: LarkSelfTrigger;
+  private readonly mentionDrafts: LarkMentionDraft;
   private researchHandler: ((context: LarkResearchContext) => Promise<LarkResearchStart | null>) | null = null;
   private readonly settingsListeners = new Set<() => void>();
   onSettingsChanged(listener: () => void): () => void { this.settingsListeners.add(listener); return () => { this.settingsListeners.delete(listener); }; }
@@ -328,6 +330,23 @@ export class LarkChannel {
         return handler(context);
       },
       lookbackMs: this.options.selfTriggerLookbackMs,
+    });
+    this.mentionDrafts = new LarkMentionDraft({
+      directory: () => this.personal.directory(),
+      store: this.store,
+      globalEnabled: () => this.settings().enabled,
+      now: () => this.now(),
+      identity: async () => {
+        if (!this.identity) await this.probe();
+        if (!this.loggedIn || !this.identity) throw new Error(this.probeError ?? 'lark_not_logged_in');
+        return this.identity;
+      },
+      json: args => this.json(args),
+      startResearch: async context => {
+        const handler = this.researchHandler ?? this.options.createResearch;
+        if (!handler) throw new Error('personal_agent_unavailable');
+        return handler(context);
+      },
     });
   }
   private now() { return this.options.now?.() ?? new Date(); }
@@ -388,6 +407,7 @@ export class LarkChannel {
     this.store.saveHubSetting(SETTINGS, next);
     this.nextRunAt = nextLarkRun(next, this.now());
     this.selfTrigger.wake();
+    this.mentionDrafts.wake();
     for (const listener of this.settingsListeners) listener();
     return next;
   }
@@ -398,6 +418,7 @@ export class LarkChannel {
     this.timer = setInterval(() => { void this.tick(); }, 30_000);
     this.timer.unref();
     this.selfTrigger.start();
+    this.mentionDrafts.start();
   }
   async dispose(): Promise<void> {
     this.stopped = true; this.abort.abort();
@@ -407,10 +428,23 @@ export class LarkChannel {
     this.timer = null;
     await this.running;
     await this.selfTrigger.dispose();
+    await this.mentionDrafts.dispose();
     await this.receiving.catch(() => undefined);
     await Promise.all([...this.materialFlights].map(flight => flight.promise));
   }
   scanSelfTriggers(): Promise<LarkSelfTriggerStatus> { return this.selfTrigger.scanNow(); }
+  scanMentionDrafts(): Promise<LarkMentionDraftStatus> { return this.mentionDrafts.scanNow(); }
+  mentionDraftSettings(): LarkMentionDraftSettings { return this.mentionDrafts.settings(); }
+  mentionDraftStatus(): LarkMentionDraftStatus { return this.mentionDrafts.status(); }
+  mentionDraftView(): LarkMentionDraftSettings & { status: LarkMentionDraftStatus } {
+    return { ...this.mentionDrafts.settings(), status: this.mentionDrafts.status() };
+  }
+  saveMentionDraftSettings(input: unknown): LarkMentionDraftSettings & { status: LarkMentionDraftStatus } {
+    let saved: LarkMentionDraftSettings;
+    try { saved = this.mentionDrafts.save(input); }
+    catch { throw new HttpError(400, 'invalid mention draft settings'); }
+    return { ...saved, status: this.mentionDrafts.status() };
+  }
   attachResearch(handler: (context: LarkResearchContext) => Promise<LarkResearchStart | null>): void { this.researchHandler = handler; }
   noteSelfTriggerError(code: string): void { this.selfTrigger.noteError(code); }
   async tick(): Promise<void> {

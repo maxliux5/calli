@@ -448,6 +448,10 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'PUT') return sendJson(res, 200, manager.lark.save(await readJson(req)));
     }
     if ((path === '/api/personal/channels/lark/status' || path === '/api/personal/lark/status') && method === 'GET') return sendJson(res, 200, await manager.lark.status());
+    if (path === '/api/channels/lark/mention-drafts' || path === '/api/personal/channels/lark/mention-drafts' || path === '/api/personal/lark/mention-drafts') {
+      if (method === 'GET') return sendJson(res, 200, manager.lark.mentionDraftView());
+      if (method === 'PUT') return sendJson(res, 200, manager.lark.saveMentionDraftSettings(await readJson(req)));
+    }
     // What has reached a matter: the archive the channel keeps of every signal and where it went.
     if (path === '/api/personal/signals' && method === 'GET') {
       const matterId = url.searchParams.get('matterId') ?? undefined;

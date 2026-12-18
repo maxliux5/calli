@@ -1,0 +1,21 @@
+.lark-mention-draft-head { padding: 10px 0; }
+.lark-mention-draft-body .lark-group { padding: 7px 0; }
+.lark-mention-draft-hourly { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.lark-mention-draft-hourly input { width: 5em; height: 30px; padding: 0 8px; font: inherit; font-size: 12px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-pill); }
+.lark-mention-draft-hourly input:focus { border-color: var(--border-strong); outline: 1px solid var(--border-strong); outline-offset: 1px; }
+.lark-mention-draft-chats .lark-items { justify-content: flex-end; }
+.lark-mention-draft-chats .lark-item code { overflow: hidden; max-width: 22em; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.lark-mention-draft-add { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; }
+.lark-mention-draft-add input { width: 13em; min-width: 0; height: 30px; padding: 0 11px; font: inherit; font-size: 12px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-pill); }
+.lark-mention-draft-add input:focus { border-color: var(--border-strong); outline: 1px solid var(--border-strong); outline-offset: 1px; }
+.lark-mention-draft-error { margin: 0 0 8px; color: var(--warn); font-size: 12px; line-height: 1.5; text-align: right; }
+.lark-mention-draft-status { margin: 2px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; text-align: right; }
+.lark-mention-draft-last-triggered { margin: 2px 0 10px; color: var(--faint); font-size: 11px; line-height: 1.5; text-align: right; }
+@media (max-width: 640px) {
+  .lark-mention-draft-body .lark-group { flex-wrap: wrap; gap: 7px 12px; }
+  .lark-mention-draft-chats .lark-items { justify-content: flex-start; }
+  .lark-mention-draft-add { flex: 1 1 100%; justify-content: flex-end; }
+  .lark-mention-draft-add input { flex: 1; max-width: 15em; }
+  .lark-mention-draft-chats .lark-item code { max-width: 12em; }
+  .lark-mention-draft-error, .lark-mention-draft-status, .lark-mention-draft-last-triggered { text-align: left; }
+}

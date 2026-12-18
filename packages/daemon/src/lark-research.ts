@@ -22,6 +22,11 @@ import {
   type ResearchRouteHosts,
 } from './lark-research-router.js';
 import type { ResearchReplySource } from './lark/confirmed-reply.js';
+import {
+  buildMentionDraftPrompt,
+  mentionDraftMetadata,
+  type MentionDraftBriefMetadata,
+} from './channels/lark-mention-draft.js';
 
 const MAX_CARD_ANSWER_CHARS = 1800;
 const DEFAULT_REMOTE_POLL_MS = 5_000;
@@ -37,6 +42,14 @@ function researchReplySource(context: LarkResearchContext): ResearchReplySource 
     replyToMessageId: trigger.id,
     sourceThreadId: trigger.threadId ?? null,
   };
+}
+
+function researchPushKey(context: LarkResearchContext, threadId: string, turnId: string): string {
+  return `${context.kind === 'mention_draft' ? 'lark-mention-draft' : 'lark-self-trigger'}:${threadId}:${turnId}`;
+}
+
+function draftMetadata(context: LarkResearchContext, answer: string): MentionDraftBriefMetadata | undefined {
+  return context.kind === 'mention_draft' ? mentionDraftMetadata(context, answer) : undefined;
 }
 
 type Manager = Pick<ThreadManager, 'personal' | 'listAgents' | 'createThread' | 'canSeeImages' | 'checkImages' | 'startTurn' | 'subscribe'>
@@ -179,7 +192,9 @@ export class LarkResearchCoordinator {
       }
       const promptContext = { ...context, images };
       const result = await this.manager.startTurn(thread.id, {
-        text: buildResearchPrompt(promptContext, modelSupportsImages),
+        text: context.kind === 'mention_draft'
+          ? buildMentionDraftPrompt(promptContext)
+          : buildResearchPrompt(promptContext, modelSupportsImages),
         displayText: formatResearchDisplayText(promptContext, this.displayRoute(route)),
         ...(images.length ? { images: images.map(image => ({ data: image.data })) } : {}),
         proactive: true,
@@ -228,7 +243,9 @@ export class LarkResearchCoordinator {
     const images = vision ? context.images : [];
     const promptContext = { ...context, images };
     const result = await hosts.call<RemoteTurnStart>(hostId, 'POST', `/api/threads/${encodeURIComponent(thread.id)}/turns`, {
-      text: buildResearchPrompt(promptContext, vision),
+      text: context.kind === 'mention_draft'
+        ? buildMentionDraftPrompt(promptContext)
+        : buildResearchPrompt(promptContext, vision),
       displayText: formatResearchDisplayText(promptContext, this.displayRoute(route)),
       ...(images.length ? { images: images.map(image => ({ data: image.data })) } : {}),
       proactive: true,
@@ -304,10 +321,15 @@ export class LarkResearchCoordinator {
     const turnId = job.turnId;
     if (!turnId) return;
     const events = this.store.listTurnEvents(job.threadId, turnId);
-    const answer = clip(turnAnswer(events, turnId, Number.MAX_SAFE_INTEGER), MAX_CARD_ANSWER_CHARS)
+    const fullAnswer = turnAnswer(events, turnId, Number.MAX_SAFE_INTEGER);
+    const answer = clip(fullAnswer, MAX_CARD_ANSWER_CHARS)
       || '调研已完成，打开线程查看结论与依据。';
+    const metadata = draftMetadata(job.context, fullAnswer);
+    const key = researchPushKey(job.context, job.threadId, turnId);
     try {
-      this.push.sendResearchBrief(`lark-self-trigger:${job.threadId}:${turnId}`, job.context.title, answer, job.threadId, null, researchReplySource(job.context));
+      const target = job.context.kind === 'mention_draft' ? metadata : researchReplySource(job.context);
+      if (target) this.push.sendResearchBrief(key, job.context.title, answer, job.threadId, null, target);
+      else this.push.sendResearchBrief(key, job.context.title, answer, job.threadId);
     } catch { this.noteError('research_push_failed'); }
   }
 
@@ -374,17 +396,16 @@ export class LarkResearchCoordinator {
     job.settled = true;
     this.clearRemoteTimer(job);
     this.remoteJobs.delete(this.remoteKey(job.hostId, job.threadId));
-    const answer = clip(turnAnswer(events, job.turnId, Number.MAX_SAFE_INTEGER), MAX_CARD_ANSWER_CHARS)
+    if (!job.turnId) return;
+    const fullAnswer = turnAnswer(events, job.turnId, Number.MAX_SAFE_INTEGER);
+    const answer = clip(fullAnswer, MAX_CARD_ANSWER_CHARS)
       || '调研已完成，打开远端线程查看结论与依据。';
+    const metadata = draftMetadata(job.context, fullAnswer);
+    const key = researchPushKey(job.context, job.threadId, job.turnId);
     try {
-      this.push.sendResearchBrief(
-        `lark-self-trigger:${job.threadId}:${job.turnId}`,
-        job.context.title,
-        answer,
-        job.threadId,
-        job.hostId,
-        researchReplySource(job.context),
-      );
+      const target = job.context.kind === 'mention_draft' ? metadata : researchReplySource(job.context);
+      if (target) this.push.sendResearchBrief(key, job.context.title, answer, job.threadId, job.hostId, target);
+      else this.push.sendResearchBrief(key, job.context.title, answer, job.threadId, job.hostId);
     } catch { this.noteError('research_push_failed'); }
   }
 }

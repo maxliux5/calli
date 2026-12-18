@@ -7,6 +7,7 @@ import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import { attentionOf, turnOrigin, turnOutcome } from './lifecycle.js';
 import type { FeishuLinkInfo, Store } from './store.js';
+import type { MentionDraftBriefMetadata } from './channels/lark-mention-draft.js';
 import type { ThreadManager } from './threads.js';
 import {
   buildAgentDigestCard,
@@ -276,6 +277,8 @@ type QueueItem = {
   confirmedDraftId?: string;
   /** When set, this card is a reply to the exact Feishu message that started the turn. */
   replyTo?: ReplyTarget;
+  /** Source and extracted draft for a mention-initiated research card; consumed by explicit-reply UI. */
+  research?: MentionDraftBriefMetadata;
 };
 
 function defaultSettings(): PushSettings {
@@ -1087,7 +1090,14 @@ export class PushService {
   }
 
   /** Sends a rich structured DecisionBrief (up to 2,000 chars) through the normal push pipeline. */
-  sendDecisionBrief(key: string, title: string, body: string, assistantThreadId: string | null, hostId?: string | null, replySource?: ResearchReplySource): PushRecord | null {
+  sendDecisionBrief(
+    key: string,
+    title: string,
+    body: string,
+    assistantThreadId: string | null,
+    hostId?: string | null,
+    replyTarget?: ResearchReplySource | MentionDraftBriefMetadata,
+  ): PushRecord | null {
     if (this.stopped || !this.settings().enabled) return null;
     const settings = this.settings(), now = this.now();
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
@@ -1106,15 +1116,27 @@ export class PushService {
       openUrl,
       nowMs: now,
     });
+    const research = replyTarget && 'sourceChatId' in replyTarget ? replyTarget : undefined;
+    const replySource: ResearchReplySource | undefined = research
+      ? (research.chatId && research.draftReply
+        ? {
+          chatId: research.chatId,
+          chatName: research.chatName,
+          replyToMessageId: research.replyToMessageId,
+          sourceThreadId: research.sourceThreadId,
+        }
+        : undefined)
+      : replyTarget;
+    const replyText = research ? research.draftReply : body;
     let confirmedDraftId: string | undefined;
-    if (replySource && settings.appId && settings.recipient && this.isNativeMode(settings)
+    if (replySource && replyText && settings.appId && settings.recipient && this.isNativeMode(settings)
       && this.confirmedReplies.settings().enabled) {
       try {
         const draft = this.confirmedReplies.create({
           ...replySource,
           appId: settings.appId,
           threadId: assistantThreadId ?? '',
-          text: body,
+          text: replyText,
         });
         if (draft) {
           card = withConfirmedReplyControls(card, draft);
@@ -1125,14 +1147,21 @@ export class PushService {
         confirmedDraftId = undefined;
       }
     }
-    this.queue.push({ record, body: card.fallback, card, settings, confirmedDraftId });
+    this.queue.push({ record, body: card.fallback, card, settings, confirmedDraftId, research });
     void this.drain();
     return record;
   }
 
   /** A completed Lark-triggered research turn owns its own single result card. */
-  sendResearchBrief(key: string, title: string, body: string, threadId: string, hostId?: string | null, replySource?: ResearchReplySource): PushRecord | null {
-    const record = this.sendDecisionBrief(key, title, body, threadId, hostId, replySource);
+  sendResearchBrief(
+    key: string,
+    title: string,
+    body: string,
+    threadId: string,
+    hostId?: string | null,
+    replyTarget?: ResearchReplySource | MentionDraftBriefMetadata,
+  ): PushRecord | null {
+    const record = this.sendDecisionBrief(key, title, body, threadId, hostId, replyTarget);
     if (record?.result === 'queued') {
       this.lastThreadPush.set(threadId, this.now());
       this.cancelDoneTimer(threadId);
