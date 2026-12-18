@@ -5074,6 +5074,14 @@ export class ThreadManager {
         this.store.updateThread(thread.id, { speed });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
       },
+      onConfigFallback: (kind, requested, current) => {
+        if (!this.store.getThread(thread.id)) return;
+        thread[kind] = current;
+        if (kind === 'model') this.store.updateThread(thread.id, { model: current });
+        else this.store.updateThread(thread.id, { effort: current });
+        const label = kind === 'model' ? '模型' : '思考档位';
+        this.notice(thread.id, `保存的${label} ${requested.slice(0, 100)} 已不可用，已改用 ${(current ?? '默认值').slice(0, 100)}。`);
+      },
       onWorkMode: (workMode) => {
         if (!this.store.getThread(thread.id)) return;
         this.store.updateThread(thread.id, { workMode });
