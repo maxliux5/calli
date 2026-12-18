@@ -248,7 +248,7 @@ export async function countChanges(top: string): Promise<number> {
 }
 
 /** Makes sure git does not report `.worktrees/` as new files, without touching the tracked `.gitignore`. */
-async function ignoreWorktreesDir(main: string): Promise<void> {
+export async function ensureWorktreesDirIgnored(main: string): Promise<void> {
   const ignored = await git(main, ['check-ignore', '--quiet', `${WORKTREES_DIR}/probe`]).then(
     () => true,
     () => false,
@@ -305,7 +305,7 @@ export async function addWorktree(
   const relative = opts.category ? join(opts.category, dirName) : dirName;
   const tree: Worktree = { root: join(from.main, WORKTREES_DIR, relative), branch };
   if (existsSync(tree.root)) throw new Error(`${tree.root} already exists`);
-  await ignoreWorktreesDir(from.main);
+  await ensureWorktreesDirIgnored(from.main);
   const parent = dirname(tree.root);
   mkdirSync(parent, { recursive: true });
   try {

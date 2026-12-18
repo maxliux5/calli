@@ -32,6 +32,14 @@ import type { DispatchDefault, DispatchDefaultsPatch, DispatchDefaultsSettings, 
 export type { DispatchDefault, DispatchDefaultsPatch, DispatchDefaultsSettings, DispatchPermissionMode } from '../../daemon/src/dispatch-defaults';
 import type { ProjectLessonView, ProjectLessonsSettings, ProjectLessonsView } from '../../daemon/src/project-lessons';
 export type { ProjectLesson, ProjectLessonView, ProjectLessonsSettings, ProjectLessonsView } from '../../daemon/src/project-lessons';
+import type { WorktreeCleanupRecord, WorktreeScan, PruneWorktreesResult, RestoreWorktreeResult } from '../../daemon/src/worktree-cleanup';
+export type { WorktreeCandidate, WorktreeCleanupRecord, WorktreeScan, PruneItemResult, PruneWorktreesResult, RestoreWorktreeResult } from '../../daemon/src/worktree-cleanup';
+export interface WorktreeCleanupPreview extends WorktreeScan {
+  history: WorktreeCleanupRecord[];
+}
+export interface WorktreeRestoreResponse extends RestoreWorktreeResult {
+  history: WorktreeCleanupRecord[];
+}
 import type { DispatchPromptData } from '../../daemon/src/adapters/types';
 export type { DispatchPromptData } from '../../daemon/src/adapters/types';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; required?: boolean; note?: { id: string } }
@@ -1952,6 +1960,21 @@ export class Api {
   /** Whether a new thread in this directory could start in a git worktree of its own. */
   worktreeOptions(cwd: string): Promise<ForkOptions['worktree']> {
     return this.request('GET', `/api/worktree-options?cwd=${encodeURIComponent(cwd)}`);
+  }
+
+  /** Read-only guard scan; the recent audit ledger comes back with the preview. */
+  worktreeCleanupPreview(repo: string, minAgeDays = 3): Promise<WorktreeCleanupPreview> {
+    return this.request('GET', `/api/worktrees/cleanup-preview?repo=${encodeURIComponent(repo)}&minAgeDays=${minAgeDays}`);
+  }
+
+  /** Applies only confirmed paths; the daemon re-checks every guard before deleting. */
+  cleanupWorktrees(input: { repo: string; paths: string[]; minAgeDays: number; confirm: true }): Promise<PruneWorktreesResult> {
+    return this.request('POST', '/api/worktrees/cleanup', input);
+  }
+
+  /** Checks out the recorded HEAD at a new path under the repository's restored folder. */
+  restoreWorktree(recordId: string): Promise<WorktreeRestoreResponse> {
+    return this.request('POST', '/api/worktrees/restore', { recordId });
   }
 
   teams(): Promise<TeamSummary[]> { return this.request('GET', '/api/teams'); }

@@ -31,6 +31,14 @@ import { PetService } from './pets.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
 import { northStarSummary, readNorthStar } from './north-star.js';
+import {
+  findCleanupRecord,
+  listCleanupHistory,
+  normalizeMinAgeDays,
+  pruneWorktrees,
+  restoreWorktree,
+  scanWorktrees,
+} from './worktree-cleanup.js';
 
 export interface HttpDeps {
   push?: PushService;
@@ -1016,6 +1024,50 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'POST' && path === '/api/threads/import') {
       const body = await readJson(req);
       return sendJson(res, 201, await manager.importSession({ agent: body.agent, sessionId: body.sessionId }));
+    }
+
+    // Worktree cleanup: a read-only preview, an explicitly confirmed apply that re-checks every
+    // selected path, and recovery from the audit ledger. The repository itself must be an allowed
+    // working directory; individual paths are accepted only from that repository's worktree list.
+    if (path === '/api/worktrees/cleanup-preview' && method === 'GET') {
+      const repo = url.searchParams.get('repo')?.trim();
+      if (!repo) throw new HttpError(400, 'repo is required');
+      const repoRoot = resolveAndValidate(manager.allowedWorkdirs, repo);
+      const minAgeDays = normalizeMinAgeDays(url.searchParams.get('minAgeDays'));
+      const activeThreads = () => [...manager.listThreads(), ...manager.listThreads({ archived: true })];
+      const scan = await scanWorktrees(repoRoot, { minAgeDays, activeThreads });
+      return sendJson(res, 200, { ...scan, history: listCleanupHistory(manager.store, 50) });
+    }
+    if (path === '/api/worktrees/cleanup' && method === 'POST') {
+      const body = await readJson(req);
+      if (body?.confirm !== true) throw new HttpError(400, 'confirm: true is required');
+      if (!Array.isArray(body.paths) || body.paths.length === 0) throw new HttpError(400, 'paths must be a non-empty array');
+      if (!body.paths.every((entry: unknown) => typeof entry === 'string' && entry.trim())) {
+        throw new HttpError(400, 'every path must be a non-empty string');
+      }
+      if (body.paths.length > 500) throw new HttpError(400, 'at most 500 paths can be cleaned at once');
+      if (typeof body.repo !== 'string' || !body.repo.trim()) throw new HttpError(400, 'repo is required');
+      const repoRoot = resolveAndValidate(manager.allowedWorkdirs, body.repo.trim());
+      const minAgeDays = normalizeMinAgeDays(body.minAgeDays);
+      const activeThreads = () => [...manager.listThreads(), ...manager.listThreads({ archived: true })];
+      const result = await pruneWorktrees(repoRoot, {
+        paths: body.paths,
+        minAgeDays,
+        dryRun: false,
+        activeThreads,
+        store: manager.store,
+      });
+      return sendJson(res, 200, result);
+    }
+    if (path === '/api/worktrees/restore' && method === 'POST') {
+      const body = await readJson(req);
+      if (typeof body?.recordId !== 'string' || !body.recordId.trim()) throw new HttpError(400, 'recordId is required');
+      // The ledger is only writable through the guarded cleanup flow; checking its repo here also
+      // keeps a tampered ledger from becoming a restore primitive outside the allowed directories.
+      const known = findCleanupRecord(body.recordId, manager.store);
+      resolveAndValidate(manager.allowedWorkdirs, known.repoRoot);
+      const restored = await restoreWorktree(body.recordId, { store: manager.store });
+      return sendJson(res, 200, { ...restored, history: listCleanupHistory(manager.store, 50) });
     }
 
     // GET /api/worktree-options?cwd=: whether a new thread there could start in a git worktree

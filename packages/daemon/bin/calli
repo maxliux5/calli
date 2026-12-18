@@ -2,6 +2,7 @@
 import './legacy-env.mjs';
 import { personalMain, personalHelp } from './calli-personal.mjs';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { request } from 'node:http';
 import { browserMain, notifyMain, previewNoteMain, referencesMain, remoteExecMain, help as toolsHelp, toolsMain } from './calli-tools.mjs';
 const args = process.argv.slice(2);
@@ -10,6 +11,8 @@ const ownArgs = dash === -1 ? args : args.slice(0, dash);
 if (!args.length || (args[0] !== 'browser' && ownArgs.includes('--help'))) {
   console.log(`calli agents | status | result ID | stop NAME
 calli north-star [--days 1|7] [--json]
+calli worktree prune [--repo DIR] [--older-than-days N] [--apply] [--json]
+calli worktree restore RECORD_ID [--json]
 calli spawn --agent ID --name NAME [--cwd DIR] [--model ID] [--effort LEVEL] --message-file FILE [--handoff-file FILE] --request-id KEY
 calli spawn --fork --name NAME [--worktree] [--branch SLUG] --message-file FILE --request-id KEY
 calli send NAME --message-file FILE [--handoff-file FILE] --request-id KEY
@@ -86,6 +89,92 @@ ${personalHelp}`);
   process.exit(0);
 }
 try {
+  if (args[0] === 'worktree') {
+    const sub = args[1];
+    if (sub !== 'prune' && sub !== 'restore') throw new Error('Use calli worktree prune|restore.');
+    // Like team/ask: a wildcard bind is reached over loopback.
+    const host = !process.env.CALLI_HOST || ['0.0.0.0', '::'].includes(process.env.CALLI_HOST) ? '127.0.0.1' : process.env.CALLI_HOST;
+    const base = process.env.CALLI_URL || `http://${host.includes(':') ? `[${host}]` : host}:${process.env.CALLI_PORT || 8787}`;
+    const token = process.env.CALLI_TOKEN;
+    if (!token) throw new Error(`Set CALLI_TOKEN for worktree ${sub}.`);
+    const api = async (path, init = {}) => {
+      const response = await fetch(new URL(path, base), {
+        ...init,
+        signal: AbortSignal.timeout(120000),
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+      });
+      const value = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+      return value;
+    };
+
+    if (sub === 'prune') {
+      const rest = args.slice(2);
+      let repo = process.cwd();
+      let days = 3;
+      let apply = false;
+      let json = false;
+      while (rest.length) {
+        const flag = rest.shift();
+        if (flag === '--apply') { if (apply) throw new Error('Duplicate argument: --apply'); apply = true; continue; }
+        if (flag === '--json') { if (json) throw new Error('Duplicate argument: --json'); json = true; continue; }
+        if (flag === '--repo' || flag === '--older-than-days') {
+          const value = rest.shift();
+          if (value === undefined) throw new Error(`Missing value: ${flag}`);
+          if (flag === '--repo') repo = resolve(value);
+          else days = Number(value);
+          continue;
+        }
+        throw new Error('Use calli worktree prune [--repo DIR] [--older-than-days N] [--apply] [--json].');
+      }
+      if (!Number.isFinite(days) || days < 0 || days > 90) throw new Error('--older-than-days must be between 0 and 90.');
+      const preview = await api(`/api/worktrees/cleanup-preview?repo=${encodeURIComponent(repo)}&minAgeDays=${encodeURIComponent(days)}`);
+      if (!apply) {
+        if (json) console.log(JSON.stringify(preview, null, 2));
+        else {
+          console.log(`Repository ${preview.repoRoot} · base ${preview.baseBranch ?? 'unknown'} · ${preview.total} worktree(s)`);
+          console.log(`Safe to remove: ${preview.safe.length} · protected: ${preview.protected.length}`);
+          for (const item of preview.safe) console.log(`  safe      ${item.path}  ${item.branch ?? 'detached'}  age ${item.ageDays}d`);
+          for (const item of preview.protected) console.log(`  protected ${item.path}  ${item.reasons.join(', ')}`);
+          console.log('Dry run: nothing was removed. Re-run with --apply after reviewing the list.');
+        }
+        process.exit(0);
+      }
+      const paths = preview.safe.map((item) => item.path);
+      if (paths.length === 0) {
+        if (json) console.log(JSON.stringify({ ...preview, results: [], removedCount: 0 }, null, 2));
+        else console.log('No worktree is eligible; nothing was removed.');
+        process.exit(0);
+      }
+      const result = await api('/api/worktrees/cleanup', {
+        method: 'POST',
+        body: JSON.stringify({ repo, paths, minAgeDays: days, confirm: true }),
+      });
+      if (json) console.log(JSON.stringify(result, null, 2));
+      else {
+        console.log(`Removed ${result.removedCount}; protected ${result.protectedCount}; failed ${result.failedCount}.`);
+        for (const item of result.results) {
+          console.log(`  ${item.status}  ${item.path}${item.reasons.length ? `  ${item.reasons.join(', ')}` : ''}${item.recordId ? `  record ${item.recordId}` : ''}`);
+        }
+      }
+      process.exit(0);
+    }
+
+    const rest = args.slice(2);
+    let recordId = null;
+    let json = false;
+    while (rest.length) {
+      const flag = rest.shift();
+      if (flag === '--json') { json = true; continue; }
+      if (!recordId && !flag.startsWith('--')) { recordId = flag; continue; }
+      throw new Error('Use calli worktree restore RECORD_ID [--json].');
+    }
+    if (!recordId) throw new Error('Give a cleanup record ID.');
+    const result = await api('/api/worktrees/restore', { method: 'POST', body: JSON.stringify({ recordId }) });
+    if (json) console.log(JSON.stringify(result, null, 2));
+    else console.log(`Restored ${result.record.headSha.slice(0, 12)} at ${result.path}${result.alreadyRestored ? ' (already present)' : ''}`);
+    process.exit(0);
+  }
   if (args[0] === 'north-star') {
     let days = 1, daysSet = false, json = false;
     const rest = args.slice(1);
