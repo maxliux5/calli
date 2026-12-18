@@ -59,6 +59,7 @@ import { classifyTurnError, ModelRecoveryStore, normalizeAttachedContext, sameCo
 import { TopicSupervision, type TopicWatchView } from './topic-supervision.js';
 import { AutoRecommendEngine } from './auto-recommend.js';
 import type { ReviewMetadata, ReviewStatus } from './topic-review.js';
+import type { DriftMetadata, ThinResult } from './thin-result.js';
 import { SwarmDispatcher } from './swarm-dispatcher.js';
 import { ProjectLessons } from './project-lessons.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
@@ -224,6 +225,12 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   reviewStatus?: ReviewStatus | null;
   /** Set on a reviewer thread: the branch id it was asked to inspect. */
   reviewTargetId?: string | null;
+  /** Latest read-only drift check on this branch. */
+  drift?: DriftMetadata | null;
+  /** Set on a drift checker thread: the branch id it inspected. */
+  driftTargetId?: string | null;
+  /** Parsed one-screen result from the latest finished turn on a topic child. */
+  thinResult?: ThinResult | null;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: import('./teams.js').TaskStatus; role: string; error?: string } };
   /** Working in the hub's scratch area: a thread that is in no project. */
@@ -1031,6 +1038,8 @@ export class ThreadManager {
       /** Title hint for the branch when no explicit branch name or tag yields a slug. */
       title?: string;
       firstMessage?: string;
+      /** User-visible opening text when `firstMessage` contains hidden delivery instructions. */
+      firstMessageDisplay?: string;
       images?: unknown[];
       references?: string[];
       /** Claim the source thread's collaboration seat (lead or member) atomically on the opening turn. */
@@ -1274,11 +1283,12 @@ export class ThreadManager {
         ? `${carriedPrompt}\n\n${lessonContext}`
         : carriedPrompt;
       const showOriginalAsk = hidden || promptWithContext !== carriedPrompt;
+      const displayText = opts.firstMessageDisplay ?? (showOriginalAsk ? firstMessage || carriedPrompt : undefined);
       const started = this.startTurn(
         copyId,
         {
           text: promptWithContext,
-          ...(showOriginalAsk ? { displayText: firstMessage || carriedPrompt } : {}),
+          ...(displayText ? { displayText } : {}),
           ...(failedStart?.data.channel ? { channel: failedStart.data.channel as TurnChannel } : {}),
           ...(carriedImages.length ? { images: carriedImages } : {}),
           ...(carriedVideos.length ? { videos: carriedVideos } : {}),
@@ -1472,7 +1482,7 @@ export class ThreadManager {
       if (isPureWorker || hasCollaboration) return null;
       // Zero extra tokens on ordinary threads without branches unless the user explicitly invokes supervision/delegation.
       if (!includeForIntent && !detectDelegationIntent(rawText)) return null;
-      return `<calli-forks>\n当前话题还没有受督办子分支。你可按需用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 拆出纯执行子分支（单层主从，子分支只干活不再套娃派生）；用户没点名实例时省略 --agent，按设置里的默认派发配置或已记住配置直派（无默认时先出选择卡；加 --choose 可重选）。新子分支自动纳入主对话督办与安全审批，也可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`accept\` / \`stop\` / \`watch on\` 跟进（红线停下问人）。子分支完成后先在主对话内核验证据：不达标用 \`calli related say\` 打回续做，达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成并一句汇总交付；需要独立复核时用 \`calli related review <id>\` 派只读盲审，结论自动回写。不复述子会话全文。\n</calli-forks>`;
+      return `<calli-forks>\n当前话题还没有受督办子分支。你可按需用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 拆出纯执行子分支（单层主从，子分支只干活不再套娃派生）；用户没点名实例时省略 --agent，按设置里的默认派发配置或已记住配置直派（无默认时先出选择卡；加 --choose 可重选）。新子分支自动纳入主对话督办与安全审批，也可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`accept\` / \`stop\` / \`watch on\` 跟进（红线停下问人）。子分支完成后先在主对话内核验证据：不达标用 \`calli related say\` 打回续做，达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成并一句汇总交付；需要独立复核时用 \`calli related review <id>\` 派只读盲审，结论自动回写；怀疑漏做、缩小范围或越界时用 \`calli related drift <id>\` 派只读防漂移检查。不复述子会话全文。\n</calli-forks>`;
     }
 
     const shown = family!.entries
@@ -1518,7 +1528,7 @@ export class ThreadManager {
     if (hasCollaboration) {
       return `<calli-forks>\n同话题关联会话（只读参考，查状态用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n</calli-forks>`;
     }
-    return `<calli-forks>\n同话题关联分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求派子分支/督促/推进/代选/验收或接手时：用 \`calli related\` 查进度、验收要点与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进或验收打回；用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 开纯执行子分支（单层主从，未点名实例时省略 --agent，按默认派发配置直派或出选择卡；新分支自动督办与安全审批）；用 \`calli related takeover <id> [--agent A] [--model M] [--effort E] [--permission P] [--interrupt] [--done 验收要点] --text-file -\` 接手卡住/失败分支；核验达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成；需要独立复核时用 \`calli related review <id> [--agent A] [--model M] [--effort E]\` 派无历史上下文的只读盲审，结论自动回写；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。子分支完成后先在主对话内核验证据再向用户一句汇总，不复述子会话全文。\n</calli-forks>`;
+    return `<calli-forks>\n同话题关联分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求派子分支/督促/推进/代选/验收或接手时：用 \`calli related\` 查进度、验收要点与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进或验收打回；用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 开纯执行子分支（单层主从，未点名实例时省略 --agent，按默认派发配置直派或出选择卡；新分支自动督办与安全审批）；用 \`calli related takeover <id> [--agent A] [--model M] [--effort E] [--permission P] [--interrupt] [--done 验收要点] --text-file -\` 接手卡住/失败分支；核验达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成；需要独立复核时用 \`calli related review <id> [--agent A] [--model M] [--effort E]\` 派无历史上下文的只读盲审，结论自动回写；怀疑跑偏时用 \`calli related drift <id>\` 派同样无历史的只读防漂移检查；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。子分支完成后先在主对话内核验证据再向用户一句汇总，不复述子会话全文。\n</calli-forks>`;
   }
 
   /** What forking this thread can offer. Asked when the user reaches for the fork button, not before. */
@@ -2270,7 +2280,12 @@ export class ThreadManager {
     const isPureWorker = Boolean(thread.forkGroup && thread.forkGroup !== thread.id && (thread.supervised || thread.forkKind === 'ask'));
     const review = this.topicSupervision.reviewFor(thread.id);
     const reviewerOf = this.topicSupervision.reviewForReviewer(thread.id);
-    return { ...thread, failure, lastGood, ...(restoredFailureAt ? { restoredFailureAt } : {}), failureDiagnosis, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), review, reviewStatus: review?.status ?? reviewerOf?.status ?? null, reviewTargetId: reviewerOf?.targetId ?? null, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
+    const drift = this.topicSupervision.driftFor(thread.id);
+    const driftCheckerOf = this.topicSupervision.driftForChecker(thread.id);
+    const thinResult = thread.forkGroup && thread.forkGroup !== thread.id
+      ? this.topicSupervision.thinResultFor(thread.id)
+      : null;
+    return { ...thread, failure, lastGood, ...(restoredFailureAt ? { restoredFailureAt } : {}), failureDiagnosis, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), review, reviewStatus: review?.status ?? reviewerOf?.status ?? null, reviewTargetId: reviewerOf?.targetId ?? null, drift, driftTargetId: driftCheckerOf?.targetId ?? null, thinResult, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
   }
 
   /**
@@ -3819,7 +3834,7 @@ export class ThreadManager {
     let thread = this.getThread(threadId);
     if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
-    const reviewTurn = input.review === true || this.topicSupervision.isReviewer(threadId);
+    const reviewTurn = input.review === true || this.topicSupervision.isReadOnlyChecker(threadId);
     const originalText = typeof input.text === 'string' ? input.text.trim() : '';
     const personOrigin = !reviewTurn && isPersonTurnInput(input, delivery);
     const humanOrigin = input.human === true || personOrigin;

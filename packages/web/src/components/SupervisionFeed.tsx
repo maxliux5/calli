@@ -16,6 +16,7 @@ import {
 export { isPureWorkerBranch, topicFamilyBuckets };
 import { clockLabel, type SupervisionAction } from '../timeline';
 import { Popover } from './Popover';
+import { ThinResultCard } from './ThinResultCard';
 import {
   AgentMark,
   IconCheck,
@@ -634,36 +635,42 @@ function BranchListPopover({
           const tag = branchTagLabel({ tag: branch.forkTag, forkKind: branch.forkKind });
           const meta = branchMetaParts(branch, agentsById);
           return (
-            <button
-              key={branch.id}
-              type="button"
-              className="tsup-branch-card"
-              onClick={() => onSelect(branch.id)}
-            >
-              <span className="tsup-branch-lead" aria-hidden="true">
-                {meta.icon ? <AgentMark path={meta.icon} size={14} /> : <IconFork size={13} />}
-              </span>
-              <span className="tsup-branch-main">
-                <span className="tsup-branch-top">
-                  <span className="tsup-branch-title">{branch.title}</span>
-                  {tag && <span className="tsup-branch-tag">{tag}</span>}
-                  {supervising && st.tone !== 'done' && (
-                    <span className="tsup-sup-chip">
-                      <IconCheck size={10} />
-                      <span>{t('supervise.supervisingChip')}</span>
-                    </span>
-                  )}
+            <div className="tsup-branch-entry" key={branch.id}>
+              <button
+                type="button"
+                className="tsup-branch-card"
+                onClick={() => onSelect(branch.id)}
+              >
+                <span className="tsup-branch-lead" aria-hidden="true">
+                  {meta.icon ? <AgentMark path={meta.icon} size={14} /> : <IconFork size={13} />}
                 </span>
-                <span className={`tsup-branch-sub is-${st.tone}`}>
-                  {st.tone === 'done' ? <IconCheckCircle size={11} filled /> : <IconClock size={11} />}
-                  <span>{st.text}</span>
-                  {meta.rest.length > 0 && <span className="tsup-branch-meta-tail">· {meta.rest.slice(0, 2).join(' · ')}</span>}
+                <span className="tsup-branch-main">
+                  <span className="tsup-branch-top">
+                    <span className="tsup-branch-title">{branch.title}</span>
+                    {tag && <span className="tsup-branch-tag">{tag}</span>}
+                    {supervising && st.tone !== 'done' && (
+                      <span className="tsup-sup-chip">
+                        <IconCheck size={10} />
+                        <span>{t('supervise.supervisingChip')}</span>
+                      </span>
+                    )}
+                  </span>
+                  <span className={`tsup-branch-sub is-${st.tone}`}>
+                    {st.tone === 'done' ? <IconCheckCircle size={11} filled /> : <IconClock size={11} />}
+                    <span>{st.text}</span>
+                    {meta.rest.length > 0 && <span className="tsup-branch-meta-tail">· {meta.rest.slice(0, 2).join(' · ')}</span>}
+                  </span>
                 </span>
-              </span>
-              <span className="tsup-branch-open" aria-hidden="true">
-                <IconExternal size={13} />
-              </span>
-            </button>
+                <span className="tsup-branch-open" aria-hidden="true">
+                  <IconExternal size={13} />
+                </span>
+              </button>
+              <ThinResultCard
+                result={branch.thinResult}
+                drift={branch.drift}
+                onOpenChecker={onSelect}
+              />
+            </div>
           );
         })
       )}

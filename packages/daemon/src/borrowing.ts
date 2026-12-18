@@ -143,6 +143,7 @@ export class BorrowingService {
       case 'related.say':
       case 'related.accept':
       case 'related.review':
+      case 'related.drift':
       case 'related.spawn':
       case 'related.swarm.create':
       case 'related.swarm.status':

@@ -7,10 +7,10 @@ import { Dialog, DialogSurface } from './Dialog';
 import { HandoffComposer, type HandoffChoice, type HandoffTarget } from './HandoffComposer';
 import { Menu, type MenuEntry } from './Menu';
 import { ChatQuotaMenu } from './ChatQuotaMenu';
-import { IconDesktop, IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconRefresh, IconShield, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
+import { IconDesktop, IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconRefresh, IconShield, IconSparkle, IconTarget, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
 import { formatList, t } from '../i18n';
 import { boardStage, snoozed, threadAttention, type BoardStage } from '../sidebar';
-import { canRequestRelatedReview } from '../supervision';
+import { canRequestRelatedDrift, canRequestRelatedReview } from '../supervision';
 
 interface Deps {
   api: Api | null;
@@ -174,6 +174,37 @@ export function useThreadActions(deps: Deps) {
       icon: IconShield,
       disabled: running,
       onSelect: () => void requestReview(thread),
+    }];
+  };
+
+  const requestDrift = async (thread: Thread) => {
+    if (!api || api.demo || !thread.forkGroup || !canRequestRelatedDrift(thread)) return;
+    onBusy({ threadId: thread.id, message: t('actions.driftStarting') });
+    try {
+      const result = await api.driftRelatedThread(thread.forkGroup, thread.id);
+      onThreadChange(result.target);
+      onThreadChange(result.checker);
+    } catch (e) {
+      onError(e);
+    } finally {
+      onBusy(null);
+    }
+  };
+
+  /** Drift check sits beside independent review in the overflow menu, never on the first screen. */
+  const driftItem = (thread: Thread): MenuEntry[] => {
+    if (!api || api.demo || !canRequestRelatedDrift(thread)) return [];
+    const running = thread.drift?.status === 'running';
+    return [{
+      id: 'related-drift',
+      label: running
+        ? t('actions.driftBranchRunning')
+        : thread.drift
+          ? t('actions.driftBranchAgain')
+          : t('actions.driftBranch'),
+      icon: IconTarget,
+      disabled: running,
+      onSelect: () => void requestDrift(thread),
     }];
   };
 
@@ -390,6 +421,7 @@ export function useThreadActions(deps: Deps) {
       { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
       ...(thread.forkGroup ? [
         ...reviewItem(thread),
+        ...driftItem(thread),
         { id: 'fork-supervise', label: thread.supervised ? t('actions.forkUnsupervise') : t('actions.forkSupervise'), icon: IconRefresh, onSelect: () => void patch(thread, { supervised: !thread.supervised }) },
         { id: 'fork-tag', label: t('actions.editForkTag'), icon: IconFork, onSelect: () => run('fork-tag', thread) },
         { id: 'fork-promote', label: t('actions.forkPromote'), icon: IconExternal, onSelect: () => void patch(thread, { forkGroup: null }) },
@@ -474,6 +506,7 @@ export function useThreadActions(deps: Deps) {
     { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
     ...(thread.forkGroup ? [
       ...reviewItem(thread),
+      ...driftItem(thread),
       { id: 'fork-supervise', label: thread.supervised ? t('actions.forkUnsupervise') : t('actions.forkSupervise'), icon: IconRefresh, onSelect: () => void patch(thread, { supervised: !thread.supervised }) },
     ] : []),
     ...(autotitle ? [{ id: 'autotitle', label: t('actions.autotitle'), icon: IconSparkle, onSelect: () => void autoName(thread) }] : []),

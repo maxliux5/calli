@@ -50,6 +50,18 @@ import {
   type ReviewPermissionGate,
   type ReviewStatus,
 } from './topic-review.js';
+import {
+  buildDriftPrompt,
+  DriftJournal,
+  driftLabel as formatDriftLabel,
+  driftView,
+  parseDriftVerdict,
+  parseThinResult,
+  type DriftMetadata,
+  type DriftView,
+  type ParsedDriftVerdict,
+  type ThinResult,
+} from './thin-result.js';
 
 export interface PendingQuestionOptionView {
   value: string;
@@ -127,6 +139,13 @@ export interface EnrichedRelatedThreadItem extends RelatedThreadItem {
   reviewStatus: ReviewStatus | null;
   reviewLabel: string | null;
   reviewChecksLabel: string | null;
+  /** Parsed one-screen result from the branch's latest finished answer. */
+  thinResult: ThinResult | null;
+  /** Latest read-only drift verdict for this branch. */
+  drift: DriftView | null;
+  driftLabel: string | null;
+  /** Set on a drift checker thread: the branch it inspected. */
+  driftTargetId: string | null;
   /** Set on the reviewer thread: the branch it was asked to inspect. */
   reviewTargetId: string | null;
   /** Compact automatic review/rework convergence state for this branch. */
@@ -545,6 +564,12 @@ export function pickRecommendedAnswers(
  * allowPermissionFallback escape hatch) is the caller's explicit downgrade.
  */
 const REVIEW_FORK_TAG = '盲审';
+const DRIFT_FORK_TAG = '漂移检查';
+const THIN_RESULT_PROMPT = [
+  '【薄结果交付】完成后在回复末尾追加 ≤800 字摘要，只写结论与证据，不贴过程和长日志：',
+  '<calli-result>{"summary":"一句话结论","evidence":["path:line"],"verified":["已实跑的检查"],"unverified":["未覆盖项"],"risks":["风险，没有可留空"]}',
+  '</calli-result>',
+].join('\n');
 
 export function resolveReviewPermission(input: {
   agentId: string;
@@ -602,6 +627,9 @@ export class TopicSupervision {
   private readonly autoWakeReasons = new Map<string, Map<string, AutoReviewWakeReason>>();
   /** Targets whose terminal result already woke the owner; prevents the watch waking twice. */
   private readonly autoTerminalAnnounced = new Set<string>();
+  private readonly driftJournal: DriftJournal;
+  /** Caches parsed results by the last lifecycle event so frequent thread-list reads do not reparse. */
+  private readonly thinResultCache = new Map<string, { seq: number; result: ThinResult }>();
   private unsubscribe: (() => void) | null = null;
   private closed = false;
 
@@ -618,6 +646,7 @@ export class TopicSupervision {
   ) {
     this.reviewJournal = new ReviewJournal(store);
     this.autoReviewJournal = new AutoReviewJournal(store);
+    this.driftJournal = new DriftJournal(store);
   }
 
   attachPush(push: PushService): void {
@@ -994,15 +1023,40 @@ export class TopicSupervision {
     return out;
   }
 
-  private lastTurnInfo(threadId: string): { preview: string | null; parsedReport: ProgressReport | null } {
+  private cacheThinResult(threadId: string, seq: number, answer: string): ThinResult | null {
+    if (!answer.trim()) return null;
+    const cached = this.thinResultCache.get(threadId);
+    if (cached?.seq === seq) return cached.result;
+    const result = parseThinResult(answer);
+    if (!result.summary && result.evidence.length === 0) return null;
+    this.thinResultCache.set(threadId, { seq, result });
+    if (this.thinResultCache.size > 300) {
+      const oldest = this.thinResultCache.keys().next().value;
+      if (oldest) this.thinResultCache.delete(oldest);
+    }
+    return result;
+  }
+
+  /** Latest completed turn's thin result for a thread view; running turns keep the previous state hidden. */
+  thinResultFor(threadId: string): ThinResult | null {
     const last = this.store.recentLifecycle(threadId, 1)[0];
-    if (!last?.turnId) return { preview: null, parsedReport: null };
+    if (!last?.turnId || last.type === 'turn.started') return null;
     const answer = turnAnswer(this.store.voiceAnswerEvents(threadId, last.turnId), last.turnId).trim();
-    if (!answer) return { preview: null, parsedReport: null };
+    return this.cacheThinResult(threadId, last.seq, answer);
+  }
+
+  private lastTurnInfo(threadId: string): { preview: string | null; parsedReport: ProgressReport | null; thinResult: ThinResult | null } {
+    const last = this.store.recentLifecycle(threadId, 1)[0];
+    if (!last?.turnId) return { preview: null, parsedReport: null, thinResult: null };
+    const answer = turnAnswer(this.store.voiceAnswerEvents(threadId, last.turnId), last.turnId).trim();
+    if (!answer) return { preview: null, parsedReport: null, thinResult: null };
     const parsed = parseProgress(answer);
+    const thinResult = last.type === 'turn.started' ? null : this.cacheThinResult(threadId, last.seq, answer);
+    const previewText = thinResult?.summary || answer;
     return {
-      preview: clip(answer.replace(/\s+/g, ' '), 240),
+      preview: clip(previewText.replace(/\s+/g, ' '), 240),
       parsedReport: parsed ? { ...parsed, at: last.ts } : null,
+      thinResult,
     };
   }
 
@@ -1024,6 +1078,12 @@ export class TopicSupervision {
     const reviewsByReviewer = new Map<string, ReviewMetadata>();
     for (const review of reviews) {
       for (const reviewerId of review.reviewerThreadIds) reviewsByReviewer.set(reviewerId, review);
+    }
+    const drifts = this.driftJournal.list();
+    const driftsByTarget = new Map(drifts.map((drift) => [drift.targetId, drift]));
+    const driftsByChecker = new Map<string, DriftMetadata>();
+    for (const drift of drifts) {
+      for (const checkerId of drift.checkerThreadIds) driftsByChecker.set(checkerId, drift);
     }
     const threads: EnrichedRelatedThreadItem[] = listing.threads.map((item) => {
       const local = !item.remote && !item.archived;
@@ -1048,9 +1108,11 @@ export class TopicSupervision {
             ? 'question'
             : null;
       const failure = local && record && record.status === 'error' ? this.store.lastTurnFailure(item.id) : null;
-      const turnInfo = local && record ? this.lastTurnInfo(item.id) : { preview: null, parsedReport: null };
+      const turnInfo = local && record ? this.lastTurnInfo(item.id) : { preview: null, parsedReport: null, thinResult: null };
       const review = reviewsByTarget.get(item.id) ?? null;
       const reviewerOf = reviewsByReviewer.get(item.id) ?? null;
+      const drift = driftsByTarget.get(item.id) ?? null;
+      const driftCheckerOf = driftsByChecker.get(item.id) ?? null;
       return {
         ...item,
         supervised,
@@ -1067,6 +1129,10 @@ export class TopicSupervision {
         reviewChecksLabel: review ? formatReviewChecksLabel(review.checks) : null,
         reviewTargetId: reviewerOf?.targetId ?? null,
         autoReview: autoReviewsByTarget.get(item.id) ?? null,
+        thinResult: turnInfo.thinResult,
+        drift: driftView(drift),
+        driftLabel: formatDriftLabel(drift),
+        driftTargetId: driftCheckerOf?.targetId ?? null,
       };
     });
     return {
@@ -1128,6 +1194,14 @@ export class TopicSupervision {
     return this.reviewJournal.findByReviewer(reviewerId);
   }
 
+  driftFor(targetId: string): DriftMetadata | null {
+    return this.driftJournal.get(targetId);
+  }
+
+  driftForChecker(checkerId: string): DriftMetadata | null {
+    return this.driftJournal.findByChecker(checkerId);
+  }
+
   /** True for the context-free reviewer, which ordinary supervision must not steer or auto-answer. */
   isReviewer(threadId: string): boolean {
     if (this.reviewJournal.findByReviewer(threadId)) return true;
@@ -1139,13 +1213,21 @@ export class TopicSupervision {
     return this.store.listEventsOfType(threadId, 'turn.started').some((event) => event.data.review === true);
   }
 
+  isDriftChecker(threadId: string): boolean {
+    if (this.driftJournal.findByChecker(threadId)) return true;
+    const thread = this.store.getThread(threadId);
+    if (thread?.forkTag !== DRIFT_FORK_TAG) return false;
+    return this.store.listEventsOfType(threadId, 'turn.started').some((event) =>
+      event.data.review === true || event.data.drift === true);
+  }
+
   /**
    * Covers blind reviewers, TC37 drift checkers and future one-shot read-only checks. Drift tags
    * are sufficient on their own; any persisted review/checker turn marker also wins even when a
    * future checker uses a different display tag.
    */
   isReadOnlyChecker(threadId: string): boolean {
-    if (this.isReviewer(threadId)) return true;
+    if (this.isReviewer(threadId) || this.isDriftChecker(threadId)) return true;
     const thread = this.store.getThread(threadId);
     if (!thread) return false;
     if (thread.forkTag && DRIFT_CHECKER_TAG_RE.test(thread.forkTag)) return true;
@@ -1270,30 +1352,74 @@ export class TopicSupervision {
     this.settleReview(record, { answer });
   }
 
-  /**
-   * Starts a fresh lightweight reviewer in the same fork family. It receives no source history:
-   * only the opening task, acceptance criteria and a bounded read-only git snapshot.
-   */
-  async startReview(owner: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
-    const targetId = String(input.target ?? input.childId ?? '').trim();
-    const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
-    if (this.isReadOnlyChecker(targetId)) {
-      throw new HttpError(403, '只读检查分支只输出审查结论，不能再派生或接受新的盲审');
+  private announceDrift(record: DriftMetadata): void {
+    const owner = this.store.getThread(record.ownerId);
+    if (!owner || owner.archivedAt) return;
+    const target = this.store.getThread(record.targetId);
+    const summary = record.summary ? `｜${clip(record.summary.replace(/\s+/g, ' '), 220)}` : '';
+    try {
+      this.manager.notice(owner.id, clip(`防漂移检查结束：${target?.title ?? record.targetId}｜${formatDriftLabel(record)}${summary}`, 480));
+    } catch {
+      // The verdict is already persisted; a missing owner must not fail completion.
     }
-    if (target.status === 'running' || this.manager.activeTurnId(targetId)) {
-      throw new HttpError(409, '被审分支仍在运行；请等它结束后再派独立盲审');
+  }
+
+  private finishDrift(record: DriftMetadata, parsed: ParsedDriftVerdict | null, detail?: string): DriftMetadata {
+    const now = new Date().toISOString();
+    const updated: DriftMetadata = {
+      ...record,
+      status: parsed ? 'done' : 'inconclusive',
+      verdict: parsed?.verdict ?? null,
+      score: parsed?.score ?? null,
+      summary: parsed?.summary ?? detail ?? '未收到有效漂移裁决',
+      gaps: parsed?.gaps ?? [],
+      nextAction: parsed?.nextAction ?? null,
+      checkedAt: now,
+      updatedAt: now,
+    };
+    this.driftJournal.save(updated);
+    this.manager.notifyHandover(record.targetId);
+    this.manager.notifyHandover(record.checkerThreadId);
+    this.announceDrift(updated);
+    return updated;
+  }
+
+  private settleDrift(record: DriftMetadata, answer?: { answer: string } | null): DriftMetadata {
+    if (record.status !== 'running') return record;
+    const finished = answer === undefined ? this.latestFinishedAnswer(record.checkerThreadId) : answer;
+    if (!finished) {
+      const failure = this.store.lastTurnFailure(record.checkerThreadId);
+      return failure
+        ? this.finishDrift(record, null, `检查异常中断：${clip(failure.message || failure.code || '未收到裁决', 400)}`)
+        : record;
     }
+    return this.finishDrift(record, parseDriftVerdict(finished.answer));
+  }
 
-    const existing = this.reviewJournal.get(targetId);
-    const settled = existing?.status === 'running' ? this.settleReview(existing) : existing;
-    if (settled?.status === 'running') {
-      throw new HttpError(409, '该分支已有盲审正在进行，请等待盲审分支返回结论');
+  /** Parses only the current checker's first finished turn; later chats cannot rewrite the verdict. */
+  private settleDriftEvent(event: StoredEvent): void {
+    if (!event.turnId || (event.type !== 'turn.done' && event.type !== 'turn.error')) return;
+    const record = this.driftJournal.findByChecker(event.threadId);
+    if (!record || record.status !== 'running' || record.checkerThreadId !== event.threadId) return;
+    if (event.type === 'turn.error') {
+      this.finishDrift(record, null, `检查异常中断：${clip(String(event.data.message ?? event.data.code ?? '未收到裁决'), 400)}`);
+      return;
     }
+    const answer = turnAnswer(this.store.voiceAnswerEvents(event.threadId, event.turnId), event.turnId).trim();
+    this.settleDrift(record, { answer });
+  }
 
-    const first = this.firstTaskForReview(target);
-    const snapshot = await collectGitReviewSnapshot(target.cwd, { mainDir: target.worktree?.of ?? null });
-    const uiRequired = reviewNeedsUiChecks(snapshot);
-
+  /** Shared read-only checker selection for blind review and drift checks. */
+  private async selectCheckerAgent(
+    owner: string,
+    ownerThread: ThreadRecord,
+    input: Record<string, unknown>,
+  ): Promise<{
+    agent: string;
+    permission: { permissionMode: PermissionMode | null; gate: ReviewPermissionGate };
+    model: string | undefined;
+    effort: string | undefined;
+  }> {
     const requestedAgent = typeof input.agent === 'string' && input.agent.trim() ? input.agent.trim() : null;
     const requestedModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
     const requestedEffort = typeof input.effort === 'string' && input.effort.trim() ? input.effort.trim() : undefined;
@@ -1304,7 +1430,7 @@ export class TopicSupervision {
     if (rawPermission && !requestedPermission) {
       throw new HttpError(400, 'permissionMode must be one of ask, auto_edit, full_access');
     }
-    const allowFallback = input.allowPermissionFallback === true;
+    const allowFallback = input.allowPermissionFallback === true || input.allowUngated === true;
     const agents = await this.dispatchCandidates();
     if (requestedAgent && !agents.some((candidate) => candidate.id === requestedAgent)) {
       throw new HttpError(400, `agent is unavailable: ${requestedAgent}`);
@@ -1330,7 +1456,7 @@ export class TopicSupervision {
     if (!agent && policy && selectable.some((candidate) => candidate.id === policy.choice.agent)) agent = policy.choice.agent;
     if (!agent && selectable.some((candidate) => candidate.id === ownerThread.agent)) agent = ownerThread.agent;
     if (!agent) agent = selectable[0]?.id ?? null;
-    if (!agent) throw new HttpError(400, 'no available agent to run the review; specify --agent');
+    if (!agent) throw new HttpError(400, 'no available agent to run the read-only check; specify --agent');
     const agentInfo = agents.find((candidate) => candidate.id === agent)!;
     const permission = resolveReviewPermission({
       agentId: agent,
@@ -1338,6 +1464,37 @@ export class TopicSupervision {
       requestedMode: requestedPermission,
       allowFallback,
     });
+    const choice = policy?.choice.agent === agent ? policy.choice : null;
+    const model = requestedModel ?? choice?.model ?? undefined;
+    const effort = requestedEffort ?? (requestedModel === undefined ? choice?.effort ?? undefined : undefined);
+    return { agent, permission, model, effort };
+  }
+
+  /**
+   * Starts a fresh lightweight reviewer in the same fork family. It receives no source history:
+   * only the opening task, acceptance criteria and a bounded read-only git snapshot.
+   */
+  async startReview(owner: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const targetId = String(input.target ?? input.childId ?? '').trim();
+    const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
+    if (this.isReadOnlyChecker(targetId)) {
+      throw new HttpError(403, '只读检查分支只输出裁决，不能再派生新的审查');
+    }
+    if (target.status === 'running' || this.manager.activeTurnId(targetId)) {
+      throw new HttpError(409, '被审分支仍在运行；请等它结束后再派独立盲审');
+    }
+
+    const existing = this.reviewJournal.get(targetId);
+    const settled = existing?.status === 'running' ? this.settleReview(existing) : existing;
+    if (settled?.status === 'running') {
+      throw new HttpError(409, '该分支已有盲审正在进行，请等待盲审分支返回结论');
+    }
+
+    const first = this.firstTaskForReview(target);
+    const snapshot = await collectGitReviewSnapshot(target.cwd, { mainDir: target.worktree?.of ?? null });
+    const uiRequired = reviewNeedsUiChecks(snapshot);
+
+    const { agent, permission, model, effort } = await this.selectCheckerAgent(owner, ownerThread, input);
 
     const prompt = buildReviewPrompt({
       targetId,
@@ -1348,9 +1505,6 @@ export class TopicSupervision {
       snapshot,
       permissionGate: permission.gate,
     });
-    const choice = policy?.choice.agent === agent ? policy.choice : null;
-    const model = requestedModel ?? choice?.model ?? undefined;
-    const effort = requestedEffort ?? (requestedModel === undefined ? choice?.effort ?? undefined : undefined);
 
     const created = await this.spawn(owner, {
       text: prompt,
@@ -1999,6 +2153,86 @@ export class TopicSupervision {
     }
   }
 
+  /**
+   * Starts a context-free drift check. The checker sees only the opening task, doneWhen, current
+   * diff stat/file list and the latest thin result — never the owner's conversation history.
+   */
+  async startDriftCheck(owner: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const targetId = String(input.target ?? input.childId ?? '').trim();
+    const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
+    if (this.isReadOnlyChecker(targetId)) {
+      throw new HttpError(403, '只读检查分支不能再接受防漂移检查');
+    }
+    if (target.status === 'running' || this.manager.activeTurnId(targetId)) {
+      throw new HttpError(409, '被检分支仍在运行；请等它结束后再做防漂移检查');
+    }
+
+    const existing = this.driftJournal.get(targetId);
+    const settled = existing?.status === 'running' ? this.settleDrift(existing) : existing;
+    if (settled?.status === 'running') {
+      throw new HttpError(409, '该分支已有防漂移检查正在进行，请等待检查分支返回裁决');
+    }
+
+    const first = this.firstTaskForReview(target);
+    const snapshot = await collectGitReviewSnapshot(target.cwd, { mainDir: target.worktree?.of ?? null });
+    const finished = this.latestFinishedAnswer(targetId);
+    const thinResult = finished ? parseThinResult(finished.answer) : null;
+    const { agent, permission, model, effort } = await this.selectCheckerAgent(owner, ownerThread, input);
+
+    const prompt = buildDriftPrompt({
+      targetId,
+      targetTitle: target.title,
+      targetCwd: target.cwd,
+      task: first.task,
+      doneWhen: first.doneWhen,
+      diffStat: snapshot.diffStat,
+      files: snapshot.files ?? [],
+      thinResult,
+      permissionGate: permission.gate,
+    });
+
+    const created = await this.spawn(owner, {
+      text: prompt,
+      agent,
+      tag: DRIFT_FORK_TAG,
+      worktree: false,
+      ...(permission.permissionMode ? { permissionMode: permission.permissionMode } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+    }, signal, { drift: true });
+
+    const now = new Date().toISOString();
+    const checkerThreadId = String(created.id);
+    const previousCheckerIds = existing?.checkerThreadIds ?? [];
+    const record: DriftMetadata = {
+      status: 'running',
+      verdict: null,
+      score: null,
+      summary: null,
+      gaps: [],
+      nextAction: null,
+      checkerThreadId,
+      ownerId: owner,
+      targetId,
+      checkedAt: now,
+      updatedAt: now,
+      permissionGate: permission.gate,
+      autoApprove: false,
+      checkerThreadIds: [...previousCheckerIds, checkerThreadId],
+    };
+    this.driftJournal.save(record);
+    this.manager.notifyHandover(targetId);
+    const current = this.settleDrift(record);
+    return {
+      action: 'drift',
+      id: checkerThreadId,
+      checkerThreadId,
+      targetId,
+      status: current.status,
+      drift: current,
+    };
+  }
+
   /** Verifies that `targetId` belongs to `owner`'s local non-archived topic fork family. */
   private assertCanSupervise(owner: string, targetId: string) {
     const ownerThread = this.assertIsTopicSupervisor(owner);
@@ -2029,7 +2263,7 @@ export class TopicSupervision {
     const targetId = String(input.target ?? '').trim();
     const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
     if (this.isReadOnlyChecker(targetId)) {
-      throw new HttpError(403, '盲审员没有主对话代答或自动放行通道；其他只读检查分支同样如此，请由本人处理其权限请求');
+      throw new HttpError(403, '盲审员没有主对话代答或自动放行通道；漂移检查员及其他只读检查分支同样如此，请由本人处理其权限请求');
     }
     const requestId = String(input.requestId ?? '').trim();
     if (!requestId) throw new HttpError(400, '--request-id is required');
@@ -2311,7 +2545,7 @@ export class TopicSupervision {
     owner: string,
     input: Record<string, unknown>,
     signal?: AbortSignal,
-    opts: { review?: boolean } = {},
+    opts: { review?: boolean; drift?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const ownerThread = this.assertIsTopicSupervisor(owner);
     const releaseSlot = this.reserveBranchSlot(ownerThread, input.swarm === true);
@@ -2326,18 +2560,21 @@ export class TopicSupervision {
     ownerThread: ThreadRecord,
     input: Record<string, unknown>,
     signal?: AbortSignal,
-    opts: { review?: boolean } = {},
+    opts: { review?: boolean; drift?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const owner = ownerThread.id;
     const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (!text) throw new HttpError(400, '--text-file (or --text) with non-empty task is required');
     if (text.length > 16_000) throw new HttpError(400, 'task exceeds 16000 characters');
     const doneWhen = parseDoneWhen(input.doneWhen);
-    // Swarm text already contains its acceptance criteria; appending them here a second time would
-    // both duplicate the prompt and push a validated 16k task over the spawn limit.
-    const firstMessage = doneWhen && input.swarm !== true
+    const checker = opts.review === true || opts.drift === true;
+    // Swarm text already carries its own boundary and is length-validated by the dispatcher.
+    const acceptance = doneWhen && input.swarm !== true
       ? `${text}\n\n验收要点：\n${doneWhen}\n完成后请逐条给出可核验的证据，并以 \`[进度] 待验收：...\` 结尾。`
       : text;
+    const firstMessage = !checker && input.swarm !== true && !text.includes('<calli-result')
+      ? `${acceptance}\n\n${THIN_RESULT_PROMPT}`
+      : acceptance;
     const tag = typeof input.tag === 'string' && input.tag.trim() ? clip(input.tag.trim(), 40) : '接力';
     const branchName = typeof input.branchName === 'string' && input.branchName.trim() ? input.branchName.trim() : undefined;
     const forceChoose = input.choose === true;
@@ -2381,7 +2618,7 @@ export class TopicSupervision {
             leanedOnSavedModel = true;
           }
         }
-    if (permissionMode === undefined && policy.choice.permissionMode && !opts.review) {
+    if (permissionMode === undefined && policy.choice.permissionMode && !checker) {
       permissionMode = policy.choice.permissionMode;
     }
         if (input.worktree === undefined && policy.choice.worktree) {
@@ -2467,7 +2704,8 @@ export class TopicSupervision {
         ...(permissionMode ? { permissionMode } : {}),
         ...(worktree ? { worktree: true } : {}),
         firstMessage,
-        ...(opts.review ? { review: true } : {}),
+        ...(!checker && input.swarm !== true ? { firstMessageDisplay: acceptance } : {}),
+        ...(checker ? { review: true } : {}),
         recordBranchOn: owner,
         recordBranchTurnId: this.manager.activeTurnId(owner),
       });
@@ -2480,8 +2718,8 @@ export class TopicSupervision {
       throw err;
     });
     if (doneWhen) this.setCriterion(created.id, doneWhen);
-    // A reviewer reports once and is not steered by the ordinary branch watch loop.
-    if (!opts.review) this.noteDispatched(owner, text);
+    // A checker reports once and is not steered by the ordinary branch watch loop.
+    if (!checker) this.noteDispatched(owner, text);
     return {
       action: 'spawn',
       id: created.id,
@@ -3002,12 +3240,13 @@ export class TopicSupervision {
     }
     if (event.type === 'turn.done' || event.type === 'turn.error') {
       this.settleReviewEvent(event);
+      this.settleDriftEvent(event);
       if (event.type === 'turn.done') this.maybePushSupervisorTurnSummary(event);
     }
     if (!['input.request', 'approval.request', 'turn.done', 'turn.error', 'agent.notice'].includes(event.type)) return;
 
     const eventThread = this.store.getThread(event.threadId);
-    // Reviewer threads are read-only one-shot jobs: never auto-answer, nudge or summarize them as
+    // Checker threads are read-only one-shot jobs: never auto-answer, nudge or summarize them as
     // ordinary implementation branches. Their structured verdict is announced on the owner.
     if (this.isReadOnlyChecker(event.threadId)) return;
     if (event.type === 'turn.error'
@@ -3163,7 +3402,7 @@ export class TopicSupervision {
         await this.deliverAutoWake(ownerId);
         return true;
       }
-      const branches = listing.threads.filter((t) => t.canSupervise && t.supervised && !t.reviewTargetId);
+      const branches = listing.threads.filter((t) => t.canSupervise && t.supervised && !t.reviewTargetId && !t.driftTargetId);
       if (!branches.length && trigger === 'event') return false;
 
       const nowMs = Date.now();
@@ -3204,7 +3443,15 @@ export class TopicSupervision {
         const lines = branches.map((b) => {
           const autoState = this.autoReviewJournal.get(b.id);
           const autoNote = autoState ? `｜${autoReviewStatusLabel(autoState)}` : '';
-          return `- ${b.title}（${b.id}）：${b.done ? '已完成' : b.progress?.note || '待验收'}${autoNote}${b.doneWhen ? `｜验收要点：${clip(b.doneWhen.replace(/\s+/g, ' '), 160)}` : ''}`;
+          const state = b.done ? '已完成' : b.progress?.note || '待验收';
+          const summary = b.thinResult?.summary ? clip(b.thinResult.summary, 220) : null;
+          const evidence = b.thinResult?.evidence.length
+            ? `｜证据：${b.thinResult.evidence.slice(0, 2).map((item) => clip(item, 100)).join('，')}`
+            : '';
+          const drift = b.drift?.status === 'done' && b.drift.verdict
+            ? `｜${formatDriftLabel(b.drift)}`
+            : '';
+          return `- ${b.title}（${b.id}）：${state}${autoNote}${summary ? `｜结果：${summary}` : ''}${evidence}${drift}${b.doneWhen ? `｜验收要点：${clip(b.doneWhen.replace(/\s+/g, ' '), 120)}` : ''}`;
         });
         const instructions = needsVerify.length
           ? [

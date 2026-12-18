@@ -14,6 +14,7 @@ import './markdown-html.css';
 import './components/sent-images.css';
 import './components/image-quote.css';
 import './components/supervision-feed.css';
+import './components/thin-result.css';
 import './components/pending-decision.css';
 import './components/quiet-decisions.css';
 import './components/decision-brief.css';

@@ -1,0 +1,167 @@
+/* Compact one-screen branch result. Kept outside styles.css to preserve its line budget. */
+.trc {
+  margin: 4px 0 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.trc-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 28px;
+  padding-right: 5px;
+}
+
+.trc-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 28px;
+  padding: 3px 4px 3px 7px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.trc-toggle:hover {
+  color: var(--text);
+}
+
+.trc-toggle:focus-visible,
+.trc-drift:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.trc-chevron {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--faint);
+}
+
+.trc-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+
+.trc-drift {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  max-width: 112px;
+  min-height: 20px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.66rem;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+button.trc-drift {
+  cursor: pointer;
+}
+
+.trc-drift > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trc-drift.is-running,
+.trc-drift.is-aligned,
+.trc-drift.is-inconclusive {
+  color: var(--muted);
+}
+
+.trc-drift.is-drifted {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
+
+.trc-drift.is-stop {
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.trc-details {
+  display: grid;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 7px 9px 8px;
+  border-top: 1px solid var(--border);
+}
+
+.trc-verdict-summary {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.72rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.trc-section {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: 6px;
+  align-items: start;
+}
+
+.trc-label {
+  padding-top: 1px;
+  color: var(--faint);
+  font-size: 0.68rem;
+  line-height: 1.45;
+}
+
+.trc-list {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.trc-item {
+  min-width: 0;
+  color: var(--text);
+  font-size: 0.72rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.trc-item.is-evidence {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 640px) {
+  .trc-drift {
+    max-width: 92px;
+    padding-inline: 5px;
+  }
+
+  .trc-section {
+    grid-template-columns: 46px minmax(0, 1fr);
+  }
+}

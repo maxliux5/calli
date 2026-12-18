@@ -296,6 +296,32 @@ export interface RelatedReview {
   reviewerThreadIds?: string[];
 }
 
+/** Bounded one-screen result parsed from a branch's latest finished answer. */
+export interface ThinResult {
+  summary: string;
+  evidence: string[];
+  verified: string[];
+  unverified: string[];
+  risks: string[];
+  structured: boolean;
+}
+
+export type DriftVerdict = 'aligned' | 'drifted' | 'stop';
+export type DriftScore = 'on_track' | 'minor_gap' | 'off_track';
+export type DriftNextAction = 'accept' | 'correct' | 'stop';
+
+/** Latest read-only drift-check state on a topic branch. */
+export interface RelatedDrift {
+  status: 'running' | 'done' | 'inconclusive';
+  verdict: DriftVerdict | null;
+  score?: DriftScore | null;
+  summary: string | null;
+  gaps: string[];
+  nextAction: DriftNextAction | null;
+  checkedAt: string | null;
+  checkerThreadId?: string;
+}
+
 /** Topic main-chat supervision watch / recurring wakeup active on a thread. */
 export interface TopicWatchView {
   active: boolean;
@@ -346,6 +372,12 @@ export interface TopicSupervisionBranch {
   waiting: 'approval' | 'question' | 'plan' | null;
   pending: TopicPendingRequest[];
   lastError: string | null;
+  lastReplyPreview?: string | null;
+  thinResult?: ThinResult | null;
+  drift?: RelatedDrift | null;
+  driftLabel?: string | null;
+  driftTargetId?: string | null;
+  reviewTargetId?: string | null;
 }
 export interface TopicSupervisionSnapshot {
   watch: TopicWatchView | null;
@@ -404,6 +436,12 @@ export interface Thread {
   reviewTargetId?: string | null;
   /** Compact automatic review/rework state on a related execution branch. */
   autoReview?: AutoReviewView | null;
+  /** Parsed one-screen result from the latest finished turn on a topic child. */
+  thinResult?: ThinResult | null;
+  /** Latest read-only drift check on this branch. */
+  drift?: RelatedDrift | null;
+  /** Set on a drift checker thread: the branch id it inspected. */
+  driftTargetId?: string | null;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: TeamStatus; role: string; error?: string } };
   id: string;
@@ -2308,6 +2346,41 @@ export class Api {
     return this.request(
       'POST',
       `/api/threads/${encodeURIComponent(ownerId)}/related/${encodeURIComponent(childId)}/review`,
+      opts,
+    );
+  }
+
+  /** Reads the latest drift state without starting a checker. */
+  driftRelatedThreadStatus(ownerId: string, childId: string): Promise<{ targetId: string; drift: RelatedDrift | null; driftLabel: string | null }> {
+    return this.request(
+      'GET',
+      `/api/threads/${encodeURIComponent(ownerId)}/related/${encodeURIComponent(childId)}/drift`,
+    );
+  }
+
+  /** Dispatches a context-free read-only drift checker for an idle branch. */
+  driftRelatedThread(
+    ownerId: string,
+    childId: string,
+    opts: {
+      agent?: string;
+      model?: string;
+      effort?: string;
+      permissionMode?: 'ask' | 'auto_edit' | 'full_access';
+      allowUngated?: boolean;
+    } = {},
+  ): Promise<{
+    action: 'drift';
+    checkerThreadId: string;
+    targetId: string;
+    status: RelatedDrift['status'];
+    drift: RelatedDrift;
+    target: Thread;
+    checker: Thread;
+  }> {
+    return this.request(
+      'POST',
+      `/api/threads/${encodeURIComponent(ownerId)}/related/${encodeURIComponent(childId)}/drift`,
       opts,
     );
   }

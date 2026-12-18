@@ -33,6 +33,7 @@ calli related swarm reset BATCH_ID
 calli related takeover THREAD_ID [--tag TAG] [--branch SLUG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--worktree] [--interrupt] [--done CRITERION ...] [--text TEXT | --text-file FILE|-]
 calli related accept THREAD_ID [--note TEXT]
 calli related review THREAD_ID [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE]
+calli related drift THREAD_ID [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--allow-ungated]
 calli lessons list [--cwd PATH] [--project KEY]
 calli lessons delete LESSON_ID [--cwd PATH] [--project KEY]
 calli related stop THREAD_ID
@@ -61,7 +62,7 @@ Pages preview up to 4000 answer characters and the latest 30 tools per round; le
 Run answer.fullText.command to read a truncated answer, then each response's command to continue; null means the end.
 Do not combine --turn with --before or --turns. If calli is not on PATH, use "$CALLI_BIN_DIR/calli".
 calli related lists every conversation linked to this thread (subchats, teammates, handover ancestors and attached references) with live progress, pending prompts/options, and watch status.
-calli related answer/say/spawn/takeover/accept/review/stop/watch/finish supervise local branches from the topic root (single-level only; safe single-use approvals and choices only; red-line actions are refused).
+calli related answer/say/spawn/takeover/accept/review/drift/stop/watch/finish supervise local branches from the topic root (single-level only; safe single-use approvals and choices only; red-line actions are refused).
 Handover/related commands use CALLI_TOOLS_SOCKET or CALLI_HANDOVER_SOCKET; collaboration is not required.
 calli team ls
 calli team run NAME|ID [--cwd DIR] --task-file FILE|-
@@ -509,6 +510,26 @@ try {
       }
       // Git snapshot collection and agent/model resolution happen before the reviewer is created.
       send(input, true, 120000);
+    } else if (sub === 'drift') {
+      const target = rest.shift();
+      if (!target || target.startsWith('--')) throw new Error('Give a thread ID from calli related.');
+      const input = { op: 'related.drift', target };
+      while (rest.length) {
+        const flag = rest.shift();
+        if (flag === '--allow-ungated') {
+          if (input.allowUngated) throw new Error('Duplicate argument: --allow-ungated');
+          input.allowUngated = true;
+          continue;
+        }
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--agent') input.agent = value;
+        else if (flag === '--model') input.model = value;
+        else if (flag === '--effort') input.effort = value;
+        else if (flag === '--permission') input.permissionMode = value;
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      send(input, true, 120000);
     } else if (sub === 'accept') {
       const target = rest.shift();
       if (!target || target.startsWith('--')) throw new Error('Give a thread ID from calli related.');
@@ -553,7 +574,7 @@ try {
       if (!input.visibility || !input.summary) throw new Error('Use calli related finish --visibility silent|user --summary TEXT.');
       send(input, true);
     } else {
-      throw new Error('Use calli related [answer|say|spawn|takeover|accept|review|stop|watch|finish]. Swarm: calli related swarm --spec FILE|-|status|cancel BATCH_ID|reset BATCH_ID.');
+      throw new Error('Use calli related [answer|say|spawn|takeover|accept|review|drift|stop|watch|finish]. Swarm: calli related swarm --spec FILE|-|status|cancel BATCH_ID|reset BATCH_ID.');
     }
   } else if (args[0] === 'remote') {
     const [, action, member, ...rest] = args;

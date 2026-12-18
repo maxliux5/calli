@@ -282,6 +282,7 @@ export class ContextReferences {
     if (input.op === 'related.say') return this.manager.topicSupervision.say(owner, input);
     if (input.op === 'related.accept') return this.manager.topicSupervision.accept(owner, input);
     if (input.op === 'related.review') return this.manager.topicSupervision.startReview(owner, input, signal);
+    if (input.op === 'related.drift') return this.manager.topicSupervision.startDriftCheck(owner, input, signal);
     if (input.op === 'related.spawn') return this.manager.topicSupervision.spawn(owner, input, signal);
     if (input.op === 'related.swarm.create') return this.manager.swarm.create(owner, input);
     if (input.op === 'related.swarm.status') return this.manager.swarm.list(owner);

@@ -222,13 +222,23 @@ export function isPureWorkerBranch(
  * whose one special case keeps a lightweight side-chat ask branch out until it is manually marked
  * supervised from the sidebar menu.
  */
-export function canRequestRelatedReview(
-  thread: Pick<Thread, 'id' | 'forkGroup' | 'forkKind' | 'supervised' | 'archivedAt' | 'status' | 'reviewTargetId'> | null | undefined,
-): boolean {
+type RelatedCheckableThread = Pick<Thread, 'id' | 'forkGroup' | 'forkKind' | 'supervised' | 'archivedAt' | 'status' | 'reviewTargetId' | 'driftTargetId'>;
+
+function canRequestRelatedCheck(thread: RelatedCheckableThread | null | undefined): boolean {
   if (!thread?.forkGroup || thread.forkGroup === thread.id) return false;
   if (thread.archivedAt || thread.status === 'running') return false;
-  if (thread.reviewTargetId) return false;
+  if (thread.reviewTargetId || thread.driftTargetId) return false;
   return !(thread.forkKind === 'ask' && !thread.supervised);
+}
+
+/** Whether an independent read-only review may be requested for this branch. */
+export function canRequestRelatedReview(thread: RelatedCheckableThread | null | undefined): boolean {
+  return canRequestRelatedCheck(thread);
+}
+
+/** Whether a read-only drift check may be requested; same idle child-branch guard as review. */
+export function canRequestRelatedDrift(thread: RelatedCheckableThread | null | undefined): boolean {
+  return canRequestRelatedCheck(thread);
 }
 
 /**

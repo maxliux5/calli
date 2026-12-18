@@ -1331,6 +1331,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       // GET /api/threads/:id/related: the same enriched family view `calli related` prints.
       // GET/POST /api/threads/:id/related/swarm and batch breaker/queue controls.
       // GET/POST /api/threads/:id/related/:childId/review: dispatch or inspect a one-shot independent reviewer.
+      // GET/POST /api/threads/:id/related/:childId/drift: dispatch or inspect a read-only drift check.
       if (sub === 'related') {
         if (!parts[4] && method === 'GET') {
           return sendJson(res, 200, manager.topicSupervision.related(threadId));
@@ -1364,6 +1365,27 @@ export function createHttpServer(deps: HttpDeps): Server {
               ...result,
               target: manager.threadView(childId),
               reviewer: manager.threadView(reviewerThreadId),
+            });
+          }
+        }
+        if (parts[4] && parts[5] === 'drift' && parts.length === 6) {
+          const childId = parts[4];
+          if (method === 'GET') {
+            const item = manager.topicSupervision.related(threadId).threads.find((thread) => thread.id === childId);
+            if (!item) throw new HttpError(404, 'related branch not found');
+            return sendJson(res, 200, { targetId: childId, drift: item.drift, driftLabel: item.driftLabel });
+          }
+          if (method === 'POST') {
+            const body = await readJson(req, 32_768);
+            const result = await manager.topicSupervision.startDriftCheck(threadId, {
+              ...(body && typeof body === 'object' ? body : {}),
+              target: childId,
+            });
+            const checkerThreadId = String(result.checkerThreadId);
+            return sendJson(res, 202, {
+              ...result,
+              target: manager.threadView(childId),
+              checker: manager.threadView(checkerThreadId),
             });
           }
         }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -798,6 +798,15 @@ test('continuous watch wakes main thread on branch block, deduplicates, supports
         hooks.emit({ type: 'message.delta', data: { text: '卡在方案选择\n[进度] 需要你：请选方案 A 或 B' } });
         return { stopReason: 'end_turn' };
       }
+      if (input.text.includes('FINISH_NOW')) {
+        hooks.emit({
+          type: 'message.delta',
+          data: {
+            text: '全部改好\n[进度] 待验收：THIN_WAKE_SUMMARY 已完成\n<calli-result>{"summary":"THIN_WAKE_SUMMARY 已完成","evidence":["src/final.ts:99"],"verified":["typecheck"],"unverified":[],"risks":[]}</calli-result>',
+          },
+        });
+        return { stopReason: 'end_turn' };
+      }
       hooks.emit({ type: 'message.delta', data: { text: '全部改好\n[进度] 待验收：测试通过' } });
       return { stopReason: 'end_turn' };
     },
@@ -836,6 +845,10 @@ test('continuous watch wakes main thread on branch block, deduplicates, supports
     assert.equal(wokeFinal, true);
     await waitFor(() => h.manager.getThread(main.id).status !== 'running');
     assert.equal(h.manager.topicSupervision.view(main.id), null);
+    const finalWake = mainWakeups.at(-1) ?? '';
+    assert.match(finalWake, /THIN_WAKE_SUMMARY 已完成/, 'completion wake uses the thin-result summary');
+    assert.match(finalWake, /src\/final\.ts:99/, 'completion wake includes precise evidence');
+    assert.doesNotMatch(finalWake, /<calli-result>/, 'raw protocol block is not dumped into the main context');
 
     // 4. Recurring loop via HTTP PUT, persisted across a simulated daemon restart (new TopicSupervision instance).
     const putRes = await h.req('PUT', `/api/threads/${main.id}/supervision`, {
@@ -2057,6 +2070,178 @@ test('review turn errors converge, re-review preserves reviewer IDs, and old rev
     assert.equal(oldReviewerItem.reviewTargetId, child.id);
   } finally {
     releaseSecond?.();
+    await h.close();
+  }
+});
+
+test('drift check returns 409 while the target branch is running and persists no record', async () => {
+  let release: (() => void) | null = null;
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, _hooks, signal) {
+      if (askedText(input.text).includes('HOLD_DRIFT_TARGET')) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return signal.aborted ? { stopReason: 'cancelled' } : { stopReason: 'end_turn' };
+      }
+      return { stopReason: 'end_turn' };
+    },
+  });
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '漂移运行中主对话' });
+    const child = await h.manager.forkThread(main.id, {
+      grouped: true,
+      lightweight: true,
+      supervised: true,
+      forkTag: '实现',
+      firstMessage: 'HOLD_DRIFT_TARGET',
+    });
+    await waitFor(() => h.manager.getThread(child.id).status === 'running');
+
+    const response = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/drift`, { agent: 'fake' });
+    assert.equal(response.status, 409);
+    assert.match(String((await response.json()).error), /仍在运行/);
+    assert.deepEqual(h.store.hubSetting('topicSupervision.drifts', {}), {});
+  } finally {
+    release?.();
+    await h.close();
+  }
+});
+
+test('thin results reach related; drift API and CLI stay context-free, read-only and persistent', async () => {
+  const prompts: string[] = [];
+  let driftCalls = 0;
+  const thinAnswer = '实现完成\n<calli-result>{"summary":"THIN_RELATED_SUMMARY","evidence":["src/real.ts:77"],"verified":["npm run typecheck"],"unverified":["手机端"],"risks":["旧数据"]}</calli-result>';
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks) {
+      const text = String(input.text);
+      prompts.push(text);
+      if (text.includes('你是独立的防漂移检查员')) {
+        driftCalls++;
+        const verdict = driftCalls === 1
+          ? { verdict: 'drifted', score: 'minor_gap', summary: 'DRIFT_GAP_SUMMARY', gaps: ['漏掉验收中的手机端'], nextAction: 'correct' }
+          : { verdict: 'aligned', score: 'on_track', summary: 'DRIFT_ALIGNED_SUMMARY', gaps: [], nextAction: 'accept' };
+        hooks.emit({ type: 'message.delta', data: { text: `核对完成\n<calli-drift>${JSON.stringify(verdict)}</calli-drift>` } });
+        return { stopReason: 'end_turn' };
+      }
+      if (text.includes('THIN_ORIGINAL_TASK') || text.includes('SECRET_CHILD_HISTORY')) {
+        hooks.emit({ type: 'message.delta', data: { text: thinAnswer } });
+        return { stopReason: 'end_turn' };
+      }
+      hooks.emit({ type: 'message.delta', data: { text: '主对话已记录' } });
+      return { stopReason: 'end_turn' };
+    },
+  }, {
+    extraAgent: true,
+    extraAgentOpts: { capabilities: { permissionModes: ['auto_edit'], defaultPermissionMode: 'auto_edit' } },
+  });
+
+  try {
+    const repo = join(h.dir, 'repo');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    await execFileAsync('git', ['init', '-q', '-b', 'main', repo]);
+    writeFileSync(join(repo, 'src/real.ts'), 'export const value = 1;\n');
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', ['-C', repo, '-c', 'user.name=Calli Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'init']);
+    writeFileSync(join(repo, 'src/real.ts'), 'export const value = 2;\nexport const extra = true;\n');
+
+    const main = await h.manager.createThread({ agent: 'fake', cwd: repo, title: '漂移主对话' });
+    await h.manager.startTurn(main.id, { text: 'MAIN_SECRET_HISTORY', fromUser: true });
+    await waitFor(() => h.manager.getThread(main.id).status !== 'running');
+    const env = h.borrowing.environment(main.id)!;
+
+    const child = await h.runCli([
+      'related', 'spawn', '--agent', 'fake', '--tag', '登录修复', '--done', '必须支持手机端', '--text', 'THIN_ORIGINAL_TASK',
+    ], env);
+    await waitFor(() => h.manager.getThread(child.id).status !== 'running');
+    h.manager.topicSupervision.watch(main.id, { mode: 'off' });
+
+    const spawnPrompt = prompts.find((text) => text.includes('THIN_ORIGINAL_TASK'));
+    assert.ok(spawnPrompt);
+    assert.match(spawnPrompt, /【薄结果交付】/);
+    assert.match(spawnPrompt, /<calli-result>/);
+
+    const relatedRes = await h.req('GET', `/api/threads/${main.id}/related`);
+    const relatedBody = await relatedRes.json();
+    const relatedChild = relatedBody.threads.find((thread: any) => thread.id === child.id);
+    assert.equal(relatedChild.thinResult.summary, 'THIN_RELATED_SUMMARY');
+    assert.deepEqual(relatedChild.thinResult.evidence, ['src/real.ts:77']);
+    assert.equal(relatedChild.thinResult.structured, true);
+    assert.equal(relatedChild.lastReplyPreview, 'THIN_RELATED_SUMMARY');
+
+    // Later source-thread chatter must not enter the checker's context.
+    await h.manager.startTurn(child.id, { text: 'SECRET_CHILD_HISTORY', fromUser: true });
+    await waitFor(() => h.manager.getThread(child.id).status !== 'running');
+
+    // An auto_edit-only agent is never silently selected for a read-only drift check.
+    const rejected = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/drift`, { agent: 'fake-b' });
+    assert.equal(rejected.status, 400);
+    assert.match(String((await rejected.json()).error), /不支持 ask/);
+    assert.equal(h.manager.topicSupervision.driftFor(child.id), null);
+    const statusBefore = await execFileAsync('git', ['-C', repo, 'status', '--short']);
+
+    const response = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/drift`, { agent: 'fake' });
+    assert.equal(response.status, 202);
+    const created = await response.json();
+    assert.ok(created.checkerThreadId);
+    assert.equal(h.manager.getThread(created.checkerThreadId).permissionMode, 'ask');
+    assert.equal(h.manager.topicSupervision.driftFor(child.id)?.permissionGate, 'ask');
+
+    const drifted = await waitFor(async () => {
+      const res = await h.req('GET', `/api/threads/${main.id}/related/${child.id}/drift`);
+      const body = await res.json();
+      return body.drift?.status === 'done' && body.drift.verdict === 'drifted' ? body.drift : null;
+    });
+    assert.equal(drifted.nextAction, 'correct');
+    assert.match(drifted.summary, /DRIFT_GAP_SUMMARY/);
+    assert.deepEqual(drifted.gaps, ['漏掉验收中的手机端']);
+    assert.match(drifted.checkedAt, /^\d{4}-/);
+
+    const driftPrompt = prompts.find((text) => text.includes('你是独立的防漂移检查员'));
+    assert.ok(driftPrompt);
+    assert.match(driftPrompt, /THIN_ORIGINAL_TASK/);
+    assert.match(driftPrompt, /必须支持手机端/);
+    assert.match(driftPrompt, /src\/real\.ts/);
+    assert.match(driftPrompt, /THIN_RELATED_SUMMARY/);
+    assert.doesNotMatch(driftPrompt, /SECRET_CHILD_HISTORY/);
+    assert.doesNotMatch(driftPrompt, /MAIN_SECRET_HISTORY/);
+    assert.doesNotMatch(driftPrompt, /<calli-fork-anchor>|<calli-forks>|<calli-project-lessons>|<calli-progress>/);
+    assert.doesNotMatch(driftPrompt, /【薄结果交付】/, 'checker input carries the parsed result, not another delivery instruction');
+
+    const targetView = await (await h.req('GET', `/api/threads/${child.id}`)).json();
+    assert.equal(targetView.drift.verdict, 'drifted');
+    assert.equal(targetView.driftTargetId, null);
+    const checkerId = created.checkerThreadId;
+    const checkerPromptsBeforeCli = prompts.filter((text) => text.includes('你是独立的防漂移检查员')).length;
+    assert.throws(
+      () => h.manager.topicSupervision.answer(main.id, { target: checkerId, requestId: 'missing' }),
+      /盲审员没有主对话代答/,
+    );
+
+    await assert.rejects(
+      () => h.runCli(['related', 'drift', child.id, '--bogus', 'x'], env),
+      /Invalid argument: --bogus/,
+    );
+    const cliDrift = await h.runCli(['related', 'drift', child.id, '--agent', 'fake'], env);
+    assert.equal(cliDrift.action, 'drift');
+    assert.ok(cliDrift.checkerThreadId);
+    assert.equal(prompts.filter((text) => text.includes('你是独立的防漂移检查员')).length, checkerPromptsBeforeCli + 1);
+
+    const aligned = await waitFor(async () => {
+      const res = await h.req('GET', `/api/threads/${main.id}/related`);
+      const body = await res.json();
+      const current = body.threads.find((thread: any) => thread.id === child.id)?.drift;
+      return current?.checkerThreadId === cliDrift.checkerThreadId
+        && current.status === 'done'
+        && current.verdict === 'aligned' ? current : null;
+    });
+    assert.equal(aligned.nextAction, 'accept');
+    assert.deepEqual(aligned.gaps, []);
+
+    const statusAfter = await execFileAsync('git', ['-C', repo, 'status', '--short']);
+    assert.equal(statusAfter.stdout, statusBefore.stdout, 'read-only checks do not alter the target worktree');
+  } finally {
     await h.close();
   }
 });
