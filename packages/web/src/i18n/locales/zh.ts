@@ -2028,6 +2028,8 @@ export const zh = {
   'connect.demo': '示例数据',
   'connect.demoMore': '，不会发给任何 agent。',
   'connect.connectHub': '连接 hub',
+  'auth.cardTicketExpired': '卡片临时登录链接已过期或无效，请点击最新飞书卡片，或输入连接口令。',
+  'auth.cardTicketUnavailable': '暂时无法验证卡片登录链接，请重试，或输入连接口令。',
 
   // Image viewer
   'lightbox.fit': '适应屏幕',

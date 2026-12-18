@@ -2025,6 +2025,8 @@ export const ja: Messages = {
   'connect.demo': 'サンプルデータ',
   'connect.demoMore': '。どのエージェントにも送信されません。',
   'connect.connectHub': 'hub に接続',
+  'auth.cardTicketExpired': 'カードの一時ログインリンクは期限切れか無効です。最新のカードを開くか、アクセストークンを入力してください。',
+  'auth.cardTicketUnavailable': 'カードのログインリンクを確認できませんでした。もう一度試すか、アクセストークンを入力してください。',
 
   // Image viewer
   'lightbox.fit': '画面に合わせる',

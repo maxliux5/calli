@@ -336,7 +336,7 @@ export function matchDecisionOption(brief: DecisionBrief, input: string): Decisi
 /** Renders a structured DecisionBrief into readable, bounded Markdown for Feishu or Assistant chat. */
 export function formatBriefMarkdown(
   brief: DecisionBrief,
-  options: { heading?: string; baseUrl?: string; replyable?: boolean; maxChars?: number } = {},
+  options: { heading?: string; baseUrl?: string; openUrl?: string; replyable?: boolean; maxChars?: number } = {},
 ): string {
   const maxChars = options.maxChars ?? 2000;
   const lines: string[] = [];
@@ -387,7 +387,8 @@ export function formatBriefMarkdown(
     ? '直接回复编号（如「选 1」或「按推荐的办」）或写下你的想法，我立刻接着办。'
     : '可在 Calli 助手里一键点选方案，或回复你的决定。';
   lines.push(cta);
-  if (options.baseUrl) lines.push(`打开 Calli：${options.baseUrl}/#/desk`);
+  const openUrl = options.openUrl ?? (options.baseUrl ? `${options.baseUrl}/#/desk` : '');
+  if (openUrl) lines.push(`打开 Calli：${openUrl}`);
 
   const text = lines.join('\n');
   return [...text].length <= maxChars ? text : clip(text, maxChars);

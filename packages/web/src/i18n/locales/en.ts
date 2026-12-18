@@ -2027,6 +2027,8 @@ export const en: Messages = {
   'connect.demo': 'Sample data',
   'connect.demoMore': ' — nothing is sent to any agent.',
   'connect.connectHub': 'Connect hub',
+  'auth.cardTicketExpired': 'This temporary card sign-in link has expired or is invalid. Open the latest card, or enter the access token.',
+  'auth.cardTicketUnavailable': 'The card sign-in link could not be verified. Try again, or enter the access token.',
 
   // Image viewer
   'lightbox.fit': 'Fit to screen',

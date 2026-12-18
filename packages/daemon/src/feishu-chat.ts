@@ -11,6 +11,7 @@ import { turnOrigin, turnOutcome } from './lifecycle.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 import { resolveEffectiveBaseUrl } from './lark/card.js';
+import type { OwnerCardUrlSigner } from './card-auth.js';
 
 /** Talking to Calli from Feishu: one private chat with a bot of its own, one Calli thread per conversation. */
 export interface FeishuSettings {
@@ -109,7 +110,11 @@ export class FeishuChat {
   private yielded = false;
   private cliAppId = '';
 
-  constructor(private readonly store: Store, private readonly manager: ThreadManager, private readonly options: Options = {}) {
+  constructor(
+    private readonly store: Store,
+    private readonly manager: ThreadManager,
+    private readonly options: Options & { signOwnerUrl?: OwnerCardUrlSigner } = {},
+  ) {
     this.off = manager.subscribe(e => this.onEvent(e));
   }
 
@@ -412,7 +417,13 @@ export class FeishuChat {
     const configured = this.store.hubSetting<{ baseUrl?: string }>('push', {}).baseUrl ?? '';
     return resolveEffectiveBaseUrl(configured, this.options.env ?? process.env);
   }
-  private link(threadId: string): string { const base = this.baseUrl(); return base ? `\n\n打开：${base}/#/thread/${encodeURIComponent(threadId)}` : ''; }
+  private link(threadId: string): string {
+    const base = this.baseUrl();
+    if (!base) return '';
+    const openUrl = `${base}/#/thread/${encodeURIComponent(threadId)}`;
+    const signed = this.options.signOwnerUrl?.(openUrl, base) ?? openUrl;
+    return `\n\n打开：${signed}`;
+  }
 
   private unawait(threadId: string, id: string): void {
     const rest = (this.awaiting.get(threadId) ?? []).filter(m => m !== id);
