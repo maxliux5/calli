@@ -35,8 +35,8 @@ test('push settings supports native setup, Popover selectors, quiet hours, priva
 
         try {
           await openUi(page, daemon);
-          await page.evaluate(() => { location.hash = '#/settings/push'; });
-          const push = page.getByRole('region', { name: '推送', exact: true });
+          await page.evaluate(() => { location.hash = '#/settings/lark'; });
+          const push = page.getByRole('region', { name: '飞书', exact: true });
           await push.locator('[data-testid="push-connection-card"]').waitFor();
 
           // Fresh native view shows QR setup, never shows a bogus "发送失败" status or CLI recipient field.

@@ -4,8 +4,7 @@ import { SessionInUseNotice } from './components/SessionInUseNotice';
 import { SettingsPage, type SettingsGroup } from './components/SettingsPage';
 import { AssistantSettingsPage, assistantTitle } from './components/AssistantSettingsPage';
 import { PageNavigation, SettingsSection, usePageNavigation } from './components/PageNavigation';
-import { PushSettingsDialog } from './components/PushSettingsDialog';
-import { FeishuSettingsDialog } from './components/FeishuSettingsDialog';
+import { LarkUnifiedSettings } from './components/LarkUnifiedSettings';
 import { GeneralSettingsDialog } from './components/GeneralSettingsDialog';
 import { AutoHandoverNotice, HandoverSettingsDialog } from './components/AutoHandover';
 import { DispatchSettingsSection } from './components/DispatchSettingsSection';
@@ -135,7 +134,7 @@ import { ConnectDialog, DemoBar } from './components/ConnectDialog';
 import { DemoApi, DemoError } from './demo/DemoApi';
 import { EMPTY_MODEL_PREFERENCE, type DraftModelPreference } from '../../daemon/src/model-preferences';
 import { ThreadQuickSwitch } from './components/ThreadQuickSwitch';
-import { IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowLeft, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconImport, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconServer, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, IconWorktree } from './components/icons';
+import { IconCheck, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowLeft, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconImport, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconServer, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, IconWorktree } from './components/icons';
 import { StatReadings } from './components/SessionStats';
 import { ThreadTracePanel } from './components/TracePanel';
 import { chooseLocale, locale, LOCALES, localeChoice, t } from './i18n';
@@ -192,6 +191,7 @@ const MACHINES_HASH = '#/machines';
 const EXTENSIONS_HASH = '#/extensions';
 /** The hub's own pages. Any other `#/…` may be an extension's view; see extensions/routes.ts. */
 const CORE_ROUTES = ['#/settings', AGENTS_HASH, TEAMS_HASH, TODOS_HASH, DESK_HASH, SKILLS_HASH, MCP_HASH, SCHEDULES_HASH, ACTIVITY_HASH, OBSERVABILITY_HASH, MACHINES_HASH, EXTENSIONS_HASH];
+const larkSettingsAlias = (path: string) => path === 'push' || path === 'feishu' ? 'lark' : path;
 
 type MainView = 'settings' | 'agents' | 'teams' | 'thread' | 'todos' | 'desk' | 'schedules' | 'activity' | 'observability' | 'machines' | 'skills' | 'mcp' | 'extensions' | 'ext';
 
@@ -412,7 +412,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // The assistant home puts its entries in this bar rather than a second bar of its own.
   const [deskSlot, setDeskSlot] = useState<HTMLDivElement | null>(null);
   const [deskPath, setDeskPath] = useState(() => /^#\/desk\/(desk|sessions|matters)$/.test(window.location.hash) ? window.location.hash.slice('#/desk/'.length) : '');
-  const [settingsPath, setSettingsPath] = useState(() => start === 'machines' ? 'machines' : window.location.hash.replace(/^#\/settings\/?/, ''));
+  const [settingsPath, setSettingsPath] = useState(() => start === 'machines' ? 'machines' : larkSettingsAlias(window.location.hash.replace(/^#\/settings\/?/, '')));
   // `list`: the phone's thread list was open, so closing settings goes back to it.
   const settingsOrigin = useRef<{ view: MainView; thread: string | null; hash: string; scroll: number; pinned: boolean; entry: string; list: boolean } | null>(null);
   // The hub's "back" (what the top-left button does), run when a back swipe reaches the history
@@ -1096,7 +1096,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         if (next === 'schedules') setSchedulePath(hash.startsWith('#/schedules/') ? hash.slice('#/schedules/'.length) : '');
       if (next === 'machines') setMachinePath(hash.startsWith('#/machines/') ? hash.slice('#/machines/'.length) : '');
         if (next === 'desk') setDeskPath(hash.startsWith(`${DESK_HASH}/`) ? hash.slice('#/desk/'.length) : '');
-        if (next === 'settings') setSettingsPath(hash.replace(/^#\/settings\/?/, ''));
+        if (next === 'settings') setSettingsPath(larkSettingsAlias(hash.replace(/^#\/settings\/?/, '')));
         if (next === 'ext') setExtTarget(hash);
         setDrawer(false);
       };
@@ -2072,6 +2072,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   });
 
   const openSettings = (path = '') => {
+    path = larkSettingsAlias(path);
     if (onSettings && settingsPath === path) return;
     navigate(() => {
       if (!onSettings) {
@@ -2822,8 +2823,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {[{ id: 'system' as const, name: t('locale.system') }, ...LOCALES].map(l => <button key={l.id} className="settings-link-row" role="radio" aria-checked={localeChoice() === l.id} onClick={() => navigate(() => chooseLocale(l.id))}><span>{l.name}</span>{localeChoice() === l.id && <IconCheck size={16} />}</button>)}
       </div></SettingsSection> },
       ...(!demo ? [
-        { id: 'push', label: t('push.title'), icon: IconBell, render: () => <PushSettingsDialog api={api} onClose={closeSettings} /> },
-        { id: 'feishu', label: t('feishu.title'), icon: IconSideChat, render: () => <FeishuSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
+        { id: 'lark', label: t('feishu.title'), icon: IconSideChat, render: () => <LarkUnifiedSettings api={api} agents={agents} onClose={closeSettings} /> },
         { id: 'assistant', label: t('personal.settings'), icon: IconSparkle, render: () => <AssistantSettingsPage api={api} agents={agents} setupNeeded={setupNeeded} onExplore={openExplore} path={settingsPath || 'assistant'} onNavigate={openSettings} onSave={setPersonal} /> },
         { id: 'handover', label: t('auto.title'), icon: IconAgents, render: () => <HandoverSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
         { id: 'dispatch', label: t('dispatchSettings.title'), icon: IconFork, render: () => <DispatchSettingsSection api={api} agents={agents} threads={threads} /> },

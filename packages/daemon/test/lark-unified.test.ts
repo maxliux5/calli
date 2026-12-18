@@ -12,6 +12,7 @@ import { createHttpServer } from '../src/http.js';
 import { FRAME_DATA, FRAME_CONTROL, headerValue, marshalFrame, unmarshalFrame, type Frame } from '../src/lark/frame.js';
 import { PushService, type PushSettings } from '../src/push.js';
 import { parseDmMessage } from '../src/lark/policy.js';
+import { commandRouteKey, type CommandThreadRule } from '../src/lark/command-threads.js';
 import { LarkEvents } from '../src/channels/lark-events.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -219,6 +220,7 @@ function installFakeTurns(manager: ThreadManager): TurnCall[] {
 async function setupHarness(options: {
   profiles?: unknown;
   fakeTurns?: boolean;
+  now?: () => number;
   reuse?: { dir: string; profilePath: string; lark: FakeLark };
 } = {}) {
   const dir = options.reuse?.dir ?? mkdtempSync(join(tmpdir(), 'calli-lark-unified-'));
@@ -237,6 +239,7 @@ async function setupHarness(options: {
   const push = new PushService(store, manager, {
     accountsHost: lark.baseUrl, consoleUrl: lark.baseUrl, timeoutMs: 3000, retryMs: 5,
     wsMinBackoffMs: 25, registerPollMs: 20, nudgeSweepMs: 60_000, larkConfigPath: profilePath,
+    ...(options.now ? { now: options.now } : {}),
   });
   const wsGeneration = lark.connectionCount;
   push.start();
@@ -921,4 +924,153 @@ test('17. finished turn routes expire from the in-memory dedupe map', async () =
     assert.equal((h.push as any).turnRoutes.size, 0);
     assert.equal((h.push as any).inboundRoutes.size, 0);
   } finally { await h.close(); }
+});
+
+test('18. custom command settings validate reserved names, shapes, limits and persist through HTTP', async () => {
+  const h = await setupHarness();
+  const server = createHttpServer({ manager: h.manager, push: h.push, token: 'tok_test', version: 'test', webDir: null });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const put = (commandThreads: unknown) => fetch(`${base}/api/push/settings`, {
+    method: 'PUT', headers: { Authorization: 'Bearer tok_test', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ commandThreads }),
+  });
+  try {
+    const valid = await put([{ command: '/Swarm', mode: 'per_chat_ttl', ackText: '收到，开始处理' }]);
+    assert.equal(valid.status, 200);
+    const saved = await valid.json() as PushSettings;
+    assert.equal(saved.commandThreads.length, 1);
+    assert.deepEqual(saved.commandThreads[0], {
+      command: '/swarm', mode: 'per_chat_ttl', ttlHours: 72, resetFlag: '--new', ackText: '收到，开始处理',
+    });
+    const read = await fetch(`${base}/api/push/settings`, { headers: { Authorization: 'Bearer tok_test' } });
+    assert.equal(read.status, 200);
+    assert.equal(((await read.json()) as PushSettings).commandThreads[0]!.command, '/swarm');
+
+    const invalid: unknown[][] = [
+      [[{ command: '/new', mode: 'global' }]],
+      [[{ command: '/help', mode: 'global' }]],
+      [[{ command: '/swarm' }, { command: '/Swarm', mode: 'global' }]],
+      [[{ command: 'swarm', mode: 'global' }]],
+      [[{ command: '/two words', mode: 'global' }]],
+      [[{ command: '/swarm', mode: 'other' }]],
+      [[{ command: '/swarm', mode: 'per_chat_ttl', ttlHours: 0 }]],
+      [[{ command: '/swarm', mode: 'per_chat_ttl', ttlHours: 8761 }]],
+      [[{ command: '/swarm', mode: 'global', resetFlag: 'new' }]],
+      [[{ command: '/swarm', mode: 'global', ackText: '/not-allowed' }]],
+      [Array.from({ length: 21 }, (_, i) => ({ command: `/c${i}`, mode: 'global' }))],
+    ];
+    for (const commandThreads of invalid) {
+      const response = await put(commandThreads);
+      assert.equal(response.status, 400, JSON.stringify(commandThreads));
+    }
+  } finally {
+    await new Promise<void>(r => server.close(() => r()));
+    await h.close();
+  }
+});
+
+test('19. command routes isolate global/chat/per-message scopes, honor --new and TTL, reply in group topics and scope sessions by app', async () => {
+  let nowMs = Date.now();
+  const h = await setupHarness({ now: () => nowMs });
+  try {
+    h.push.putSettings({
+      commandThreads: [
+        { command: '/swarm', mode: 'per_chat_ttl', ttlHours: 72, ackText: '收到，开始处理' },
+        { command: '/work', mode: 'global', group: 'shared' },
+        { command: '/review', mode: 'per_message' },
+      ],
+    });
+    const rules = (h.push as any).settings().commandThreads as CommandThreadRule[];
+    const swarmRule = rules.find(r => r.command === '/swarm')!;
+    const workRule = rules.find(r => r.command === '/work')!;
+    const swarmKey = commandRouteKey(swarmRule, CHAT);
+    const workKey = commandRouteKey(workRule, CHAT);
+
+    const run = async (id: string, text: string, extra: Record<string, unknown> = {}, replies = 1) => {
+      const before = h.calls.length;
+      await h.send(id, text, extra);
+      await waitFor(() => h.calls.length === before + 1, `turn ${id}`);
+      const found = await h.waitReply(id, replies);
+      return { call: h.calls.at(-1)!, replies: found };
+    };
+
+    const first = await run('om_cmd_swarm_1', '/swarm first', {}, 2);
+    const threadA = first.call.threadId;
+    assert.notEqual(threadA, h.main.id);
+    assert.equal(first.call.text, 'first');
+    const ack = first.replies.find(r => r.msgType === 'text');
+    assert.ok(ack?.content.includes('收到，开始处理'));
+    assert.equal(first.replies.find(r => r.msgType === 'interactive')?.inThread, false);
+    assert.equal(h.store.larkCommandSession(APP_ID, swarmKey)?.threadId, threadA);
+
+    const second = await run('om_cmd_swarm_2', '/swarm second', {}, 2);
+    assert.equal(second.call.threadId, threadA, 'same chat and command reuse the TTL thread');
+
+    const restarted = await run('om_cmd_swarm_new', '/swarm --new third', {}, 2);
+    const threadB = restarted.call.threadId;
+    assert.notEqual(threadB, threadA);
+    assert.equal(restarted.call.text, 'third');
+    assert.equal(h.store.larkCommandSession(APP_ID, swarmKey)?.threadId, threadB);
+
+    const afterNew = await run('om_cmd_swarm_4', '/swarm fourth', {}, 2);
+    assert.equal(afterNew.call.threadId, threadB);
+
+    nowMs += 73 * 3_600_000;
+    const expired = await run('om_cmd_swarm_expired', '/swarm after ttl', {}, 2);
+    assert.notEqual(expired.call.threadId, threadB, 'TTL starts at creation and expires without activity');
+    const threadC = expired.call.threadId;
+    assert.equal(h.store.larkCommandSession(APP_ID, swarmKey)?.threadId, threadC);
+
+    const globalOne = await run('om_cmd_work_1', '/work global one');
+    const globalThread = globalOne.call.threadId;
+    assert.notEqual(globalThread, h.main.id);
+    const globalGroup = await run('om_cmd_work_group', '/work global two', {
+      chat_id: TOPIC_CHAT, chat_type: 'group', thread_id: 'om_command_topic',
+    });
+    assert.equal(globalGroup.call.threadId, globalThread, 'global scope crosses private and group chats');
+    assert.equal(globalGroup.replies[0]!.inThread, true, 'final card replies inside the group topic');
+
+    const reviewOne = await run('om_cmd_review_1', '/review one');
+    const reviewTwo = await run('om_cmd_review_2', '/review two');
+    assert.notEqual(reviewOne.call.threadId, reviewTwo.call.threadId);
+    assert.notEqual(reviewOne.call.threadId, h.main.id);
+
+    h.store.saveLarkCommandSession({
+      appId: OTHER_APP_ID, routeKey: workKey, threadId: h.main.id, command: '/work',
+      createdAt: nowMs, expiresAt: null,
+    });
+    assert.equal(h.store.larkCommandSession(APP_ID, workKey)?.threadId, globalThread);
+    assert.equal(h.store.larkCommandSession(OTHER_APP_ID, workKey)?.threadId, h.main.id);
+
+    h.store.deleteThread(globalThread);
+    assert.equal(h.store.larkCommandSession(APP_ID, workKey), null, 'deleting a thread removes its command session');
+    h.store.deleteThread(threadC);
+    assert.equal(h.store.larkCommandSession(APP_ID, swarmKey), null);
+  } finally { await h.close(); }
+});
+
+test('20. command thread selection survives a PushService and Store restart', async () => {
+  const h = await setupHarness();
+  let resumed: Harness | null = null;
+  try {
+    h.push.putSettings({ commandThreads: [{ command: '/work', mode: 'global' }] });
+    const before = h.calls.length;
+    await h.send('om_cmd_restart_1', '/work before restart');
+    await waitFor(() => h.calls.length === before + 1, 'first command turn');
+    const threadId = h.calls.at(-1)!.threadId;
+    await h.waitReply('om_cmd_restart_1');
+
+    const reuse = { dir: h.dir, profilePath: h.profilePath, lark: h.lark };
+    await h.stop();
+    resumed = await setupHarness({ reuse });
+    const callsBefore = resumed.calls.length;
+    await resumed.send('om_cmd_restart_2', '/work after restart');
+    await waitFor(() => resumed!.calls.length === callsBefore + 1, 'command turn after restart');
+    assert.equal(resumed.calls.at(-1)!.threadId, threadId);
+    await resumed.waitReply('om_cmd_restart_2');
+  } finally {
+    if (resumed) await resumed.close();
+    else await h.close();
+  }
 });

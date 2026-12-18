@@ -48,8 +48,8 @@ test('settings pages preserve navigation, guard drafts and load details on entry
       assert.equal(await page.locator('.pop-scrim').count(), 0);
       await page.keyboard.press('Escape');
       await general.waitFor();
-      await navigate(page, '#/settings/push');
-      const push = page.getByRole('region', { name: '推送', exact: true });
+      await navigate(page, '#/settings/lark');
+      const push = page.getByRole('region', { name: '飞书', exact: true });
       const toggle = push.getByRole('switch', { name: '一轮失败', exact: true });
       await toggle.waitFor();
       const initial = await toggle.getAttribute('aria-checked');

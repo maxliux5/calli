@@ -107,7 +107,7 @@ test('delegation destinations, searchable mobile models, compact empty notes and
     await page.route('**/api/push/settings', route => route.fulfill({ status: 404, json: { error: 'not found' } }));
     await page.getByRole('button', { name: '打开线程列表', exact: true }).click();
     await page.getByRole('button', { name: '配置', exact: true }).click();
-    await page.locator('.settings-nav').getByRole('button', { name: '推送', exact: true }).click();
+    await page.locator('.settings-nav').getByRole('button', { name: '飞书', exact: true }).click();
     await page.getByRole('alert').filter({ hasText: '后台还没更新到这个版本，重启 hub 后再试' }).waitFor();
   } finally { await browser.close(); await daemon.stop(); }
 });

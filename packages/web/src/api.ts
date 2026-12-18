@@ -3,6 +3,8 @@ export type { DraftSessionInput } from '../../daemon/src/threads';
 import type { CompactionSettings } from '../../daemon/src/auto-compact';
 export type { CompactionSettings } from '../../daemon/src/auto-compact';
 import type { AutoRecommendSettings, AutoRecommendView } from '../../daemon/src/auto-recommend';
+import type { CommandThreadRule } from '../../daemon/src/lark/command-threads';
+export type { CommandThreadRule, CommandThreadMode } from '../../daemon/src/lark/command-threads';
 export type { AutoRecommendSettings, AutoRecommendView, AutoRecommendMode, AutoRecommendDelay } from '../../daemon/src/auto-recommend';
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
@@ -771,6 +773,12 @@ export interface PetStatus { id: string; commit: string; installed: boolean; ins
 export interface TodoSummaryStatus { threadId: string | null; running: boolean; days: number | null; startedAt: string | null }
 export interface Wish { id: string; threadId: string; text: string; createdAt: string }
 export type PushTransport = 'native' | 'cli';
+export const LARK_PLATFORMS = [
+  { id: 'feishu', labelKey: 'lark.chat.platformCn' },
+  { id: 'lark', labelKey: 'push.platformLark' },
+] as const;
+export const LARK_DEFAULT_DOMAIN = LARK_PLATFORMS[0].id;
+export function larkDomainForBrand(brand: string): string { return brand === 'lark' ? 'lark' : LARK_DEFAULT_DOMAIN; }
 export type DonePushMode = 'off' | 'long' | 'always';
 export interface PushQuietHours { enabled: boolean; start: string; end: string; timeZone: string }
 export interface PushSettings {
@@ -791,6 +799,7 @@ export interface PushSettings {
   nudgeMinutes?: number;
   quietHours?: PushQuietHours;
   privacyMode?: boolean;
+  commandThreads?: CommandThreadRule[];
 }
 export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
 export interface NativePushStatus {
@@ -826,7 +835,17 @@ export interface PushStatus {
 }
 export interface LarkCliProfile { name: string; appId: string; brand: string; hasSecret: boolean; isDefault: boolean; userOpenId?: string }
 export interface LarkCliProfiles { profiles: LarkCliProfile[]; defaultProfile: string | null }
+export interface PushConnectionStatus {
+  unifiedMode: boolean;
+  activeEventConsumer: 'push-native' | 'feishu-chat' | 'none';
+  defaultThreadId: string | null;
+  conflictWarning: string | null;
+  native: NativePushStatus;
+  inQuietHours: boolean;
+  latestRecord: PushRecord | null;
+}
 export interface FeishuSettings { enabled: boolean; agent: string; cwd: string; owner: string; echoWeb: boolean }
+export type ChatSettings = Awaited<ReturnType<Api['feishuSettings']>>;
 export type FeishuRealtime = 'off' | 'connecting' | 'live' | 'console-off' | 'busy-elsewhere' | 'unavailable' | 'error';
 export interface FeishuRecord { key: string; at: string; direction: 'in' | 'out'; threadId: string | null; title: string; result: 'received' | 'sent' | 'failed' | 'dropped'; reason: string | null }
 export interface FeishuSetup { state: 'idle' | 'waiting' | 'done' | 'failed'; /** What the pairing is for: creating the bot, or confirming the owner's identity. */ kind: 'create' | 'login' | null; url: string | null; reason: string | null }
@@ -850,6 +869,7 @@ export interface FeishuStatus {
   defaultThreadId?: string | null;
   conflictWarning?: string | null;
 }
+export type ChatStatus = Awaited<ReturnType<Api['feishuStatus']>>;
 export interface TodoSource { type: 'lark-task' | 'lark-message' | 'lark-flag' | 'lark-calendar' | 'manual'; ref: string; url?: string; from?: string; at?: string }
 export interface TodoUrgency { urgent: boolean; reason: 'overdue' | 'due-soon' | 'pinned' | 'meeting-today' | null }
 /** Whether the assistant may act on its own, and in which repositories she may work in a sandbox. */
@@ -1689,6 +1709,7 @@ export class Api {
   pushSettings(): Promise<PushSettings> { return this.request('GET', '/api/push/settings'); }
   savePushSettings(value: PushSettings): Promise<PushSettings> { return this.request('PUT', '/api/push/settings', value); }
   pushStatus(full = false): Promise<PushStatus> { return this.request('GET', `/api/push/status${full ? '' : '?summary=true'}`); }
+  pushConnection(): Promise<PushConnectionStatus> { return this.request('GET', '/api/push/connection'); }
   larkProfiles(): Promise<LarkCliProfiles> { return this.request('GET', '/api/push/lark-profiles'); }
   testPush(): Promise<PushRecord> { return this.request('POST', '/api/push/test', {}); }
   startPushRegister(domain?: string): Promise<NativePushStatus> { return this.request('POST', '/api/push/register', domain ? { domain } : {}); }
@@ -1700,6 +1721,14 @@ export class Api {
   feishuSettings(): Promise<FeishuSettings> { return this.request('GET', '/api/feishu/settings'); }
   saveFeishuSettings(value: FeishuSettings): Promise<FeishuSettings> { return this.request('PUT', '/api/feishu/settings', value); }
   feishuStatus(full = false): Promise<FeishuStatus> { return this.request('GET', `/api/feishu/status${full ? '' : '?summary=true'}`); }
+  // Neutral names for the unified Lark page; the daemon routes stay stable for older clients.
+  chatSettings(): Promise<ChatSettings> { return this.feishuSettings(); }
+  saveChatSettings(value: ChatSettings): Promise<ChatSettings> { return this.saveFeishuSettings(value); }
+  chatStatus(full = false): Promise<ChatStatus> { return this.feishuStatus(full); }
+  startChatSetup(): Promise<ChatStatus> { return this.startFeishuSetup(); }
+  startChatLogin(): Promise<ChatStatus> { return this.startFeishuLogin(); }
+  cancelChatSetup(): Promise<ChatStatus> { return this.cancelFeishuSetup(); }
+  testChat(): Promise<FeishuRecord> { return this.testFeishu(); }
   /** Starts creating the dedicated bot; the status that returns carries the authorization URL to open in Feishu. */
   startFeishuSetup(): Promise<FeishuStatus> { return this.request('POST', '/api/feishu/setup', {}); }
   /** Starts the owner's device-flow sign-in; the scan lands, the daemon fills the owner with that open_id. */

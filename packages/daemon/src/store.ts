@@ -580,6 +580,16 @@ export interface FeishuLinkInfo {
   at: number;
 }
 
+export interface LarkCommandSession {
+  appId: string;
+  routeKey: string;
+  threadId: string;
+  command: string;
+  createdAt: number;
+  /** Null for global sessions, whose lifetime is not time-limited. */
+  expiresAt: number | null;
+}
+
 export type LarkPendingStatus = 'pending' | 'claimed' | 'done';
 
 export interface FeishuPendingMessage {
@@ -1031,7 +1041,7 @@ export class Store {
    * to either one carries on the same thread. Rows are scoped by app and pruned to 30 days / 500
    * entries per app. `multi` marks a digest card whose entries belong to several threads.
    */
-  private feishuTables(): void {
+  private larkTables(): void {
     this.db.exec('CREATE TABLE IF NOT EXISTS feishu_links (message_id TEXT PRIMARY KEY, chat_id TEXT, thread_id TEXT NOT NULL, at INTEGER NOT NULL)');
     const columns = new Set((this.db.prepare('PRAGMA table_info(feishu_links)').all() as Array<{ name: string }>).map(c => c.name));
     if (!columns.has('app_id')) this.db.exec("ALTER TABLE feishu_links ADD COLUMN app_id TEXT NOT NULL DEFAULT ''");
@@ -1053,7 +1063,14 @@ export class Store {
     const pendingColumns = new Set((this.db.prepare('PRAGMA table_info(feishu_pending)').all() as Array<{ name: string }>).map(c => c.name));
     if (!pendingColumns.has('status')) this.db.exec("ALTER TABLE feishu_pending ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'");
     this.db.exec('CREATE INDEX IF NOT EXISTS feishu_pending_thread ON feishu_pending (thread_id, at)');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS lark_command_sessions (
+      app_id TEXT NOT NULL, route_key TEXT NOT NULL, thread_id TEXT NOT NULL,
+      command TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER,
+      PRIMARY KEY (app_id, route_key)
+    )`);
+    this.db.exec('CREATE INDEX IF NOT EXISTS lark_command_sessions_thread ON lark_command_sessions (thread_id)');
   }
+  private feishuTables(): void { this.larkTables(); }
   /** True the first time a message id is seen; Feishu redelivers events, and each message is handled once. */
   larkSeen(messageId: string): boolean {
     this.feishuTables();
@@ -1145,6 +1162,27 @@ export class Store {
   saveLarkDefaultThread(appId: string, threadId: string): void {
     const map = this.hubSetting<Record<string, string>>('feishu.defaultThreads', {});
     this.saveHubSetting('feishu.defaultThreads', { ...map, [appId]: threadId });
+  }
+  larkCommandSession(appId: string, routeKey: string): LarkCommandSession | null {
+    this.larkTables();
+    const row = this.db.prepare('SELECT app_id, route_key, thread_id, command, created_at, expires_at FROM lark_command_sessions WHERE app_id = ? AND route_key = ?')
+      .get(appId, routeKey) as { app_id: string; route_key: string; thread_id: string; command: string; created_at: number; expires_at: number | null } | undefined;
+    return row ? {
+      appId: row.app_id, routeKey: row.route_key, threadId: row.thread_id, command: row.command,
+      createdAt: row.created_at, expiresAt: row.expires_at,
+    } : null;
+  }
+  saveLarkCommandSession(session: LarkCommandSession): void {
+    this.larkTables();
+    this.db.prepare(`INSERT INTO lark_command_sessions (app_id, route_key, thread_id, command, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(app_id, route_key) DO UPDATE SET thread_id = excluded.thread_id, command = excluded.command,
+        created_at = excluded.created_at, expires_at = excluded.expires_at`)
+      .run(session.appId, session.routeKey, session.threadId, session.command, session.createdAt, session.expiresAt);
+  }
+  deleteLarkCommandSessions(threadId: string): void {
+    this.larkTables();
+    this.db.prepare('DELETE FROM lark_command_sessions WHERE thread_id = ?').run(threadId);
   }
   saveLarkPending(message: Omit<FeishuPendingMessage, 'at' | 'status'> & { status?: LarkPendingStatus }): void {
     this.feishuTables();
@@ -1404,6 +1442,7 @@ export class Store {
     this.feishuTables();
     this.db.prepare('DELETE FROM feishu_pending WHERE thread_id = ?').run(id);
     this.db.prepare('DELETE FROM feishu_topics WHERE thread_id = ?').run(id);
+    this.deleteLarkCommandSessions(id);
   }
 
   /** Active threads by default; pass `archived: true` for the archive instead. */

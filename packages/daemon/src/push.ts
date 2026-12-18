@@ -58,6 +58,13 @@ import {
 } from './lark/policy.js';
 import { SecretBox } from './lark/secret.js';
 import { larkCliProfile, readLarkCliProfiles, type LarkCliProfiles } from './lark/cli-profiles.js';
+import {
+  commandRouteKey,
+  normalizeCommandThreads,
+  parseCommandInvocation,
+  type CommandThreadRule,
+  type ParsedCommandInvocation,
+} from './lark/command-threads.js';
 
 export type PushTransport = 'native' | 'cli';
 export type DonePushMode = 'off' | 'long' | 'always';
@@ -82,6 +89,7 @@ export interface PushSettings {
   nudgeMinutes: number;
   quietHours: QuietHours;
   privacyMode: boolean;
+  commandThreads: CommandThreadRule[];
 }
 
 export type PushKind =
@@ -269,6 +277,7 @@ function defaultSettings(): PushSettings {
     nudgeMinutes: 60,
     quietHours: defaultQuietHours(),
     privacyMode: false,
+    commandThreads: [],
   };
 }
 
@@ -389,6 +398,9 @@ export class PushService {
       ...base,
       ...raw,
       quietHours: quiet,
+      commandThreads: Array.isArray(raw.commandThreads)
+        ? normalizeCommandThreads(raw.commandThreads)
+        : base.commandThreads,
     };
   }
 
@@ -509,6 +521,17 @@ export class PushService {
     };
   }
 
+  /** Lightweight connection snapshot: unlike status(), it never invokes the legacy CLI. */
+  connectionStatus() {
+    const s = this.settings();
+    return {
+      ...this.unifiedStatus(),
+      native: this.nativeStatus(),
+      inQuietHours: isQuietNow(s.quietHours, new Date(this.now())),
+      latestRecord: this.records[0] ? { ...this.records[0] } : null,
+    };
+  }
+
   private reconcileNativeConnection(): void {
     if (this.stopped) return;
     const s = this.settings();
@@ -606,6 +629,9 @@ export class PushService {
         throw new HttpError(400, 'invalid cliProfile');
       }
       next.cliProfile = input.cliProfile.trim();
+    }
+    if (input.commandThreads !== undefined) {
+      next.commandThreads = normalizeCommandThreads(input.commandThreads);
     }
     if (next.recipient && !/^[\w-]+$/.test(next.recipient)) throw new HttpError(400, 'invalid recipient');
     if (next.baseUrl) {
@@ -2549,6 +2575,68 @@ export class PushService {
     }
   }
 
+  private async sendCommandAck(msg: ParsedDmMessage, threadId: string, text: string): Promise<void> {
+    const client = this.ensureNativeClient(this.settings());
+    if (!client) return;
+    const inThread = msg.chatType === 'group' && Boolean(msg.threadId);
+    try {
+      const sent = await client.replyMessage(
+        msg.messageId, 'text', JSON.stringify({ text }),
+        stableIdempotencyKey(`command-ack:${msg.messageId}`), inThread, this.abort.signal,
+      );
+      if (sent.messageId) this.store.larkLink(sent.messageId, sent.chatId || msg.chatId, threadId, { appId: this.nativeAppId() });
+    } catch { /* an acknowledgement is best effort and never blocks the turn */ }
+  }
+
+  /** Custom slash commands own an independent durable conversation scope. */
+  private async handleCommandThread(msg: ParsedDmMessage, invocation: ParsedCommandInvocation): Promise<void> {
+    const { rule, text, reset } = invocation;
+    const appId = this.nativeAppId();
+    const durable = rule.mode !== 'per_message';
+    const routeKey = commandRouteKey(rule, msg.chatId);
+    let threadId: string | null = null;
+
+    if (durable && !reset) {
+      const session = this.store.larkCommandSession(appId, routeKey);
+      if (session && this.store.getThread(session.threadId)
+        && (session.expiresAt === null || session.expiresAt > this.now())) {
+        threadId = session.threadId;
+      }
+    }
+
+    if (!threadId) {
+      const config = await this.resolveTurnConfig();
+      if (!config) {
+        await this.replySystemCard(msg, '还不能开始命令对话', '请先在 Calli 的飞书设置中选择 agent 和工作目录。', { key: 'no-command-config', tone: 'warning' });
+        return;
+      }
+      const title = `${rule.command}${text ? ` ${text}` : ''}`.replace(/\s+/g, ' ').slice(0, 40);
+      const created = await this.manager.createThread({ ...config, title });
+      threadId = created.id;
+      if (durable) {
+        const createdAt = this.now();
+        this.store.saveLarkCommandSession({
+          appId, routeKey, threadId, command: rule.command, createdAt,
+          expiresAt: rule.mode === 'per_chat_ttl' ? createdAt + rule.ttlHours * 3_600_000 : null,
+        });
+      }
+    }
+
+    if (!text) {
+      this.store.larkLink(msg.messageId, msg.chatId, threadId, { appId });
+      if (msg.chatType === 'group' && msg.threadId) this.store.larkBindTopic(appId, msg.chatId, msg.threadId, threadId);
+      void this.ensureNativeClient(this.settings())?.react(msg.messageId, 'DONE', this.abort.signal).catch(() => undefined);
+      await this.replySystemCard(msg, '命令对话已就绪', '直接回复这张卡片或在原消息下继续，即可接着这个会话聊。', {
+        key: `command-ready:${rule.command}`, tag: rule.command, threadId,
+        openUrl: threadWebUrl(this.settings().baseUrl, threadId),
+      });
+      return;
+    }
+
+    if (rule.ackText) await this.sendCommandAck(msg, threadId, rule.ackText);
+    await this.routeToThread(msg, threadId, text);
+  }
+
   private async handleWsEvent(payload: Record<string, unknown>): Promise<void> {
     if (this.stopped) return;
     const msg = parseDmMessage(payload);
@@ -2638,6 +2726,13 @@ export class PushService {
           return;
         }
       } catch { /* fall through to ordinary card/thread routing */ }
+    }
+
+    // 4.5 Custom command threads come after question-card answers and before quoted/default routes.
+    const invocation = parseCommandInvocation(msg.text, s.commandThreads);
+    if (invocation) {
+      await this.handleCommandThread(msg, invocation);
+      return;
     }
 
     // 5. Quoted single-thread card: parent_id first, then root_id. The first link hit wins.
