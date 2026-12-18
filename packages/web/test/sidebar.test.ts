@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, focusChildThreads, focusRootIds, focusThreadTree, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, partitionWorkspaceStrip, defaultSidebarWidth, researchRowTitle, researchTriggerGroupOf, RESEARCH_FALLBACK_KEY, resolveWorkspaceRows, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, sliceResearchGroup, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadNeedsFocus, withExternalSessions, type HostSource, type WorkspaceFilterItem } from '../src/sidebar.js';
+import { boardStage, arrangeResearchRows, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, focusChildThreads, focusRootIds, focusThreadTree, focusVisibleThreads, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, partitionWorkspaceStrip, defaultSidebarWidth, researchRowTitle, researchTriggerGroupOf, RESEARCH_FALLBACK_KEY, resolveWorkspaceRows, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, sliceResearchGroup, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadNeedsFocus, withExternalSessions, type HostSource, type WorkspaceFilterItem } from '../src/sidebar.js';
 import { threadMark } from '../src/notices.js';
 
 let clock = 0;
@@ -790,4 +790,84 @@ test('merged research groups stay per host and locate reveals the selected child
   const location = locateThreadInSidebar(model, 'b');
   assert.equal(location?.groupKey, 'project:/work/a');
   assert.equal(location?.researchGroupKey, '严肃学习');
+});
+
+test('external sessions and research roots with fork or team trees never fold into a research parent', () => {
+  const external = research('external', { ...storedPhrase(), external: { sessionId: 'terminal-1' } as Thread['external'] });
+  assert.equal(researchTriggerGroupOf(external), null);
+  const externalModel = buildSidebar([external], [], '');
+  assert.equal(externalModel.projects[0].rows[0].kind, 'thread', 'external rows still go through externalRow');
+
+  const r1 = research('r1', storedPhrase());
+  const r2 = research('r2', storedPhrase());
+  const r3 = research('r3', storedPhrase());
+  const r4 = research('r4', storedPhrase());
+  const f1 = thread('f1', { forkGroup: r1.id, forkKind: 'fork' });
+  const m1 = thread('m1', { coordination: { rootId: r2.id, children: 0, paused: false } });
+  const forks = new Map([[r1.id, [{ thread: f1 }]]]);
+  const members = new Map([[r2.id, [m1]]]);
+  const presentation = arrangeResearchRows([r1, r2, r3, r4], null, '', { forks, members });
+  assert.deepEqual(presentation.rows.map((row) => row.kind), ['thread', 'thread', 'research']);
+  assert.equal(presentation.researchGroups.length, 1);
+  assert.deepEqual(presentation.researchGroups[0].threads.map((t) => t.id), ['r3', 'r4']);
+
+  const model = buildSidebar([r1, r2, r3, r4], [], '', null, { forks, members });
+  assert.equal(locateThreadInSidebar(model, f1.id, members, forks)?.parallelParentId, r1.id);
+  assert.equal(locateThreadInSidebar(model, m1.id, members, forks)?.parallelParentId, r2.id);
+
+  const now = new Date(2026, 11, 18, 15, 0);
+  const activity = buildActivity([r1, r2, r3, r4], '', now, null, { forks, members });
+  const activityRows = activity.groups.flatMap((g) => g.rows);
+  assert.equal(activityRows.find((row) => row.kind === 'thread' && row.thread.id === r1.id)?.kind, 'thread');
+  assert.equal(activityRows.find((row) => row.kind === 'thread' && row.thread.id === r2.id)?.kind, 'thread');
+
+  const merged = buildMerged([{ hostId: 'devbox', label: 'devbox', state: 'live', at: null, threads: [r1, r3, r4, f1] }], '', now, null);
+  const mergedRows = merged.groups.flatMap((g) => g.rowItems);
+  assert.ok(mergedRows.some((row) => row.kind === 'thread' && row.thread.id === r1.id), 'merged view keeps the fork root as a tree row');
+
+  // Focus can hide a quiet child from the display maps without making its root foldable.
+  const noVisibleChildren = { forks: new Map(), members: new Map() };
+  const focusedActivity = buildActivity([r1, r3, r4], '', now, null, noVisibleChildren, () => '', { forks, members });
+  assert.ok(focusedActivity.groups.flatMap((g) => g.rows).some((row) => row.kind === 'thread' && row.thread.id === r1.id));
+  const focusedMerged = buildMerged(
+    [{ hostId: 'devbox', label: 'devbox', state: 'live', at: null, threads: [r1, r3, r4] }],
+    '', now, null,
+    [{ hostId: 'devbox', label: 'devbox', state: 'live', at: null, threads: [r1, r3, r4, f1] }],
+  );
+  assert.ok(focusedMerged.groups.flatMap((g) => g.rowItems).some((row) => row.kind === 'thread' && row.thread.id === r1.id));
+});
+
+test('Focus peeks waiting rows but still offers the hidden unread rows, and never retains quiet siblings across projects', () => {
+  const now = Date.parse('2026-12-18T12:00:00Z');
+  const waiting = research('waiting', { waiting: true, waitingReason: 'approval', status: 'running', updatedAt: '2026-12-18T11:00:00Z' });
+  const unread = research('unread', { unread: true, updatedAt: '2026-12-18T10:00:00Z' });
+  const quiet = research('quiet', { updatedAt: '2026-12-18T09:00:00Z' });
+  const group = buildSidebar([waiting, unread, quiet], [], '').researchGroups[0];
+
+  const folded = sliceResearchGroup(group, null, { focusing: true, now });
+  assert.deepEqual(folded.effectiveThreads.map((t) => t.id), ['waiting', 'unread']);
+  assert.deepEqual(folded.threads.map((t) => t.id), ['waiting']);
+  assert.equal(folded.hiddenCount, 1, 'the unread sibling remains reachable through Expand more');
+  const opened = sliceResearchGroup(group, null, { focusing: true, manualOpen: true, now });
+  assert.equal(opened.threads.length, 2);
+  assert.equal(opened.hiddenCount, 0);
+
+  const alpha = research('alpha', { unread: true, cwd: '/work/alpha-focus', cwdReal: '/work/alpha-focus' });
+  const beta = research('beta', { cwd: '/work/beta-focus', cwdReal: '/work/beta-focus' });
+  const focused = focusVisibleThreads([alpha, beta], {}, now);
+  assert.deepEqual(ids(focused), ['alpha'], 'quiet beta is not retained just to make a research parent');
+  assert.deepEqual(ids(resolveWorkspaceRows([alpha, beta], focused, '/work/alpha-focus', '').rows), ['alpha']);
+  assert.deepEqual(ids(resolveWorkspaceRows([alpha, beta], focused, '/work/beta-focus', '').rows), [], 'no quiet beta leaks into project B');
+  assert.deepEqual(ids(focusThreadTree([alpha, beta], now)), ['alpha'], 'merged Focus uses the same boundary');
+});
+
+test('search matches the trigger derived from an old thread preview, not only its title', () => {
+  const old = research('old', { researchTrigger: null, preview: '我看看', title: '[调研] 很长的文章标题' });
+  const project = buildSidebar([old], [], '我看看');
+  assert.equal(project.count, 1);
+  assert.equal(project.projects[0].threads[0].id, old.id);
+  const now = new Date(2026, 11, 18, 15, 0);
+  const activity = buildActivity([old], '我看看', now, null);
+  assert.equal(activity.count, 1);
+  assert.equal(activity.groups[0].threads[0].id, old.id);
 });

@@ -73,7 +73,7 @@ export const RESEARCH_FALLBACK_KEY = '__research__';
 const RESEARCH_TITLE_PREFIX = String.fromCharCode(0x5b, 0x8c03, 0x7814, 0x5d, 0x20);
 
 type ResearchGroupable = Partial<Pick<Thread,
-  'title' | 'preview' | 'researchTrigger' | 'archivedAt' | 'doneAt' | 'pinned' | 'forkGroup' | 'coordination'
+  'title' | 'preview' | 'researchTrigger' | 'archivedAt' | 'doneAt' | 'pinned' | 'forkGroup' | 'coordination' | 'external'
 >>;
 
 const chars = (value: string) => [...value].length;
@@ -84,6 +84,7 @@ const chars = (value: string) => [...value].length;
  * research title; everything else with that prefix lands in one local fallback bucket.
  */
 export function researchTriggerGroupOf(thread: ResearchGroupable): string | null {
+  if (thread.external) return null;
   if (thread.archivedAt || thread.doneAt || thread.pinned || thread.forkGroup || thread.coordination) return null;
   const stored = thread.researchTrigger?.phrase?.trim();
   if (stored) return stored;
@@ -148,9 +149,12 @@ function collectResearchGroups(
   threads: Thread[],
   selectedId: string | null = null,
   scopeOf: (thread: Thread) => string = () => '',
+  children?: ActivityChildren,
 ): Map<string, ResearchGroup> {
   const buckets = new Map<string, ResearchBucket>();
   for (const thread of threads) {
+    // A topic tree must stay intact: folding its root would hide the fork/team drawer.
+    if ((children?.forks?.get(thread.id)?.length ?? 0) > 0 || (children?.members?.get(thread.id)?.length ?? 0) > 0) continue;
     const identity = researchGroupIdentityOf(thread);
     if (!identity) continue;
     const scope = scopeOf(thread);
@@ -190,8 +194,9 @@ export function arrangeResearchRows(
   threads: Thread[],
   selectedId: string | null = null,
   scope = '',
+  children?: ActivityChildren,
 ): { rows: SidebarRow[]; researchGroups: ResearchGroup[] } {
-  const groups = collectResearchGroups(threads, selectedId, () => scope);
+  const groups = collectResearchGroups(threads, selectedId, () => scope, children);
   const byThread = new Map<string, ResearchGroup>();
   for (const group of groups.values()) for (const thread of group.threads) byThread.set(thread.id, group);
   const emitted = new Set<string>();
@@ -223,28 +228,36 @@ export function sliceResearchGroup(
   group: ResearchGroup,
   selectedId: string | null,
   options: { search?: boolean; manualOpen?: boolean; focusing?: boolean; now?: number } = {},
-): { threads: Thread[]; hiddenCount: number; allOpen: boolean; closed: boolean } {
+): { threads: Thread[]; effectiveThreads: Thread[]; hiddenCount: number; allOpen: boolean; closed: boolean } {
   const searching = options.search === true;
   const allOpen = searching || options.manualOpen === true;
   const closed = !searching && options.manualOpen === false;
-  const ordered = [...group.threads].sort((a, b) => compareBranches(a, b, selectedId));
+  // Focus narrows the whole group, not only the rows that happen to be rendered after peeking.
+  const effectiveThreads = options.focusing
+    ? group.threads.filter((thread) => threadNeedsFocus(thread, options.now ?? Date.now()))
+    : group.threads;
+  const ordered = [...effectiveThreads].sort((a, b) => compareBranches(a, b, selectedId));
   const hot = ordered.filter((thread) => isHotResearchThread(thread, selectedId));
   const base = allOpen ? ordered : closed ? [] : hot;
-  const visible = options.focusing
-    ? base.filter((thread) => threadNeedsFocus(thread, options.now ?? Date.now()))
-    : base;
   return {
-    threads: visible,
-    hiddenCount: options.focusing || allOpen ? 0 : Math.max(0, ordered.length - hot.length),
+    threads: base,
+    effectiveThreads,
+    hiddenCount: allOpen ? 0 : Math.max(0, effectiveThreads.length - base.length),
     allOpen,
     closed,
   };
 }
 
-/** The threads a search leaves: title, directory or the stored trigger phrase. All of them when nothing is typed. */
+/** The stored phrase plus the phrase derived for an older daemon's row, for title/folder search. */
+function researchSearchText(thread: Thread): string {
+  const derived = researchTriggerGroupOf(thread);
+  return [thread.researchTrigger?.phrase ?? '', derived === RESEARCH_FALLBACK_KEY ? '' : derived ?? ''].join('\0');
+}
+
+/** The threads a search leaves: title, directory or the stored/derived trigger phrase. All of them when nothing is typed. */
 function matching(threads: Thread[], search: string): Thread[] {
   const query = search.trim().toLowerCase();
-  return query ? threads.filter((t) => `${t.title}\0${t.cwd}\0${t.researchTrigger?.phrase ?? ''}`.toLowerCase().includes(query)) : threads;
+  return query ? threads.filter((t) => `${t.title}\0${t.cwd}\0${researchSearchText(t)}`.toLowerCase().includes(query)) : threads;
 }
 
 export interface SidebarModel {
@@ -310,7 +323,7 @@ export function withExternalSessions(threads: Thread[], external: ExternalSessio
  * Projects are told apart by the directory with symlinks resolved: the same folder reached by two
  * spellings is one project. The group shows the spelling of its most recent thread.
  */
-export function buildSidebar(threads: Thread[], sections: Section[], search: string, selectedId: string | null = null): SidebarModel {  const query = search.trim().toLowerCase();
+export function buildSidebar(threads: Thread[], sections: Section[], search: string, selectedId: string | null = null, children?: ActivityChildren): SidebarModel {  const query = search.trim().toLowerCase();
   const visible = matching(threads, search);
 
   const sectionIds = new Set(sections.map((s) => s.id));
@@ -336,7 +349,7 @@ export function buildSidebar(threads: Thread[], sections: Section[], search: str
     }
   }
 
-  const present = (list: Thread[], scope: string) => arrangeResearchRows(list, selectedId, scope);
+  const present = (list: Thread[], scope: string) => arrangeResearchRows(list, selectedId, scope, children);
   const sectionModels = [...sections]
     .sort((a, b) => a.position - b.position)
     .map((section) => {
@@ -389,7 +402,7 @@ export function locateThreadInSidebar(
 ): SidebarLocation | null {
   if (!selectedId) return null;
   const matchIn = (list: Thread[]): { parallelParentId: string | null; researchGroupKey?: string } | null => {
-    const research = arrangeResearchRows(list).researchGroups;
+    const research = arrangeResearchRows(list, null, '', { forks, members }).researchGroups;
     const researchKey = new Map<string, string>();
     for (const group of research) for (const thread of group.threads) researchKey.set(thread.id, group.identity);
     for (const thread of list) {
@@ -620,7 +633,7 @@ function bubblingChildren(rootId: string, selectedId: string | null, children?: 
 function matchesWithChildren(thread: Thread, query: string, children?: ActivityChildren): boolean {
   if (!query) return true;
   const hit = (t: Thread) => t.title.toLowerCase().includes(query) || t.cwd.toLowerCase().includes(query)
-    || (t.researchTrigger?.phrase ?? '').toLowerCase().includes(query);
+    || researchSearchText(t).toLowerCase().includes(query);
   if (hit(thread)) return true;
   if (children?.forks?.get(thread.id)?.some((f) => hit(f.thread))) return true;
   if (children?.members?.get(thread.id)?.some(hit)) return true;
@@ -641,6 +654,7 @@ export function buildActivity(
   selectedId: string | null,
   children?: ActivityChildren,
   researchScope: (thread: Thread) => string = () => '',
+  researchChildren?: ActivityChildren,
 ): ActivityModel {
   const query = search.trim().toLowerCase();
   const visible = query ? threads.filter((t) => matchesWithChildren(t, query, children)) : threads;
@@ -673,7 +687,7 @@ export function buildActivity(
     meta.set(t.id, { urgent: urgents.length ? Math.min(...urgents) : null, activityAt });
   }
 
-  const researchGroups = collectResearchGroups(visible, selectedId, researchScope);
+  const researchGroups = collectResearchGroups(visible, selectedId, researchScope, researchChildren ?? children);
   const groupByThread = new Map<string, ResearchGroup>();
   for (const group of researchGroups.values()) {
     const urgents: number[] = [];
@@ -816,6 +830,12 @@ export function focusRootIds(roots: readonly Thread[], children: FocusChildren =
   return ids;
 }
 
+/** Root rows kept by Focus, without retaining quiet research siblings just to form a parent. */
+export function focusVisibleThreads(threads: Thread[], children: FocusChildren = {}, now = Date.now()): Thread[] {
+  const ids = focusRootIds(threads, children, now);
+  return threads.filter((thread) => ids.has(thread.id));
+}
+
 /** A member/fork drawer in focus mode lists only the branches that earned the parent a place. */
 export function focusChildThreads<T extends Thread>(list: readonly T[] | undefined, now = Date.now()): T[] {
   return (list ?? []).filter((thread) => threadNeedsFocus(thread, now));
@@ -826,18 +846,12 @@ export function focusThreadTree(threads: Thread[], now = Date.now()): Thread[] {
   const members = teamMembersByRoot(threads);
   const forks = forkGroupsByRoot(threads);
   const ids = focusRootIds(ownRows(threads), { members, forks }, now);
-  const researchHot = new Set<string>();
-  for (const thread of threads) {
-    const identity = researchGroupIdentityOf(thread);
-    if (identity && threadNeedsFocus(thread, now)) researchHot.add(identity);
-  }
   const childIds = new Set<string>();
   for (const id of ids) {
     for (const child of members.get(id) ?? []) if (threadNeedsFocus(child, now)) childIds.add(child.id);
     for (const item of forks.get(id) ?? []) if (threadNeedsFocus(item.thread, now)) childIds.add(item.thread.id);
   }
-  return threads.filter((thread) => ids.has(thread.id) || childIds.has(thread.id)
-    || (researchHot.has(researchGroupIdentityOf(thread) ?? '')));
+  return threads.filter((thread) => ids.has(thread.id) || childIds.has(thread.id));
 }
 
 /** A search needs this much typed before conversations are looked through; a single letter is in all of them. */
@@ -915,9 +929,10 @@ export interface MergedModel {
  * Team members stay under their lead, as in each machine's own list. Thread ids are UUIDs, so the
  * one open on screen cannot be mistaken for a thread of another machine.
  */
-export function buildMerged(sources: HostSource[], search: string, now: Date, selectedId: string | null): MergedModel {
-  const owner = new Map<Thread, string | null>();
-  const all: Thread[] = [];
+function activityChildrenOf(sources: readonly HostSource[]): {
+  forks: Map<string, ForkSubchatItem[]>;
+  members: Map<string, Thread[]>;
+} {
   const forks = new Map<string, ForkSubchatItem[]>();
   const members = new Map<string, Thread[]>();
   for (const source of sources) {
@@ -927,12 +942,30 @@ export function buildMerged(sources: HostSource[], search: string, now: Date, se
     for (const [rootId, items] of teamMembersByRoot(source.threads)) {
       members.set(rootId, [...(members.get(rootId) ?? []), ...items]);
     }
+  }
+  return { forks, members };
+}
+
+export function buildMerged(
+  sources: HostSource[],
+  search: string,
+  now: Date,
+  selectedId: string | null,
+  researchSources?: readonly HostSource[],
+): MergedModel {
+  const owner = new Map<Thread, string | null>();
+  const all: Thread[] = [];
+  const { forks, members } = activityChildrenOf(sources);
+  // Focus removes quiet children from `sources` for display, but the full tree still decides
+  // whether a root can safely fold into a research parent.
+  const researchChildren = researchSources ? activityChildrenOf(researchSources) : { forks, members };
+  for (const source of sources) {
     for (const thread of ownRows(source.threads)) {
       owner.set(thread, source.hostId);
       all.push(thread);
     }
   }
-  const activity = buildActivity(all, search, now, selectedId, { forks, members }, (thread) => owner.get(thread) ?? 'local');
+  const activity = buildActivity(all, search, now, selectedId, { forks, members }, (thread) => owner.get(thread) ?? 'local', researchChildren);
   const hostOf = (thread: Thread): string | null => owner.get(thread) ?? null;
   return {
     groups: activity.groups.map((g) => ({

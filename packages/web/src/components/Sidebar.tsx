@@ -6,7 +6,7 @@ import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, focusChildThreads, focusRootIds, focusThreadTree, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, partitionWorkspaceStrip, projectDir, researchGroupIdentityOf, researchRowTitle, resolveWorkspaceRows, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, sliceResearchGroup, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadNeedsFocus, withExternalSessions, type ForkSubchatItem, type HostSource, type ResearchGroup, type SidebarRow, type WorkspaceFilterItem } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, focusChildThreads, focusThreadTree, focusVisibleThreads, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, partitionWorkspaceStrip, projectDir, researchRowTitle, resolveWorkspaceRows, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, sliceResearchGroup, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadNeedsFocus, withExternalSessions, type ForkSubchatItem, type HostSource, type ResearchGroup, type SidebarRow, type WorkspaceFilterItem } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
@@ -370,30 +370,9 @@ export function Sidebar({
   const [workspace, setWorkspace] = useState<string | null>(null);
   const focusing = focusOnly && !query;
   const focusNow = Date.now();
-  const focusIds = focusing ? focusRootIds(threads, { members: allMembers, forks: allForks }, focusNow) : null;
-  // A research parent stays if any member needs attention. Quiet siblings are retained in the
-  // model so the parent can aggregate them, and the drawer itself filters to attention rows.
-  const focusedThreads = (() => {
-    if (!focusIds) return threads;
-    const sectionIds = new Set(sections.map((section) => section.id));
-    const scopeOf = (thread: Thread) => {
-      if (byActivity) return 'activity';
-      if (thread.sectionId && sectionIds.has(thread.sectionId)) return `section:${thread.sectionId}`;
-      if (thread.scratch) return 'scratch';
-      return `project:${projectDir(thread).real}`;
-    };
-    const hotGroups = new Set<string>();
-    for (const thread of threads) {
-      if (!focusIds.has(thread.id)) continue;
-      const identity = researchGroupIdentityOf(thread);
-      if (identity) hotGroups.add(researchStateKey(scopeOf(thread), identity));
-    }
-    return threads.filter((thread) => {
-      if (focusIds.has(thread.id)) return true;
-      const identity = researchGroupIdentityOf(thread);
-      return Boolean(identity && hotGroups.has(researchStateKey(scopeOf(thread), identity)));
-    });
-  })();
+  // Only rows that need attention survive Focus. Keeping quiet siblings here would leak them
+  // through a workspace filter and inflate the parent's count and latest-subtitle.
+  const focusedThreads = focusing ? focusVisibleThreads(threads, { members: allMembers, forks: allForks }, focusNow) : threads;
   // Drawers inherit the same filter, so a kept parent never reveals a list of quiet children.
   const members = (() => {
     if (!focusing) return allMembers;
@@ -485,10 +464,10 @@ export function Sidebar({
     fallbackSlots: compact ? 3 : 2,
   });
   const visibleExternal = workspaceView.rows;
-  const model = buildSidebar(visibleExternal, sections, search, selectedId);
+  const model = buildSidebar(visibleExternal, sections, search, selectedId, { forks: allForks, members: allMembers });
   const focusedMerged = focusing && merged ? merged.map((source) => ({ ...source, threads: focusThreadTree(source.threads, focusNow) })) : merged;
-  const mergedModel = focusedMerged ? buildMerged(focusedMerged, search, new Date(), selectedId) : null;
-  const activity = byActivity && !mergedModel ? buildActivity(visibleExternal, search, new Date(), selectedId, { forks, members }) : null;
+  const mergedModel = focusedMerged ? buildMerged(focusedMerged, search, new Date(), selectedId, merged ?? undefined) : null;
+  const activity = byActivity && !mergedModel ? buildActivity(visibleExternal, search, new Date(), selectedId, { forks, members }, () => '', { forks: allForks, members: allMembers }) : null;
   // Out of their project groups, rows say where they are and what was asked last.
   const flat = byActivity || Boolean(mergedModel);
   // The machine on screen being down hides its list, unless every machine is listed.
@@ -681,10 +660,13 @@ export function Sidebar({
     const sliced = sliceResearchGroup(group, selectedId, { search: searching, manualOpen: manual, focusing });
     const { allOpen, closed, hiddenCount } = sliced;
     const children = sliced.threads;
+    const summaryThreads = sliced.effectiveThreads;
+    if (focusing && summaryThreads.length === 0) return null;
+    const latest = summaryThreads.reduce((newest, thread) => thread.updatedAt > newest.updatedAt ? thread : newest, summaryThreads[0]);
     const label = group.fallback ? t('sidebar.research.fallback') : group.key;
-    const unread = group.threads.filter((thread) => thread.unread && thread.id !== selectedId && !snoozed(thread)).length;
-    const hasSelected = group.threads.some((thread) => thread.id === selectedId);
-    const groupLabel = t('sidebar.research.group', label, group.threads.length);
+    const unread = summaryThreads.filter((thread) => thread.unread && thread.id !== selectedId && !snoozed(thread)).length;
+    const hasSelected = summaryThreads.some((thread) => thread.id === selectedId);
+    const groupLabel = t('sidebar.research.group', label, summaryThreads.length);
     const action = allOpen ? t('sidebar.research.collapse', label) : t('sidebar.research.expand', label);
     const setOpen = (open: boolean) => setResearchOpen((old) => new Map(old).set(stateKey, open));
     return (
@@ -706,10 +688,10 @@ export function Sidebar({
               <span className="thread-head">
                 <span className="thread-title">{label}</span>
                 <span className="research-kind">{t('sidebar.research.badge')}</span>
-                <span className="research-count">{group.threads.length}</span>
+                <span className="research-count">{summaryThreads.length}</span>
                 {on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
               </span>
-              {flat && <span className="thread-preview research-latest">{researchRowTitle(group.latest.title)}</span>}
+              {flat && <span className="thread-preview research-latest">{researchRowTitle(latest.title)}</span>}
             </span>
             <span className="thread-meta research-group-meta">
               {unread > 0 && (
@@ -717,8 +699,8 @@ export function Sidebar({
                   {unread}
                 </span>
               )}
-              {runDot(group.threads, on)}
-              {stackLine(group.threads, true, on)}
+              {runDot(summaryThreads, on)}
+              {stackLine(summaryThreads, true, on)}
               <IconChevron size={13} open={allOpen} />
             </span>
           </button>

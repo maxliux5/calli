@@ -968,6 +968,52 @@ test('research titles replace bare links, images and repeated trigger words with
   assert.equal(caption, '[调研] 这个报错怎么解释');
 });
 
+test('direct mention drafts use their own message while bare self triggers still fall back', () => {
+  const base = researchContext({ parent: null, before: [], links: [], imageCount: 0 });
+  const direct = researchThreadTitle({
+    ...base,
+    kind: 'mention_draft',
+    trigger: { ...base.trigger, text: '<at user_id="ou_bot">bot</at> 请查一下线上报错' },
+  });
+  assert.equal(direct, '[调研] 请查一下线上报错');
+
+  const directPlaceholder = researchThreadTitle({
+    ...base,
+    kind: 'mention_draft',
+    trigger: { ...base.trigger, text: '@_user_1 帮忙看看这个方案' },
+  });
+  assert.equal(directPlaceholder, '[调研] 帮忙看看这个方案');
+
+  const bareSelf = researchThreadTitle({ ...base, triggerPhrase: '严肃学习', trigger: { ...base.trigger, text: '严肃学习' } });
+  assert.equal(bareSelf, '[调研] 「测试群」消息');
+
+  const selfWithWords = researchThreadTitle({
+    ...base,
+    triggerPhrase: '我看看',
+    trigger: { ...base.trigger, text: '我看看 这个报错' },
+  });
+  assert.equal(selfWithWords, '[调研] 我看看 这个报错');
+});
+
+test('research titles hide high-entropy path ids, recognize document suites and trim Chinese URL punctuation', () => {
+  const base = researchContext({ links: [], imageCount: 0 });
+  const fromParent = (text: string, links: string[] = []) => ({ ...base, parent: { ...base.parent!, text }, before: [], links });
+  const token = 'aB3xY9_-Q2wE7rT1uI0p';
+  const article = researchThreadTitle(fromParent(`https://example.com/s/${token}?token=secret`));
+  assert.equal(article, '[调研] example.com 文章');
+  assert.ok(!article.includes(token) && !article.includes('secret'));
+
+  for (const path of ['sheets', 'base', 'slides', 'minutes']) {
+    const doc = researchThreadTitle(fromParent(`https://docs.example.com/${path}/AbCdEf1234567890`));
+    assert.equal(doc, '[调研] docs.example.com 文档', path);
+    assert.ok(!doc.includes('AbCdEf1234567890'));
+  }
+
+  const withBracket = researchThreadTitle(fromParent('https://example.com/owner/repo】', ['https://example.com/owner/repo】']));
+  assert.equal(withBracket, '[调研] example.com/owner/repo');
+  assert.ok(!withBracket.includes('】'));
+});
+
 test('research trigger metadata prefers the matched phrase and records the draft kind', () => {
   assert.deepEqual(researchContextTrigger(researchContext({ triggerPhrase: '严肃学习' })), { phrase: '严肃学习', kind: 'self_trigger' });
   assert.deepEqual(researchContextTrigger(researchContext({ kind: 'mention_draft', trigger: { ...researchContext().trigger, text: '  帮忙查一下  ' } })), {

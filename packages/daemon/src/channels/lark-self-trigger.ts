@@ -349,7 +349,7 @@ function cleanDisplayText(text: string): string {
 }
 
 type ResearchTitleContext = Pick<LarkResearchContext, 'trigger' | 'parent' | 'before'>
-  & Partial<Pick<LarkResearchContext, 'links' | 'imageCount' | 'triggerPhrase'>>;
+  & Partial<Pick<LarkResearchContext, 'links' | 'imageCount' | 'triggerPhrase' | 'kind'>>;
 
 function researchChatName(context: ResearchTitleContext): string | null {
   for (const message of [context.trigger, context.parent, ...context.before]) {
@@ -359,19 +359,35 @@ function researchChatName(context: ResearchTitleContext): string | null {
   return null;
 }
 
+/** Keep path slugs, but reject long high-entropy/base64url-looking document ids. */
+function opaquePathToken(segment: string): boolean {
+  const compact = segment.replace(/[-_]/g, '');
+  if (compact.length < 16 || !/^[A-Za-z0-9]+$/.test(compact)) return false;
+  const counts = new Map<string, number>();
+  for (const char of compact) counts.set(char, (counts.get(char) ?? 0) + 1);
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / compact.length;
+    entropy -= p * Math.log2(p);
+  }
+  const mixedCase = /[a-z]/.test(compact) && /[A-Z]/.test(compact);
+  return entropy >= 3.9 && (/\d/.test(compact) || mixedCase || /[-_]/.test(segment));
+}
+
 /** Keep only human-readable path pieces; document tokens and opaque ids never become a title. */
 function readableLinkSegment(raw: string): string | null {
   let segment = raw;
   try { segment = decodeURIComponent(raw); } catch { /* Keep the encoded segment for the checks below. */ }
   segment = segment.replace(/\.(?:html?|php|aspx?)$/i, '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
   if (!segment || [...segment].length > 32) return null;
-  if (/^(?:s|docx?|docs?|wiki|file|drive)$/i.test(segment)) return null;
+  if (/^(?:s|docx?|docs?|sheets?|base|slides?|minutes|wiki|file|drive)$/i.test(segment)) return null;
   if (/^\d+$/.test(segment)) return null;
   if (/^[0-9a-f]{12,}$/i.test(segment)) return null;
   if (/^[0-9a-f]{8}-[0-9a-f-]{20,}$/i.test(segment)) return null;
   if (/^(?:img_|om_|oc_|ou_)/i.test(segment)) return null;
   // Mixed-case random-looking path ids are tokens too; readable slugs normally contain a hyphen.
   if (/^[A-Za-z0-9_]{16,}$/.test(segment) && /[a-z]/.test(segment) && /[A-Z]/.test(segment) && /\d/.test(segment)) return null;
+  if (opaquePathToken(segment)) return null;
   return segment;
 }
 
@@ -387,22 +403,46 @@ function readableLinkSubject(raw: string): string | null {
   if (readable.length) return [host, ...readable].join('/');
   const kind = segments[0]?.toLowerCase() ?? '';
   if (kind === 's') return `${host} 文章`;
-  if (/^(?:docx?|wiki|file|drive)$/.test(kind)) return `${host} 文档`;
+  if (/^(?:docx?|docs?|sheets?|base|slides?|minutes|wiki|file|drive)$/.test(kind)) return `${host} 文档`;
   return `${host} 链接`;
 }
 
+function cleanResearchLink(raw: string): string {
+  return raw.trim().replace(/[.,;:!?)\]}'"，。；！？、）】》」』：；…]+$/u, '');
+}
+
 function researchLinks(context: ResearchTitleContext): string[] {
-  const found = new Set<string>(context.links ?? []);
+  const found = new Set<string>((context.links ?? []).map(cleanResearchLink).filter(Boolean));
   for (const message of [context.parent, ...context.before]) {
     for (const match of message?.text?.matchAll(/https?:\/\/[^\s"'<>]+/g) ?? []) {
-      found.add(match[0].replace(/[.,;:!?)\]}'"，。；！？、]+$/, ''));
+      found.add(cleanResearchLink(match[0]));
     }
   }
   return [...found];
 }
 
+/** Remove bot mentions from a direct @message before using its own words as the title. */
+function cleanTriggerSubject(text: string): string {
+  return cleanDisplayText(text)
+    .replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, ' ')
+    .replace(/<at\b[^>]*\/>/gi, ' ')
+    .replace(/@_user_\d+\b/gi, ' ')
+    .replace(/@_all\b/gi, ' ')
+    .replace(/^(?:@[^\s]+\s+)+/u, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function subject(context: ResearchTitleContext): string {
   const triggerKey = normalizeTriggerText(context.triggerPhrase ?? context.trigger.text);
+  const configuredKey = context.triggerPhrase ? normalizeTriggerText(context.triggerPhrase) : null;
+  const triggerNorm = normalizeTriggerText(context.trigger.text);
+  const sameAsConfigured = Boolean(configuredKey && triggerNorm === configuredKey);
+  // Direct @-draft questions carry their subject in the trigger itself. A self trigger is only
+  // used when it has words beyond the configured phrase (or, without config, is clearly long).
+  const includeTrigger = context.kind === 'mention_draft'
+    ? !sameAsConfigured
+    : configuredKey ? !sameAsConfigured : [...triggerNorm].length > 12;
   let sawImage = (context.imageCount ?? 0) > 0;
   for (const message of [context.parent, ...context.before]) {
     const raw = message?.text ?? '';
@@ -415,6 +455,13 @@ function subject(context: ResearchTitleContext): string {
     // A quoted copy of the trigger itself says nothing about the subject.
     if (triggerKey && normalizeTriggerText(text) === triggerKey) continue;
     return text;
+  }
+  if (includeTrigger) {
+    if (/\[图片\]|\[Image:\s*img_/i.test(context.trigger.text)) sawImage = true;
+    const triggerText = clip(cleanTriggerSubject(context.trigger.text)
+      .replace(/\[图片\]/g, ' ')
+      .replace(/https?:\/\/\S+/gi, ' '), 35);
+    if (triggerText && !(sameAsConfigured && normalizeTriggerText(triggerText) === triggerKey)) return triggerText;
   }
   const link = researchLinks(context).map(readableLinkSubject).find(Boolean);
   if (link) return clip(link, 35);

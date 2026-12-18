@@ -27,7 +27,9 @@ test('researchTrigger validates and persists as JSON without assigning a fork gr
   assert.equal(parseResearchTrigger(undefined), undefined);
   assert.throws(() => parseResearchTrigger({ phrase: '' }), /1\.\.40/);
   assert.throws(() => parseResearchTrigger({ phrase: 'x'.repeat(41) }), /1\.\.40/);
-  assert.throws(() => parseResearchTrigger({ phrase: '我看看\n第二行' }), /1\.\.40/);
+  assert.deepEqual(parseResearchTrigger({ phrase: '我看看\n第二行' }), { phrase: '我看看 第二行' });
+  assert.deepEqual(parseResearchTrigger({ phrase: `${String.fromCharCode(0x200b)}严肃学习${String.fromCharCode(0x200d)}` }), { phrase: '严肃学习' });
+  assert.throws(() => parseResearchTrigger({ phrase: String.fromCharCode(0x200e, 0x200d) }), /1\.\.40/);
   assert.throws(() => parseResearchTrigger({ phrase: '我看看', kind: 'other' }), /kind/);
 
   const root = rootOf();
@@ -80,11 +82,30 @@ test('startup backfill reads only the first turn start of a bounded active resea
     assert.equal(store.getThread('attached')!.forkGroup, null);
     assert.equal(store.getThread('not-lark')!.researchTrigger, null);
     assert.equal(store.getThread('too-long')!.researchTrigger, null);
-    assert.equal(store.getThread('multiline')!.researchTrigger, null);
+    assert.deepEqual(store.getThread('multiline')!.researchTrigger, { phrase: '我看看 第二行' });
     assert.equal(store.getThread('archived')!.researchTrigger, null);
     // A second startup does not rewrite the value or add a kind that history cannot prove.
     assert.equal(store.backfillResearchTriggers(), 0);
     assert.deepEqual(store.getThread('attached')!.researchTrigger, { phrase: '严肃学习' });
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('bounded backfill prioritizes the most recently active research threads', () => {
+  const root = rootOf();
+  const store = new Store(root);
+  try {
+    for (const id of ['old', 'new']) {
+      create(store, id, `[调研] ${id}`);
+      store.appendEvent(id, 'turn-1', 'turn.started', { displayText: '我看看', origin: { kind: 'lark' } });
+    }
+    store.db.prepare('UPDATE threads SET updated_at = ? WHERE id = ?').run('2026-01-01T00:00:00.000Z', 'old');
+    store.db.prepare('UPDATE threads SET updated_at = ? WHERE id = ?').run('2026-12-18T00:00:00.000Z', 'new');
+    assert.equal(store.backfillResearchTriggers(1), 1);
+    assert.equal(store.getThread('new')!.researchTrigger?.phrase, '我看看');
+    assert.equal(store.getThread('old')!.researchTrigger, null);
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });

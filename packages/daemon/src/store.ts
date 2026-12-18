@@ -940,6 +940,7 @@ export class Store {
   backfillResearchTriggers(limit = 200): number {
     const candidates = this.db.prepare(`SELECT id FROM threads
       WHERE archived_at IS NULL AND research_trigger IS NULL AND title LIKE '[调研] %'
+      ORDER BY updated_at DESC
       LIMIT ?`).all(limit) as Array<{ id: string }>;
     const firstStart = this.db.prepare(`SELECT data FROM events INDEXED BY idx_events_turn_starts
       WHERE thread_id = ? AND type = 'turn.started' ORDER BY seq ASC LIMIT 1`);

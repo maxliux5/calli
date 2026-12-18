@@ -8,8 +8,12 @@ export interface ResearchTrigger {
 
 /** A stored trigger phrase is one short line. Returns null when the text cannot be one. */
 export function researchPhrase(value: unknown): string | null {
-  if (typeof value !== 'string' || /[\r\n]/.test(value)) return null;
-  const phrase = value.replace(/[^\S\r\n]+/g, ' ').trim();
+  if (typeof value !== 'string') return null;
+  const phrase = value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/[​-‏‪-‮⁠-⁯﻿]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!phrase || [...phrase].length > 40) return null;
   return phrase;
 }

@@ -58,9 +58,23 @@
 }
 
 /* This parent has no row-more button, so its status stack stays visible on hover. */
-.research-group-row:hover .thread-meta,
-.research-group-row:focus-within .thread-meta {
+.thread-row.research-group-row:hover .thread-meta,
+.thread-row.research-group-row:focus-within .thread-meta {
   visibility: visible;
+}
+
+@media (hover: hover) {
+  /* Unlike a normal row, this parent never yields space to a floating ⋯ button. */
+  .thread-row.research-group-row:hover .research-group-item,
+  .thread-row.research-group-row:focus-within .research-group-item {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .thread-row.research-group-row:hover .thread-host,
+  .thread-row.research-group-row:focus-within .thread-host {
+    visibility: visible;
+  }
 }
 
 .research-latest {
@@ -127,7 +141,6 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
   min-height: 28px;
   margin-left: 8px;
   padding: 0 12px 0 18px;
