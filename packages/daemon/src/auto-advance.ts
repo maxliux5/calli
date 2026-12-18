@@ -116,14 +116,23 @@ export class AutoAdvance {
     if (changed) this.save(watches);
   }
 
+  /** Preloads advance watches, overrides and effective global switch once for a batch of thread views. */
+  viewSnapshot(): { watches: Record<string, AdvanceWatch>; overrides: Record<string, boolean>; globalEnabled: boolean } {
+    return {
+      watches: this.watches(),
+      overrides: this.store.hubSetting<Record<string, boolean>>(OVERRIDES_KEY, {}),
+      globalEnabled: this.settings().enabled || this.manager.personal.supervision.settings().enabled,
+    };
+  }
+
   override(id: string): boolean | null {
     const overrides = this.store.hubSetting<Record<string, boolean>>(OVERRIDES_KEY, {});
     return overrides[id] ?? null;
   }
 
-  state(id: string): AdvanceState {
-    const override = this.override(id);
-    const globalEnabled = this.settings().enabled || this.manager.personal.supervision.settings().enabled;
+  state(id: string, snap?: { overrides: Record<string, boolean>; globalEnabled: boolean }): AdvanceState {
+    const override = snap ? (snap.overrides[id] ?? null) : this.override(id);
+    const globalEnabled = snap ? snap.globalEnabled : (this.settings().enabled || this.manager.personal.supervision.settings().enabled);
     return { enabled: override ?? globalEnabled, source: override !== null ? 'thread' : 'global', override };
   }
 
@@ -139,8 +148,8 @@ export class AutoAdvance {
     return this.state(id);
   }
 
-  view(id: string): AdvanceView | null {
-    const w = this.watches()[id];
+  view(id: string, snap?: { watches: Record<string, AdvanceWatch> }): AdvanceView | null {
+    const w = (snap ? snap.watches : this.watches())[id];
     if (!w) return null;
     return { reason: w.reason, attempts: w.attempts, max: w.reason === 'wait' ? WAIT_MAX_ATTEMPTS : CONTINUE_MAX_ATTEMPTS,
       nextAt: w.exhausted ? null : w.nextAt, ...(w.what !== undefined ? { what: w.what } : {}) };

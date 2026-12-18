@@ -1557,6 +1557,28 @@ export class Store {
     return row ? toThread(row) : null;
   }
 
+  /** Bulk thread lookup by ids, chunked to stay well under SQLite's parameter limit. */
+  getThreadsByIds(ids: string[]): Map<string, ThreadRecord> {
+    const out = new Map<string, ThreadRecord>();
+    const unique = [...new Set(ids)];
+    for (let i = 0; i < unique.length; i += 500) {
+      const batch = unique.slice(i, i + 500);
+      const placeholders = batch.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT * FROM threads WHERE id IN (${placeholders})`)
+        .all(...batch) as unknown as ThreadRow[];
+      for (const row of rows) out.set(row.id, toThread(row));
+    }
+    return out;
+  }
+
+  /** Lightweight running-thread summary across active and archived threads, for restart/ops probes. */
+  listRunningThreads(): Array<{ id: string; title: string; agent: string }> {
+    return this.db
+      .prepare("SELECT id, title, agent FROM threads WHERE status = 'running'")
+      .all() as Array<{ id: string; title: string; agent: string }>;
+  }
+
   /** Threads whose snooze has run out, not archived, earliest wake first. */
   listSnoozeDue(nowIso: string): ThreadRecord[] {
     return (this.db
@@ -1959,6 +1981,19 @@ export class Store {
   todoProposals(id: string): TodoProposal[] {
     return (this.db.prepare('SELECT data FROM todo_proposals WHERE todo_id = ? ORDER BY rowid').all(id) as Array<{ data: string }>).map(r => JSON.parse(r.data));
   }
+  /** All open proposals across every todo in one scan, preserving insertion order per todo. */
+  allOpenTodoProposals(): Map<string, TodoProposal[]> {
+    const out = new Map<string, TodoProposal[]>();
+    const rows = this.db.prepare('SELECT todo_id, data FROM todo_proposals ORDER BY rowid').all() as Array<{ todo_id: string; data: string }>;
+    for (const row of rows) {
+      const proposal = JSON.parse(row.data) as TodoProposal;
+      if (proposal.state !== 'open') continue;
+      const list = out.get(row.todo_id);
+      if (list) list.push(proposal);
+      else out.set(row.todo_id, [proposal]);
+    }
+    return out;
+  }
   saveTodoProposal(proposal: TodoProposal): void {
     this.db.prepare('INSERT INTO todo_proposals (id, todo_id, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data').run(proposal.id, proposal.todoId, JSON.stringify(proposal));
   }
@@ -1996,6 +2031,18 @@ export class Store {
   todoThreadIds(todoId: string): string[] {
     const rows = this.db.prepare('SELECT thread_id FROM todo_threads WHERE todo_id = ? ORDER BY linked_at DESC, rowid DESC').all(todoId) as Array<{ thread_id: string }>;
     return rows.map((r) => r.thread_id);
+  }
+
+  /** All todo-to-thread links in one query, keeping newest-linked-first order per todo. */
+  allTodoThreadIds(): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    const rows = this.db.prepare('SELECT todo_id, thread_id FROM todo_threads ORDER BY linked_at DESC, rowid DESC').all() as Array<{ todo_id: string; thread_id: string }>;
+    for (const row of rows) {
+      const list = out.get(row.todo_id);
+      if (list) list.push(row.thread_id);
+      else out.set(row.todo_id, [row.thread_id]);
+    }
+    return out;
   }
 
   linkTodoThread(todoId: string, threadId: string): void {
@@ -2319,14 +2366,100 @@ export class Store {
     return Boolean(this.db.prepare("SELECT 1 FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' AND json_extract(data, '$.voiceSummary') IS NOT NULL LIMIT 1").get(threadId, turnId));
   }
 
-  /** Answer text and its boundaries only; large tool arguments, output and reasoning stay on disk. */
+  /** Inclusive sequence window for one turn, using the partial turn-start index to avoid full-thread scans. */
+  private turnSeqBounds(threadId: string, turnId: string): { startSeq: number; endSeq: number } {
+    const start = this.db
+      .prepare("SELECT seq FROM events INDEXED BY idx_events_turn_starts WHERE thread_id = ? AND type = 'turn.started' AND turn_id = ? ORDER BY seq DESC LIMIT 1")
+      .get(threadId, turnId) as { seq: number } | undefined;
+    if (!start) return { startSeq: 0, endSeq: Number.MAX_SAFE_INTEGER };
+    const next = this.db
+      .prepare("SELECT seq FROM events INDEXED BY idx_events_turn_starts WHERE thread_id = ? AND seq > ? AND type = 'turn.started' ORDER BY seq ASC LIMIT 1")
+      .get(threadId, start.seq) as { seq: number } | undefined;
+    return { startSeq: start.seq, endSeq: next ? next.seq - 1 : Number.MAX_SAFE_INTEGER };
+  }
+
+  /** Latest non-message boundary within a turn's sequence range, read purely from the covering index. */
+  private lastTurnBoundary(threadId: string, turnId: string, startSeq: number, endSeq: number): { seq: number; type: EventType; ts: string } | undefined {
+    return this.db
+      .prepare(`SELECT seq, type, ts FROM events
+        WHERE thread_id = ? AND seq >= ? AND seq <= ? AND turn_id = ?
+          AND type IN ('tool.start', 'reasoning.delta', 'approval.request')
+        ORDER BY seq DESC LIMIT 1`)
+      .get(threadId, startSeq, endSeq, turnId) as { seq: number; type: EventType; ts: string } | undefined;
+  }
+
+  /** Assembles message text for a turn slice using the covering index to skip non-message rows on disk. */
+  private collectTurnMessageText(threadId: string, turnId: string, afterSeq: number, endSeq: number): string {
+    const rows = this.db
+      .prepare(`SELECT type, data FROM events
+        WHERE thread_id = ? AND seq IN (
+          SELECT seq FROM events
+          WHERE thread_id = ? AND seq > ? AND seq <= ? AND turn_id = ?
+            AND type IN ('message.delta', 'message.replace')
+        )
+        ORDER BY seq`)
+      .iterate(threadId, threadId, afterSeq, endSeq, turnId) as Iterable<{ type: string; data: string }>;
+    let text = '';
+    for (const row of rows) {
+      const data = JSON.parse(row.data) as Record<string, unknown>;
+      if (row.type === 'message.delta') text += String(data.text ?? '');
+      else if (row.type === 'message.replace') text = replaceMessageTail(text, data);
+    }
+    return text;
+  }
+
+  /**
+   * Answer text and its final boundary only; large tool arguments, output and reasoning stay on disk.
+   * Preserves exact `turnAnswer()` and `routerReply()` semantics without pulling thousands of reasoning rows.
+   */
   voiceAnswerEvents(threadId: string, turnId: string): StoredEvent[] {
-    return (this.db.prepare(`SELECT thread_id, turn_id, seq, type, ts,
-      CASE WHEN type IN ('message.delta', 'message.replace')
-      THEN json_object('text', json_extract(data, '$.text'), 'previous', json_extract(data, '$.previous')) ELSE '{}' END AS data
-      FROM events WHERE thread_id=? AND turn_id=? AND type IN
-      ('message.delta', 'message.replace', 'tool.start', 'reasoning.delta', 'approval.request') ORDER BY seq`)
-      .all(threadId, turnId) as unknown as EventRow[]).map(toEvent);
+    const { startSeq, endSeq } = this.turnSeqBounds(threadId, turnId);
+    const boundary = this.lastTurnBoundary(threadId, turnId, startSeq, endSeq);
+    const rows = this.db
+      .prepare(`SELECT thread_id, turn_id, seq, type, ts, data FROM events
+        WHERE thread_id = ? AND seq IN (
+          SELECT seq FROM events
+          WHERE thread_id = ? AND seq >= ? AND seq <= ? AND turn_id = ?
+            AND type IN ('message.delta', 'message.replace')
+        )
+        ORDER BY seq`)
+      .all(threadId, threadId, startSeq, endSeq, turnId) as unknown as EventRow[];
+    const messages: StoredEvent[] = rows.map((row) => {
+      const parsed = JSON.parse(row.data) as Record<string, unknown>;
+      return {
+        threadId: row.thread_id,
+        seq: row.seq,
+        turnId: row.turn_id,
+        type: row.type as EventType,
+        ts: row.ts,
+        data: { text: parsed.text ?? null, previous: parsed.previous ?? null },
+      };
+    });
+    if (!boundary) return messages;
+    const marker: StoredEvent = { threadId, seq: boundary.seq, turnId, type: boundary.type, ts: boundary.ts, data: {} };
+    const out: StoredEvent[] = [];
+    let inserted = false;
+    for (const ev of messages) {
+      if (!inserted && ev.seq > marker.seq) { out.push(marker); inserted = true; }
+      out.push(ev);
+    }
+    if (!inserted) out.push(marker);
+    return out;
+  }
+
+  /**
+   * Exact equivalent of `turnAnswer(voiceAnswerEvents(threadId, turnId), turnId, max)` that reads
+   * only messages after the turn's final boundary first, falling back to the whole turn only when
+   * the turn ended without closing text.
+   */
+  finalTurnAnswer(threadId: string, turnId: string, max = 16000): string {
+    const { startSeq, endSeq } = this.turnSeqBounds(threadId, turnId);
+    const boundary = this.lastTurnBoundary(threadId, turnId, startSeq, endSeq);
+    if (boundary) {
+      const closing = this.collectTurnMessageText(threadId, turnId, boundary.seq, endSeq);
+      if (closing.trim()) return closing.trim().slice(-max);
+    }
+    return this.collectTurnMessageText(threadId, turnId, startSeq - 1, endSeq).trim().slice(-max);
   }
 
   /** Every event of one type in a thread, oldest first. There are few of the types this is asked for. */
@@ -2461,6 +2594,41 @@ export class Store {
     return { turnId: row.turn_id, at: row.ts, code: typeof data.code === 'string' ? data.code : null, message: typeof data.message === 'string' ? data.message : '' };
   }
 
+  /** Latest lifecycle event metadata without reading or parsing `data`. */
+  latestLifecycle(threadId: string): { turnId: string; seq: number; type: 'turn.started' | 'turn.done' | 'turn.error'; ts: string } | null {
+    const row = this.db
+      .prepare("SELECT turn_id, seq, ts, type FROM events INDEXED BY idx_events_turn_lifecycle WHERE thread_id = ? AND type IN ('turn.started', 'turn.done', 'turn.error') ORDER BY seq DESC LIMIT 1")
+      .get(threadId) as { turn_id: string | null; seq: number; ts: string; type: 'turn.started' | 'turn.done' | 'turn.error' } | undefined;
+    if (!row?.turn_id) return null;
+    return { turnId: row.turn_id, seq: row.seq, type: row.type, ts: row.ts };
+  }
+
+  /** Latest lifecycle metadata for many threads in batched index lookups, omitting `data`. */
+  latestLifecycles(threadIds: string[]): Map<string, { turnId: string; seq: number; type: 'turn.started' | 'turn.done' | 'turn.error'; ts: string }> {
+    const out = new Map<string, { turnId: string; seq: number; type: 'turn.started' | 'turn.done' | 'turn.error'; ts: string }>();
+    const unique = [...new Set(threadIds)];
+    for (let i = 0; i < unique.length; i += 500) {
+      const batch = unique.slice(i, i + 500);
+      const placeholders = batch.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT e.thread_id, e.turn_id, e.seq, e.ts, e.type
+          FROM events e INDEXED BY idx_events_turn_lifecycle
+          JOIN (
+            SELECT thread_id, MAX(seq) AS max_seq
+            FROM events INDEXED BY idx_events_turn_lifecycle
+            WHERE thread_id IN (${placeholders}) AND type IN ('turn.started', 'turn.done', 'turn.error')
+            GROUP BY thread_id
+          ) m ON e.thread_id = m.thread_id AND e.seq = m.max_seq
+          WHERE e.type IN ('turn.started', 'turn.done', 'turn.error')`)
+        .all(...batch) as Array<{ thread_id: string; turn_id: string | null; seq: number; ts: string; type: 'turn.started' | 'turn.done' | 'turn.error' }>;
+      for (const row of rows) {
+        if (!row.turn_id) continue;
+        out.set(row.thread_id, { turnId: row.turn_id, seq: row.seq, type: row.type, ts: row.ts });
+      }
+    }
+    return out;
+  }
+
   /** The newest turn starts, ends and failures, newest first: enough to read how the last few turns went. */
   recentLifecycle(threadId: string, limit: number): Array<{ turnId: string; seq: number; type: 'turn.started' | 'turn.done' | 'turn.error'; ts: string; data: Record<string, unknown> }> {
     const rows = this.db
@@ -2512,7 +2680,7 @@ export class Store {
   /** A thread's turns, oldest first, by where each began in the log. */
   listTurns(threadId: string): Array<{ turnId: string; ts: string; seq: number }> {
     const rows = this.db
-      .prepare("SELECT seq, turn_id, ts FROM events WHERE thread_id = ? AND type = 'turn.started' AND turn_id IS NOT NULL ORDER BY seq ASC")
+      .prepare("SELECT seq, turn_id, ts FROM events INDEXED BY idx_events_turn_starts WHERE thread_id = ? AND type = 'turn.started' AND turn_id IS NOT NULL ORDER BY seq ASC")
       .all(threadId) as Array<{ seq: number; turn_id: string; ts: string }>;
     return rows.map((row) => ({ turnId: row.turn_id, ts: row.ts, seq: row.seq }));
   }

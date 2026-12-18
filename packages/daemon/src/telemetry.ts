@@ -147,12 +147,48 @@ export class Telemetry {
   }
 
   private samples(since: string, until: string, agent: string) {
-    const rows = this.db.prepare(`SELECT s.*,t.agent,t.configured_model,
-      EXISTS(SELECT 1 FROM telemetry_samples c WHERE c.thread_id=s.thread_id AND c.turn_id=s.turn_id
-        AND json_extract(c.data,'$.scope')='turn' AND json_extract(c.data,'$.cost.amount') IS NOT NULL) AS turn_cost
+    // Avoid a per-sample correlated EXISTS subquery (O(N*M) json_extracts on large turns).
+    // Most turn-scoped cost samples sit inside [since, until] and are seen in one pass; only
+    // distinct turns without an in-window turn cost are probed once for out-of-window rows.
+    const rows = this.db.prepare(`SELECT s.thread_id,s.turn_id,s.ts,s.data,t.agent,t.configured_model
       FROM telemetry_samples s JOIN telemetry_turns t USING(thread_id,turn_id)
-      WHERE s.ts>=? AND s.ts<=? AND (?='' OR t.agent=?) ORDER BY s.ts DESC`).all(since, until, agent, agent) as any[];
-    return rows.map(row => ({ ...row, sample: JSON.parse(row.data) as UsageSample }));
+      WHERE s.ts>=? AND s.ts<=? AND (?='' OR t.agent=?) ORDER BY s.ts DESC`).all(since, until, agent, agent) as Array<{
+      thread_id: string; turn_id: string; ts: string; data: string; agent: string; configured_model: string | null;
+    }>;
+    const hasTurnCost = new Set<string>();
+    const pendingTurns = new Map<string, [string, string]>();
+    const parsed = rows.map((row) => {
+      const sample = JSON.parse(row.data) as UsageSample;
+      const key = `${row.thread_id}\0${row.turn_id}`;
+      if (sample.scope === 'turn' && sample.cost?.amount !== undefined) {
+        hasTurnCost.add(key);
+      } else if (!pendingTurns.has(key)) {
+        pendingTurns.set(key, [row.thread_id, row.turn_id]);
+      }
+      return {
+        thread_id: row.thread_id,
+        turn_id: row.turn_id,
+        ts: row.ts,
+        agent: row.agent,
+        configured_model: row.configured_model,
+        sample,
+        turn_cost: 0,
+      };
+    });
+    if (pendingTurns.size > 0) {
+      const probe = this.db.prepare(`SELECT 1 FROM telemetry_samples
+        WHERE thread_id=? AND turn_id=? AND (ts<? OR ts>?)
+          AND json_extract(data,'$.scope')='turn' AND json_extract(data,'$.cost.amount') IS NOT NULL
+        LIMIT 1`);
+      for (const [key, [threadId, turnId]] of pendingTurns) {
+        if (hasTurnCost.has(key)) continue;
+        if (probe.get(threadId, turnId, since, until)) hasTurnCost.add(key);
+      }
+    }
+    for (const row of parsed) {
+      if (hasTurnCost.has(`${row.thread_id}\0${row.turn_id}`)) row.turn_cost = 1;
+    }
+    return parsed;
   }
 
   private unmeasuredTurns(since: string, until: string, agent: string): number {

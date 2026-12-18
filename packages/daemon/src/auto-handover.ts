@@ -106,12 +106,20 @@ export class AutoHandover {
     return settings;
   }
 
-  view(id: string): AutoHandoverView {
-    const overrides = this.store.hubSetting<Record<string, boolean>>('handover.threads', {});
+  /** Preloads global handover settings and per-thread overrides once for a batch of thread views. */
+  viewSnapshot(): { overrides: Record<string, boolean>; enabled: boolean } {
+    return {
+      overrides: this.store.hubSetting<Record<string, boolean>>('handover.threads', {}),
+      enabled: this.settings().enabled,
+    };
+  }
+
+  view(id: string, snap?: { overrides: Record<string, boolean>; enabled: boolean }): AutoHandoverView {
+    const overrides = snap ? snap.overrides : this.store.hubSetting<Record<string, boolean>>('handover.threads', {});
     const override = overrides[id] ?? null;
     const team = this.manager.coordination?.autoHandover(id);
     return {
-      enabled: override ?? team ?? this.settings().enabled,
+      enabled: override ?? team ?? (snap ? snap.enabled : this.settings().enabled),
       source: override !== null ? 'thread' : team !== undefined ? 'collaboration' : 'global',
       override,
       ...this.notices.get(id),

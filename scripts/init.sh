@@ -27,6 +27,10 @@ say "$(git rev-parse --abbrev-ref HEAD) @ $(git log -1 --format='%h %s')"
 [ -z "$(git status --porcelain)" ] || say "Uncommitted changes: $(git status --porcelain | wc -l) file(s)."
 
 if [ ! -d node_modules ] || [ package-lock.json -nt node_modules/.package-lock.json ]; then
+  if [ -L node_modules ]; then
+    say "Removing node_modules symlink before npm ci to protect its target."
+    rm node_modules
+  fi
   say "Installing dependencies."
   npm ci
 fi

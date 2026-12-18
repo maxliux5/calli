@@ -178,3 +178,33 @@ test('daily token activity groups by local day, keeps unmeasured days unknown an
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('telemetry preserves turn-level cost precedence both inside and across time-window boundaries', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-telemetry-turn-cost-'));
+  const store = new Store(dir);
+  const now = Date.UTC(2026, 9, 15, 12, 0, 0);
+  const emit = (turnId: string, type: EventType, data: Record<string, unknown>, at: number) =>
+    store.telemetry.observe({ threadId: 'a', turnId, type, data, seq: 1, ts: new Date(at).toISOString() });
+  try {
+    store.createThread({ id: 'a', agent: 'claude', cwd: dir, title: 'a', permissionMode: 'ask', model: 'claude-sonnet-4-5', effort: null });
+    // Turn 1: both request and turn-scoped cost samples inside the 1h window -> turn cost wins over request estimate.
+    emit('in-window', 'turn.started', {}, now - 600_000);
+    emit('in-window', 'usage.sample', { id: 'r1', scope: 'request', input: 1000, output: 500, total: 1500, cost: { amount: 0.25, currency: 'USD', estimated: true } }, now - 500_000);
+    emit('in-window', 'usage.sample', { id: 't1', scope: 'turn', cost: { amount: 0.4, currency: 'USD', estimated: false } }, now - 400_000);
+
+    // Turn 2: request sample sits inside the 1h window, while its authoritative turn-scoped cost landed after `until`.
+    emit('straddle', 'turn.started', {}, now - 10_000);
+    emit('straddle', 'usage.sample', { id: 'r2', scope: 'request', input: 1000, output: 500, total: 1500 }, now - 5_000);
+    emit('straddle', 'usage.sample', { id: 't2', scope: 'turn', cost: { amount: 0.9, currency: 'USD', estimated: false } }, now + 5_000);
+
+    const report = store.telemetry.read(1, '', now);
+    // In-window turn uses its native 0.40 USD turn cost; straddling turn's request sample sees turn_cost=1 so it is not double-estimated.
+    assert.ok(report.costSummary.totals.USD);
+    assert.ok(Math.abs(report.costSummary.totals.USD.amount - 0.4) < 1e-6, `expected only the 0.40 native turn cost, got ${report.costSummary.totals.USD.amount}`);
+    assert.equal(report.costSummary.estimatedSamples, 0);
+    assert.equal(report.costSummary.reportedSamples, 1);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

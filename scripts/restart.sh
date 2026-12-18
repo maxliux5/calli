@@ -59,22 +59,59 @@ TOKEN="$(env_get TOKEN)"
 case "$HOST" in 0.0.0.0 | ::) HOST=127.0.0.1 ;; esac
 BASE="http://$HOST:$PORT"
 
-# Fetches a thread list. Status 0: answered, body on stdout. Status 1: no answer (busy or
-# broken; callers must keep waiting, not restart). Status 2: nothing is listening at $BASE at
-# all, so no turn can be running and restarting is safe.
-fetch_threads() {
-  local body rc=0
-  body="$(curl -sf -m 5 -H "Authorization: Bearer $TOKEN" "$BASE/api/threads$1")" || rc=$?
+# Fetches an API endpoint with timeout $2 seconds.
+# Status 0: HTTP 2xx, body on stdout.
+# Status 1: no answer or non-2xx error (busy or broken; callers must keep waiting, not restart).
+# Status 2: nothing is listening at $BASE at all (curl 7: connection refused).
+# Status 3: HTTP 404 (endpoint absent on an older daemon).
+fetch_api() {
+  local endpoint="$1" timeout="$2" raw rc=0 code body
+  raw="$(curl -sS -m "$timeout" -w $'\n%{http_code}' -H "Authorization: Bearer $TOKEN" "$BASE$endpoint" 2>/dev/null)" || rc=$?
   [ "$rc" -ne 7 ] || return 2 # curl 7: connection refused
   [ "$rc" -eq 0 ] || return 1
-  printf '%s' "$body"
+  code="${raw##*$'\n'}"
+  [ "$raw" != "$code" ] || return 1
+  body="${raw%$'\n'*}"
+  [ "$code" != "404" ] || return 3
+  case "$code" in
+    2??) printf '%s' "$body"; return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # Prints "<title> (<agent>)" for each running thread, archived ones included.
 running_threads() {
-  local active archived
-  active="$(fetch_threads "")" || return
-  archived="$(fetch_threads "?archived=1")" || return
+  local fast active archived rc=0
+  fast="$(fetch_api "/api/threads/running" 10)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf '%s' "$fast" | node -e '
+      let buf = "";
+      process.stdin.setEncoding("utf8");
+      process.stdin.on("data", (chunk) => (buf += chunk));
+      process.stdin.on("end", () => {
+        const list = JSON.parse(buf);
+        if (!Array.isArray(list)) process.exit(1);
+        for (const t of list) {
+          if (t.status === undefined || t.status === "running") console.log(`${t.title || t.id} (${t.agent})`);
+        }
+      });
+    '
+    return
+  fi
+  # Only HTTP 404 falls back to the full thread lists (older daemon without /api/threads/running).
+  [ "$rc" -eq 3 ] || return "$rc"
+  rc=0
+  active="$(fetch_api "/api/threads" 30)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ "$rc" -eq 2 ] && return 2
+    return 1
+  fi
+  rc=0
+  archived="$(fetch_api "/api/threads?archived=1" 30)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ "$rc" -eq 2 ] && return 2
+    return 1
+  fi
   # The thread list outgrew the kernel's per-argument limit (~128K), which used to fail exec
   # ("Argument list too long") and read as "no threads running", restarting under active turns.
   # So the lists reach node through stdin, NUL-separated, never through argv.
@@ -85,7 +122,9 @@ running_threads() {
     process.stdin.on("end", () => {
       for (const doc of buf.split("\0")) {
         if (!doc.trim()) continue;
-        for (const t of JSON.parse(doc)) if (t.status === "running") console.log(`${t.title || t.id} (${t.agent})`);
+        const list = JSON.parse(doc);
+        if (!Array.isArray(list)) process.exit(1);
+        for (const t of list) if (t.status === "running") console.log(`${t.title || t.id} (${t.agent})`);
       }
     });
   '

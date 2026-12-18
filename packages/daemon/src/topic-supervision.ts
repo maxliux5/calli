@@ -17,7 +17,6 @@ export {
 };
 import { HttpError } from './errors.js';
 import type { StoredEvent, SupervisorAttribution } from './events.js';
-import { turnAnswer } from './coordination.js';
 import {
   DISPATCH_DEFAULTS_KEY,
   normalizeDispatchPermission,
@@ -190,6 +189,19 @@ const MAX_AGE_MS = 7 * 24 * 3600_000;
 const DEFAULT_USER_COOLDOWN_MS = 120_000;
 const DEFAULT_PUSH_FALLBACK_MS = 60_000;
 const DEFAULT_AUTO_REVIEW_TIMEOUT_MS = 15 * 60_000;
+const THIN_RESULT_CACHE_MAX = 4096;
+
+type LatestLifecycle = { turnId: string; seq: number; type: 'turn.started' | 'turn.done' | 'turn.error'; ts: string };
+type LastTurnInfo = { preview: string | null; parsedReport: ProgressReport | null; thinResult: ThinResult | null };
+
+export interface TopicSupervisionViewBatch {
+  reviewsByTarget: Map<string, ReviewMetadata>;
+  reviewsByReviewer: Map<string, ReviewMetadata>;
+  driftsByTarget: Map<string, DriftMetadata>;
+  driftsByChecker: Map<string, DriftMetadata>;
+  watches: Record<string, TopicWatchRecord>;
+  latestLifecycles: Map<string, LatestLifecycle>;
+}
 /** TC37 and future read-only checkers use these tags; blind review keeps its stricter marker check. */
 const DRIFT_CHECKER_TAG_RE = /(?:漂移检查|防漂移|drift[\s_-]?check|read[\s_-]?only[\s_-]?check|checker)/i;
 
@@ -436,8 +448,10 @@ export class TopicSupervision {
   private readonly driftJournal: DriftJournal;
   /** Synchronous per-target startup lock, held across the awaits before a checker record exists. */
   private readonly driftStarting = new Set<string>();
-  /** Caches parsed results by the last lifecycle event so frequent thread-list reads do not reparse. */
-  private readonly thinResultCache = new Map<string, { seq: number; result: ThinResult }>();
+  /** Caches parsed results (including null) by the last lifecycle seq so repeated thread-list reads skip DB scans. */
+  private readonly thinResultCache = new Map<string, { seq: number; result: ThinResult | null }>();
+  /** Caches settled turn preview/report/thinResult by lifecycle seq for `/related` enrichment. */
+  private readonly lastTurnInfoCache = new Map<string, { seq: number; info: LastTurnInfo }>();
   private unsubscribe: (() => void) | null = null;
   private closed = false;
 
@@ -775,7 +789,12 @@ export class TopicSupervision {
 
   view(threadId: string): TopicWatchView | null {
     if (isPureWorkerBranch(this.store.getThread(threadId))) return null;
-    const w = this.watches()[threadId];
+    return this.viewFromWatches(threadId, this.watches());
+  }
+
+  /** Renders a supervision watch view from a preloaded watch map (caller already excluded pure workers). */
+  viewFromWatches(threadId: string, watches: Record<string, TopicWatchRecord>): TopicWatchView | null {
+    const w = watches[threadId];
     if (!w) return null;
     return {
       active: !w.exhausted,
@@ -786,6 +805,42 @@ export class TopicSupervision {
       attempts: w.attempts,
       maxAttempts: w.maxAttempts,
       ...(w.exhausted ? { exhausted: true } : {}),
+    };
+  }
+
+  /** Preloads supervision, review, drift and child lifecycle metadata once for a batch of thread views. */
+  viewBatch(childForkIds: string[]): TopicSupervisionViewBatch {
+    const reviews = this.reviewJournal.list();
+    const reviewsByTarget = new Map<string, ReviewMetadata>();
+    const reviewsByReviewer = new Map<string, ReviewMetadata>();
+    for (const review of reviews) {
+      reviewsByTarget.set(review.targetId, review);
+      for (const reviewerId of review.reviewerThreadIds) {
+        const prev = reviewsByReviewer.get(reviewerId);
+        if (!prev || review.updatedAt.localeCompare(prev.updatedAt) > 0) {
+          reviewsByReviewer.set(reviewerId, review);
+        }
+      }
+    }
+    const drifts = this.driftJournal.list();
+    const driftsByTarget = new Map<string, DriftMetadata>();
+    const driftsByChecker = new Map<string, DriftMetadata>();
+    for (const drift of drifts) {
+      driftsByTarget.set(drift.targetId, drift);
+      for (const checkerId of drift.checkerThreadIds) {
+        const prev = driftsByChecker.get(checkerId);
+        if (!prev || drift.updatedAt.localeCompare(prev.updatedAt) > 0) {
+          driftsByChecker.set(checkerId, drift);
+        }
+      }
+    }
+    return {
+      reviewsByTarget,
+      reviewsByReviewer,
+      driftsByTarget,
+      driftsByChecker,
+      watches: this.watches(),
+      latestLifecycles: childForkIds.length ? this.store.latestLifecycles(childForkIds) : new Map(),
     };
   }
 
@@ -832,41 +887,77 @@ export class TopicSupervision {
     return out;
   }
 
-  private cacheThinResult(threadId: string, seq: number, answer: string): ThinResult | null {
+  private touchCache<V>(cache: Map<string, V>, key: string, value: V): void {
+    cache.delete(key);
+    cache.set(key, value);
+    if (cache.size > THIN_RESULT_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }
+
+  private computeThinResult(answer: string): ThinResult | null {
     if (!answer.trim()) return null;
-    const cached = this.thinResultCache.get(threadId);
-    if (cached?.seq === seq) return cached.result;
     const result = parseThinResult(answer);
     if (!result.summary && result.evidence.length === 0) return null;
-    this.thinResultCache.set(threadId, { seq, result });
-    if (this.thinResultCache.size > 300) {
-      const oldest = this.thinResultCache.keys().next().value;
-      if (oldest) this.thinResultCache.delete(oldest);
-    }
     return result;
   }
 
   /** Latest completed turn's thin result for a thread view; running turns keep the previous state hidden. */
-  thinResultFor(threadId: string): ThinResult | null {
-    const last = this.store.recentLifecycle(threadId, 1)[0];
+  thinResultFor(threadId: string, latest?: LatestLifecycle | null): ThinResult | null {
+    const last = latest !== undefined ? latest : this.store.latestLifecycle(threadId);
     if (!last?.turnId || last.type === 'turn.started') return null;
-    const answer = turnAnswer(this.store.voiceAnswerEvents(threadId, last.turnId), last.turnId).trim();
-    return this.cacheThinResult(threadId, last.seq, answer);
+    const cached = this.thinResultCache.get(threadId);
+    if (cached && cached.seq === last.seq) {
+      this.touchCache(this.thinResultCache, threadId, cached);
+      return cached.result;
+    }
+    const answer = this.store.finalTurnAnswer(threadId, last.turnId);
+    const result = this.computeThinResult(answer);
+    this.touchCache(this.thinResultCache, threadId, { seq: last.seq, result });
+    return result;
   }
 
-  private lastTurnInfo(threadId: string): { preview: string | null; parsedReport: ProgressReport | null; thinResult: ThinResult | null } {
-    const last = this.store.recentLifecycle(threadId, 1)[0];
+  private lastTurnInfo(threadId: string, latest?: LatestLifecycle | null): LastTurnInfo {
+    const last = latest !== undefined ? latest : this.store.latestLifecycle(threadId);
     if (!last?.turnId) return { preview: null, parsedReport: null, thinResult: null };
-    const answer = turnAnswer(this.store.voiceAnswerEvents(threadId, last.turnId), last.turnId).trim();
-    if (!answer) return { preview: null, parsedReport: null, thinResult: null };
+    const settled = last.type !== 'turn.started';
+    if (settled) {
+      const cached = this.lastTurnInfoCache.get(threadId);
+      if (cached && cached.seq === last.seq) {
+        this.touchCache(this.lastTurnInfoCache, threadId, cached);
+        return cached.info;
+      }
+    }
+    const answer = this.store.finalTurnAnswer(threadId, last.turnId);
+    if (!answer) {
+      const empty: LastTurnInfo = { preview: null, parsedReport: null, thinResult: null };
+      if (settled) {
+        this.touchCache(this.thinResultCache, threadId, { seq: last.seq, result: null });
+        this.touchCache(this.lastTurnInfoCache, threadId, { seq: last.seq, info: empty });
+      }
+      return empty;
+    }
     const parsed = parseProgress(answer);
-    const thinResult = last.type === 'turn.started' ? null : this.cacheThinResult(threadId, last.seq, answer);
+    let thinResult: ThinResult | null = null;
+    if (settled) {
+      const cachedThin = this.thinResultCache.get(threadId);
+      if (cachedThin && cachedThin.seq === last.seq) {
+        this.touchCache(this.thinResultCache, threadId, cachedThin);
+        thinResult = cachedThin.result;
+      } else {
+        thinResult = this.computeThinResult(answer);
+        this.touchCache(this.thinResultCache, threadId, { seq: last.seq, result: thinResult });
+      }
+    }
     const previewText = thinResult?.summary || answer;
-    return {
+    const info: LastTurnInfo = {
       preview: clip(previewText.replace(/\s+/g, ' '), 240),
       parsedReport: parsed ? { ...parsed, at: last.ts } : null,
       thinResult,
     };
+    if (settled) this.touchCache(this.lastTurnInfoCache, threadId, { seq: last.seq, info });
+    return info;
   }
 
   /** Enriches `calli related` output with live progress, pending prompts, and supervision capability. */
@@ -894,9 +985,12 @@ export class TopicSupervision {
     for (const drift of drifts) {
       for (const checkerId of drift.checkerThreadIds) driftsByChecker.set(checkerId, drift);
     }
+    const localIds = listing.threads.filter((item) => !item.remote && !item.archived).map((item) => item.id);
+    const recordsById = localIds.length ? this.store.getThreadsByIds(localIds) : new Map<string, ThreadRecord>();
+    const latestById = localIds.length ? this.store.latestLifecycles(localIds) : new Map<string, LatestLifecycle>();
     const threads: EnrichedRelatedThreadItem[] = listing.threads.map((item) => {
       const local = !item.remote && !item.archived;
-      const record = local ? this.store.getThread(item.id) : null;
+      const record = local ? (recordsById.get(item.id) ?? null) : null;
       const supervised = Boolean(record?.supervised);
       // Single-level supervision: topic roots and manual handoff/fork sessions can supervise child branches; pure workers stay read-only.
       const canSupervise = Boolean(
@@ -917,7 +1011,7 @@ export class TopicSupervision {
             ? 'question'
             : null;
       const failure = local && record && record.status === 'error' ? this.store.lastTurnFailure(item.id) : null;
-      const turnInfo = local && record ? this.lastTurnInfo(item.id) : { preview: null, parsedReport: null, thinResult: null };
+      const turnInfo = local && record ? this.lastTurnInfo(item.id, latestById.get(item.id) ?? null) : { preview: null, parsedReport: null, thinResult: null };
       const review = reviewsByTarget.get(item.id) ?? null;
       const reviewerOf = reviewsByReviewer.get(item.id) ?? null;
       const drift = driftsByTarget.get(item.id) ?? null;
@@ -1064,11 +1158,9 @@ export class TopicSupervision {
   }
 
   private latestFinishedAnswer(threadId: string): { answer: string } | null {
-    const last = this.store.recentLifecycle(threadId, 1)[0];
-    if (!last?.turnId) return null;
-    const turnEvents = this.store.listTurnEvents(threadId, last.turnId);
-    if (!turnEvents.some((event) => event.type === 'turn.done')) return null;
-    return { answer: turnAnswer(this.store.voiceAnswerEvents(threadId, last.turnId), last.turnId).trim() };
+    const last = this.store.latestLifecycle(threadId);
+    if (!last?.turnId || last.type !== 'turn.done') return null;
+    return { answer: this.store.finalTurnAnswer(threadId, last.turnId) };
   }
 
   private announceReview(record: ReviewMetadata): void {
@@ -1157,7 +1249,7 @@ export class TopicSupervision {
       this.failReview(record, event.data.message, event.data.code);
       return;
     }
-    const answer = turnAnswer(this.store.voiceAnswerEvents(event.threadId, event.turnId), event.turnId).trim();
+    const answer = this.store.finalTurnAnswer(event.threadId, event.turnId);
     this.settleReview(record, { answer });
   }
 
@@ -1214,7 +1306,7 @@ export class TopicSupervision {
       this.finishDrift(record, null, `检查异常中断：${clip(String(event.data.message ?? event.data.code ?? '未收到裁决'), 400)}`);
       return;
     }
-    const answer = turnAnswer(this.store.voiceAnswerEvents(event.threadId, event.turnId), event.turnId).trim();
+    const answer = this.store.finalTurnAnswer(event.threadId, event.turnId);
     this.settleDrift(record, { answer });
   }
 
@@ -3050,7 +3142,7 @@ export class TopicSupervision {
     const settledSummary = !watchActive && counts.working === 0 && (counts.total > 0 || acceptedInTurn);
     if (!needsUser && !settledSummary) return;
 
-    const reply = turnAnswer(this.store.voiceAnswerEvents(owner.id, event.turnId), event.turnId).trim();
+    const reply = this.store.finalTurnAnswer(owner.id, event.turnId);
     const summary = reply
       ? clip(reply.replace(/\s+/g, ' '), 360)
       : (needsUser ? '受督办子分支需要你拍板，请回主对话处理' : '受督办子分支已完成核验汇总，请查看');

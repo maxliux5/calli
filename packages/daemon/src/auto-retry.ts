@@ -68,9 +68,15 @@ export class AutoRetry {
     return retryDelayMs(readResilienceSettings(this.store).baseDelaySeconds, attempts);
   }
 
-  view(id: string): RetryView | null {
-    const w = this.watches()[id];
-    return w ? { attempts: w.attempts, max: this.maxAttempts(), nextAt: w.nextAt } : null;
+  /** Preloads retry watches (and retry cap only when non-empty) once for a batch of thread views. */
+  viewSnapshot(): { watches: Record<string, RetryWatch>; max: number | null } {
+    const watches = this.watches();
+    return { watches, max: Object.keys(watches).length ? this.maxAttempts() : null };
+  }
+
+  view(id: string, snap?: { watches: Record<string, RetryWatch>; max: number | null }): RetryView | null {
+    const w = (snap ? snap.watches : this.watches())[id];
+    return w ? { attempts: w.attempts, max: snap?.max ?? this.maxAttempts(), nextAt: w.nextAt } : null;
   }
 
   private bump(id: string): number {

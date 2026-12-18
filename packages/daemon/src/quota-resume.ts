@@ -77,8 +77,13 @@ export class QuotaResume {
   private watches(): Record<string, ResumeWatch> { return this.store.hubSetting(RESUMES_KEY, {}); }
   private save(watches: Record<string, ResumeWatch>): void { this.store.saveHubSetting(RESUMES_KEY, watches); }
 
-  view(id: string): ResumeView | null {
-    const w = this.watches()[id];
+  /** Preloads quota-resume watches once for a batch of thread views. */
+  viewSnapshot(): Record<string, ResumeWatch> {
+    return this.watches();
+  }
+
+  view(id: string, watches?: Record<string, ResumeWatch>): ResumeView | null {
+    const w = (watches ?? this.watches())[id];
     if (!w) return null;
     return { origin: w.origin, resetsAt: w.resetsAt, nextCheckAt: w.nextCheckAt, ...(w.lastError ? { lastError: w.lastError } : {}) };
   }

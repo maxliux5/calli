@@ -1139,6 +1139,11 @@ export function createHttpServer(deps: HttpDeps): Server {
       return;
     }
 
+    // GET /api/threads/running: lightweight active-turn list for restart and health probes.
+    if (path === '/api/threads/running' && method === 'GET') {
+      return sendJson(res, 200, manager.listRunningThreads());
+    }
+
     // GET /api/threads, POST /api/threads
     if (path === '/api/threads') {
       if (method === 'GET') {

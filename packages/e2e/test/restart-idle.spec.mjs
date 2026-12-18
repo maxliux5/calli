@@ -133,3 +133,28 @@ test('a service pointing at another checkout stops before restarting', async (t)
   assert.ok(result.stderr.includes(`The service runs ${join(tmpdir(), 'calli-restart-elsewhere')}, not ${repo}. Restart it from there.`), result.stderr);
   assert.equal(f.read('systemctl.log'), '');
 });
+
+test('uses lightweight /api/threads/running endpoint without polling full /api/threads lists', async (t) => {
+  const f = await fixture(t, { threadsScript: seq(RUNNING, IDLE) });
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Waiting for 1 running thread/);
+  const requests = f.read('requests.log').trim().split('\n').filter(Boolean);
+  assert.ok(requests.includes('/api/threads/running'), `expected /api/threads/running in ${requests.join(', ')}`);
+  assert.equal(requests.some((u) => u === '/api/threads' || u.startsWith('/api/threads?')), false, `unexpected full thread list fetch: ${requests.join(', ')}`);
+});
+
+test('falls back to /api/threads and /api/threads?archived=1 only on HTTP 404 from an older daemon', async (t) => {
+  const archivedRunning = JSON.stringify([{ id: 't-arch', title: 'archived job', agent: 'claude', status: 'running' }]);
+  const f = await fixture(t, { threadsScript: IDLE });
+  writeFileSync(join(f.state, 'legacy-404'), '');
+  writeFileSync(join(f.state, 'threads-archived.json'), seq(archivedRunning, '[]'));
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /archived job \(claude\)/);
+  assert.match(f.read('systemctl.log'), /restart .*calli/);
+  const requests = f.read('requests.log').trim().split('\n').filter(Boolean);
+  assert.ok(requests.includes('/api/threads/running'));
+  assert.ok(requests.includes('/api/threads'));
+  assert.ok(requests.includes('/api/threads?archived=1'));
+});

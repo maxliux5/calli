@@ -56,7 +56,7 @@ import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
 import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type SupervisorAttribution, type TurnChannel, type TurnOrigin, normalizeTurnOrigin } from './events.js';
 import { classifyTurnError, ModelRecoveryStore, normalizeAttachedContext, sameConfig, type AttachedContextItem, type FailureDiagnosis, type LastGoodConfig } from './model-recovery.js';
-import { TopicSupervision, type TopicWatchView } from './topic-supervision.js';
+import { TopicSupervision, type TopicSupervisionViewBatch, type TopicWatchView } from './topic-supervision.js';
 import { AutoRecommendEngine } from './auto-recommend.js';
 import type { ReviewMetadata, ReviewStatus } from './topic-review.js';
 import type { DriftMetadata, ThinResult } from './thin-result.js';
@@ -2020,7 +2020,22 @@ export class ThreadManager {
   }
 
   listThreads(opts: { archived?: boolean } = {}): ThreadView[] {
-    return this.store.listThreads(opts).map((t) => this.view(t));
+    const threads = this.store.listThreads(opts);
+    if (!threads.length) return [];
+    const batch = this.createViewBatch(threads);
+    return threads.map((t) => this.view(t, batch));
+  }
+
+  /** Lightweight running-thread summary across active and archived threads, merging in-memory turn starts. */
+  listRunningThreads(): Array<{ id: string; title: string; agent: string }> {
+    const out = new Map<string, { id: string; title: string; agent: string }>();
+    for (const row of this.store.listRunningThreads()) out.set(row.id, row);
+    for (const id of [...this.running.keys(), ...this.startingTurns.keys()]) {
+      if (out.has(id)) continue;
+      const thread = this.store.getThread(id);
+      out.set(id, { id, title: thread?.title ?? id, agent: thread?.agent ?? '' });
+    }
+    return [...out.values()];
   }
 
   generalSettings(): GeneralSettings {
@@ -2212,22 +2227,74 @@ export class ThreadManager {
     return this.view(this.getThread(id));
   }
 
-  private view(thread: ThreadRecord): ThreadView {
+  private createViewBatch(threads: ThreadRecord[]) {
+    const childForkIds: string[] = [];
+    for (const t of threads) {
+      if (t.forkGroup && t.forkGroup !== t.id) childForkIds.push(t.id);
+    }
+    const approvalThreadIds = new Set<string>();
+    for (const p of this.approvals.values()) approvalThreadIds.add(p.threadId);
+    const pathCache = new Map<string, { real: string; resolved: string; gone: boolean }>();
+    const resolvePath = (path: string) => {
+      const hit = pathCache.get(path);
+      if (hit) return hit;
+      let entry: { real: string; resolved: string; gone: boolean };
+      try {
+        const real = realpathSync(path);
+        entry = { real, resolved: real, gone: false };
+      } catch {
+        entry = { real: path, resolved: resolve(path), gone: true };
+      }
+      pathCache.set(path, entry);
+      return entry;
+    };
+    const scratchRootReal = this.dirs.scratchRoot ? resolvePath(this.dirs.scratchRoot).resolved : null;
+    const scratchRootPrefix = scratchRootReal ? (scratchRootReal.endsWith(sep) ? scratchRootReal : scratchRootReal + sep) : null;
+    let cachedHabits: string | null = null;
+    return {
+      approvalThreadIds,
+      resolvePath,
+      scratchRootReal,
+      scratchRootPrefix,
+      habits: () => (cachedHabits ??= habitsPath()),
+      autoHandover: this.autoHandover.viewSnapshot(),
+      quotaResume: this.quotaResume.viewSnapshot(),
+      autoRetry: this.autoRetry.viewSnapshot(),
+      autoAdvance: this.autoAdvance.viewSnapshot(),
+      supervision: this.topicSupervision.viewBatch(childForkIds) as TopicSupervisionViewBatch,
+    };
+  }
+
+  private view(thread: ThreadRecord, batch?: ReturnType<ThreadManager['createViewBatch']>): ThreadView {
     const adapter = this.adapters.get(thread.agent);
     const resumeCommand =
       adapter && thread.agentSessionId
         ? `cd ${shellQuote(thread.cwd)} && ${adapter.resumeCommand(thread.agentSessionId)}`
         : null;
     let cwdReal = thread.cwd;
+    let cwdResolved = thread.cwd;
     let cwdGone = false;
-    try {
-      cwdReal = realpathSync(thread.cwd);
-    } catch {
-      // The directory is gone; the stored spelling is the best there is.
-      cwdGone = true;
+    if (batch) {
+      const resolvedCwd = batch.resolvePath(thread.cwd);
+      cwdReal = resolvedCwd.real;
+      cwdResolved = resolvedCwd.resolved;
+      cwdGone = resolvedCwd.gone;
+    } else {
+      try {
+        cwdReal = realpathSync(thread.cwd);
+        cwdResolved = cwdReal;
+      } catch {
+        // The directory is gone; the stored spelling is the best there is.
+        cwdGone = true;
+        cwdResolved = resolve(thread.cwd);
+      }
     }
     let waitingReason: ThreadView['waitingReason'] = this.inputs.waitingReason(thread.id);
-    for (const p of this.approvals.values()) if (p.threadId === thread.id) { waitingReason = 'approval'; break; }
+    if (batch) {
+      if (batch.approvalThreadIds.has(thread.id)) waitingReason = 'approval';
+    } else {
+      for (const p of this.approvals.values()) if (p.threadId === thread.id) { waitingReason = 'approval'; break; }
+    }
     const waiting = waitingReason !== null;
     const queued = (this.queues.get(thread.id) ?? []).map((q) => {
       // Only a mention with words of its own is named in the message the person will see; one left
@@ -2248,15 +2315,23 @@ export class ThreadManager {
     if (thread.worktree) {
       let ofReal = thread.worktree.of;
       projectGone = false;
-      try {
-        ofReal = realpathSync(thread.worktree.of);
-      } catch {
-        // As above.
-        projectGone = true;
+      if (batch) {
+        const resolvedOf = batch.resolvePath(thread.worktree.of);
+        ofReal = resolvedOf.real;
+        projectGone = resolvedOf.gone;
+      } else {
+        try {
+          ofReal = realpathSync(thread.worktree.of);
+        } catch {
+          // As above.
+          projectGone = true;
+        }
       }
       worktree = { ...thread.worktree, ofReal };
     }
-    const scratch = this.dirs.scratchRoot !== null && isWithinWorkdirs(thread.cwd, [this.dirs.scratchRoot]);
+    const scratch = batch
+      ? (batch.scratchRootReal !== null && (cwdResolved === batch.scratchRootReal || cwdResolved.startsWith(batch.scratchRootPrefix!)))
+      : (this.dirs.scratchRoot !== null && isWithinWorkdirs(thread.cwd, [this.dirs.scratchRoot]));
     const runningSince = this.running.get(thread.id)?.since ?? null;
     const modelQueueState = this.modelQueues.get(thread.id);
     const modelQueue = modelQueueState ? {
@@ -2278,14 +2353,47 @@ export class ThreadManager {
       canRestoreLastGood: this.recovery.canRestore(thread),
     } : null;
     const isPureWorker = Boolean(thread.forkGroup && thread.forkGroup !== thread.id && (thread.supervised || thread.forkKind === 'ask'));
-    const review = this.topicSupervision.reviewFor(thread.id);
-    const reviewerOf = this.topicSupervision.reviewForReviewer(thread.id);
-    const drift = this.topicSupervision.driftFor(thread.id);
-    const driftCheckerOf = this.topicSupervision.driftForChecker(thread.id);
+    const review = batch ? (batch.supervision.reviewsByTarget.get(thread.id) ?? null) : this.topicSupervision.reviewFor(thread.id);
+    const reviewerOf = batch ? (batch.supervision.reviewsByReviewer.get(thread.id) ?? null) : this.topicSupervision.reviewForReviewer(thread.id);
+    const drift = batch ? (batch.supervision.driftsByTarget.get(thread.id) ?? null) : this.topicSupervision.driftFor(thread.id);
+    const driftCheckerOf = batch ? (batch.supervision.driftsByChecker.get(thread.id) ?? null) : this.topicSupervision.driftForChecker(thread.id);
     const thinResult = thread.forkGroup && thread.forkGroup !== thread.id
-      ? this.topicSupervision.thinResultFor(thread.id)
+      ? this.topicSupervision.thinResultFor(thread.id, batch ? (batch.supervision.latestLifecycles.get(thread.id) ?? null) : undefined)
       : null;
-    return { ...thread, failure, lastGood, ...(restoredFailureAt ? { restoredFailureAt } : {}), failureDiagnosis, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: isPureWorker ? null : this.topicSupervision.view(thread.id), review, reviewStatus: review?.status ?? reviewerOf?.status ?? null, reviewTargetId: reviewerOf?.targetId ?? null, drift, driftTargetId: driftCheckerOf?.targetId ?? null, thinResult, worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
+    const supervision = isPureWorker
+      ? null
+      : (batch ? this.topicSupervision.viewFromWatches(thread.id, batch.supervision.watches) : this.topicSupervision.view(thread.id));
+    return {
+      ...thread,
+      failure,
+      lastGood,
+      ...(restoredFailureAt ? { restoredFailureAt } : {}),
+      failureDiagnosis,
+      writing: thread.writing ? { ...thread.writing, habits: batch ? batch.habits() : habitsPath() } : null,
+      autoHandover: { ...this.autoHandover.view(thread.id, batch?.autoHandover), resume: this.quotaResume.view(thread.id, batch?.quotaResume) },
+      autoRetry: this.autoRetry.view(thread.id, batch?.autoRetry),
+      advance: this.autoAdvance.view(thread.id, batch?.autoAdvance),
+      followUp: this.autoAdvance.state(thread.id, batch?.autoAdvance),
+      supervision,
+      review,
+      reviewStatus: review?.status ?? reviewerOf?.status ?? null,
+      reviewTargetId: reviewerOf?.targetId ?? null,
+      drift,
+      driftTargetId: driftCheckerOf?.targetId ?? null,
+      thinResult,
+      worktree,
+      resumeCommand,
+      cwdReal,
+      waiting,
+      waitingReason,
+      queued,
+      modelQueue,
+      terminalActivity,
+      scratch,
+      projectGone,
+      runningSince,
+      coordination: this.coordination?.metadata(thread.id),
+    };
   }
 
   /**
@@ -2600,16 +2708,38 @@ export class ThreadManager {
 
   /** Todos with their linked threads as full views, so chips can show agent, title and state. */
   listTodos(): Array<TodoRecord & { urgency: TodoUrgency; proposals: TodoProposal[]; threads: ThreadView[] }> {
-    return this.store.listTodos().map((todo) => ({
-      ...todo,
-      urgency: urgencyOf(todo),
-      proposals: this.store.todoProposals(todo.id).filter(p => p.state === 'open'),
-      threads: this.store
-        .todoThreadIds(todo.id)
-        .map((id) => this.store.getThread(id))
-        .filter((t): t is ThreadRecord => t !== null)
-        .map((t) => this.view(t)),
-    }));
+    const todos = this.store.listTodos();
+    if (!todos.length) return [];
+    const proposalsByTodo = this.store.allOpenTodoProposals();
+    const threadIdsByTodo = this.store.allTodoThreadIds();
+    const allThreadIds: string[] = [];
+    for (const todo of todos) {
+      const ids = threadIdsByTodo.get(todo.id);
+      if (ids) allThreadIds.push(...ids);
+    }
+    const threadRecords = allThreadIds.length ? this.store.getThreadsByIds(allThreadIds) : new Map<string, ThreadRecord>();
+    const batch = threadRecords.size ? this.createViewBatch([...threadRecords.values()]) : undefined;
+    const viewsById = new Map<string, ThreadView>();
+    return todos.map((todo) => {
+      const ids = threadIdsByTodo.get(todo.id) ?? [];
+      const threads: ThreadView[] = [];
+      for (const id of ids) {
+        let view = viewsById.get(id);
+        if (!view) {
+          const record = threadRecords.get(id);
+          if (!record) continue;
+          view = this.view(record, batch);
+          viewsById.set(id, view);
+        }
+        threads.push(view);
+      }
+      return {
+        ...todo,
+        urgency: urgencyOf(todo),
+        proposals: proposalsByTodo.get(todo.id) ?? [],
+        threads,
+      };
+    });
   }
 
   createTodo(text: unknown, parentId?: unknown, fields: Record<string, unknown> = {}): TodoRecord {

@@ -16,7 +16,18 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const state = process.env.CALLI_FAKE_STATE ?? here;
-const url = process.argv.at(-1);
+const args = process.argv.slice(2);
+const url = args.at(-1);
+let writeOut = null;
+let failOnHttpError = false;
+for (let i = 0; i < args.length - 1; i++) {
+  const arg = args[i];
+  if (arg === '-w' && i + 1 < args.length - 1) {
+    writeOut = args[++i];
+  } else if (arg.startsWith('-') && !arg.startsWith('--') && arg.includes('f')) {
+    failOnHttpError = true;
+  }
+}
 const mode = readFileSync(join(state, 'mode'), 'utf8').trim();
 
 if (mode === 'down' || mode === 'downonce') {
@@ -38,18 +49,26 @@ socket.on('error', (error) => {
   process.exit(56);
 });
 if (drop) socket.on('connect', () => socket.destroy()); // hang up right away
-socket.on('connect', () => socket.end(`GET ${pathname}${search} HTTP/1.1\r\nHost: fake\r\n\r\n`));
-let body = '';
+socket.on('connect', () => socket.end(`GET ${pathname}${search} HTTP/1.1\r\nHost: fake\r\nConnection: close\r\n\r\n`));
+let raw = '';
 socket.on('data', (chunk) => {
-  body += chunk.toString('utf8');
-  const split = body.indexOf('\r\n\r\n');
-  if (split !== -1) {
-    socket.destroy();
-    process.stdout.write(body.slice(split + 4));
-    process.exit(0);
-  }
+  raw += chunk.toString('utf8');
 });
-socket.on('close', () => process.exit(body ? 0 : 56));
+socket.on('end', () => {
+  const split = raw.indexOf('\r\n\r\n');
+  if (split === -1) process.exit(56);
+  const head = raw.slice(0, split);
+  const statusMatch = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(head);
+  const status = statusMatch ? Number(statusMatch[1]) : 500;
+  const body = raw.slice(split + 4);
+  if (failOnHttpError && status >= 400) process.exit(22);
+  process.stdout.write(body);
+  if (writeOut !== null) process.stdout.write(writeOut.replaceAll('%{http_code}', String(status)));
+  process.exit(0);
+});
+socket.on('close', () => {
+  if (!raw) process.exit(56);
+});
 
 function exists(path) {
   try {
