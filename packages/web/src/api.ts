@@ -6,6 +6,8 @@ import type { AutoRecommendSettings, AutoRecommendView } from '../../daemon/src/
 import type { CommandThreadRule } from '../../daemon/src/lark/command-threads';
 export type { CommandThreadRule, CommandThreadMode } from '../../daemon/src/lark/command-threads';
 export type { AutoRecommendSettings, AutoRecommendView, AutoRecommendMode, AutoRecommendDelay } from '../../daemon/src/auto-recommend';
+import type { ConfirmedReplySettings, ConfirmedReplyAudit, ConfirmedReplyHost } from '../../daemon/src/lark/confirmed-reply';
+export type { ConfirmedReplySettings, ConfirmedReplyAudit, ConfirmedReplyHost, ConfirmedReplyStatus } from '../../daemon/src/lark/confirmed-reply';
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
@@ -846,6 +848,10 @@ export interface PushConnectionStatus {
 }
 export interface FeishuSettings { enabled: boolean; agent: string; cwd: string; owner: string; echoWeb: boolean }
 export type ChatSettings = Awaited<ReturnType<Api['feishuSettings']>>;
+export interface ConfirmedReplyView extends ConfirmedReplySettings {
+  hosts: ConfirmedReplyHost[];
+  records: ConfirmedReplyAudit[];
+}
 export type FeishuRealtime = 'off' | 'connecting' | 'live' | 'console-off' | 'busy-elsewhere' | 'unavailable' | 'error';
 export interface FeishuRecord { key: string; at: string; direction: 'in' | 'out'; threadId: string | null; title: string; result: 'received' | 'sent' | 'failed' | 'dropped'; reason: string | null }
 export interface FeishuSetup { state: 'idle' | 'waiting' | 'done' | 'failed'; /** What the pairing is for: creating the bot, or confirming the owner's identity. */ kind: 'create' | 'login' | null; url: string | null; reason: string | null }
@@ -1729,6 +1735,11 @@ export class Api {
   startChatLogin(): Promise<ChatStatus> { return this.startFeishuLogin(); }
   cancelChatSetup(): Promise<ChatStatus> { return this.cancelFeishuSetup(); }
   testChat(): Promise<FeishuRecord> { return this.testFeishu(); }
+  confirmedReply(): Promise<ConfirmedReplyView> { return this.request('GET', '/api/push/confirmed-reply'); }
+  saveConfirmedReply(value: ConfirmedReplySettings): Promise<ConfirmedReplySettings> { return this.request('PUT', '/api/push/confirmed-reply', value); }
+  cancelConfirmedReply(draftId: string): Promise<{ draftId: string; status: string }> {
+    return this.request('POST', `/api/push/confirmed-reply/${encodeURIComponent(draftId)}/cancel`);
+  }
   /** Starts creating the dedicated bot; the status that returns carries the authorization URL to open in Feishu. */
   startFeishuSetup(): Promise<FeishuStatus> { return this.request('POST', '/api/feishu/setup', {}); }
   /** Starts the owner's device-flow sign-in; the scan lands, the daemon fills the owner with that open_id. */

@@ -1,0 +1,35 @@
+.confirmed-reply { padding: 2px 0 8px; border-bottom: 1px solid var(--border); }
+.confirmed-reply-head { border-bottom: 0; }
+.confirmed-reply-security { display: flex; flex-direction: column; gap: 3px; margin: 0 0 10px; padding: 10px 12px; color: var(--muted); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 12px; line-height: 1.6; }
+.confirmed-reply-security strong { color: var(--danger); font-size: 12px; font-weight: 600; }
+.confirmed-reply-body { padding-bottom: 4px; }
+.confirmed-reply-body .personal-setting-line { gap: 16px; }
+.confirmed-reply-executor { flex: none; }
+.confirmed-reply-field > input { flex: 0 1 52%; }
+.confirmed-reply .confirmed-reply-field > .confirmed-reply-host-input { display: flex; flex: 0 1 52%; align-items: center; gap: 4px; min-width: 0; }
+.confirmed-reply-host-input input { flex: 1; width: 100%; min-width: 0; }
+.confirmed-reply-host-input .context-btn { flex: none; padding-inline: 10px; }
+.confirmed-reply-numbers { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 10px 0 14px; }
+.confirmed-reply-numbers label { display: grid; grid-template-columns: minmax(0, 1fr) 7em; align-items: center; gap: 4px 10px; min-width: 0; font-size: 13px; }
+.confirmed-reply-numbers input { width: 100%; min-width: 0; padding: 8px 12px; font: inherit; color: var(--text); background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: var(--radius-pill); }
+.confirmed-reply-numbers small { grid-column: 1 / -1; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.confirmed-reply-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-height: 34px; }
+.confirmed-reply-actions > .text-btn { display: flex; align-items: center; gap: 4px; margin-right: auto; color: var(--muted); font-size: 12px; }
+.confirmed-reply-actions > [role='status'] { color: var(--muted); font-size: 12px; }
+.confirmed-reply-records { max-height: 240px; overflow-y: auto; margin: 8px 0 12px; color: var(--muted); font-size: 12px; }
+.confirmed-reply-records > p { margin: 8px 0; }
+.confirmed-reply-records > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 9px 0; border-top: 1px solid var(--border); }
+.confirmed-reply-records time { color: var(--faint); }
+.confirmed-reply-target { max-width: 18em; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
+.confirmed-reply-status-sent, .confirmed-reply-status-cancelled { color: var(--muted); }
+.confirmed-reply-status-failed, .confirmed-reply-status-uncertain { color: var(--danger); }
+.confirmed-reply-records code { font-size: 11px; }
+.confirmed-reply-records .ghost { margin-left: auto; font-size: 12px; }
+@media (max-width: 640px) {
+  .confirmed-reply-body .personal-setting-line { flex-wrap: wrap; gap: 8px; }
+  .confirmed-reply-field > input,
+  .confirmed-reply .confirmed-reply-field > .confirmed-reply-host-input { flex: 1 1 100%; width: 100%; max-width: none; }
+  .confirmed-reply-numbers { grid-template-columns: 1fr; gap: 10px; }
+  .confirmed-reply-actions { flex-wrap: wrap; }
+  .confirmed-reply-target { max-width: 100%; }
+}

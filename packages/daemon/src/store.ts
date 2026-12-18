@@ -18,6 +18,7 @@ import { ToolJobs } from './tool-jobs.js';
 import { MessageEdits } from './message-edits.js';
 import { ToolHistory } from './tool-history.js';
 import type { MeetingReference, SignalMaterial, SignalMaterialRead } from './channels/lark-material.js';
+import type { ConfirmedReplyRecord } from './lark/confirmed-reply.js';
 
 /** Storage cap for one tool snapshot's output; see docs/tool-output-storage-design.md. */
 // The hub keeps a preview of a tool's output, not the output: the agent's own session file is the
@@ -676,6 +677,25 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_events_north_star_ts ON events(ts)
         WHERE type IN ('turn.started', 'turn.done', 'turn.error', 'turn.interrupted',
           'approval.request', 'approval.resolved', 'input.request', 'input.resolved', 'supervision.action');
+      CREATE TABLE IF NOT EXISTS lark_confirmed_replies (
+        draft_id TEXT PRIMARY KEY,
+        app_id TEXT NOT NULL,
+        card_message_id TEXT NOT NULL DEFAULT '',
+        thread_id TEXT NOT NULL,
+        source_chat_id TEXT NOT NULL,
+        source_chat_name TEXT,
+        reply_to_message_id TEXT NOT NULL,
+        source_thread_id TEXT,
+        draft_text TEXT NOT NULL,
+        text_hash TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'sending', 'sent', 'uncertain', 'failed', 'cancelled')),
+        sent_message_id TEXT,
+        error_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_confirmed_replies_app_created ON lark_confirmed_replies(app_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_confirmed_replies_thread ON lark_confirmed_replies(thread_id);
       DROP INDEX IF EXISTS idx_events_tool_ids;
     `);
     // Migration: add pinned column if it doesn't exist
@@ -1443,6 +1463,20 @@ export class Store {
     this.db.prepare('DELETE FROM feishu_pending WHERE thread_id = ?').run(id);
     this.db.prepare('DELETE FROM feishu_topics WHERE thread_id = ?').run(id);
     this.deleteLarkCommandSessions(id);
+    // Never discard an uncertain send tombstone: it is the permanent guard against a blind retry.
+    this.db.prepare("DELETE FROM lark_confirmed_replies WHERE thread_id = ? AND status IN ('pending', 'failed', 'cancelled')").run(id);
+  }
+
+  /** Compare-and-swap a human click to sending. Terminal and in-flight states can never be claimed. */
+  claimConfirmedReply(draftId: string, appId: string, textHash?: string): ConfirmedReplyRecord | null {
+    const now = new Date().toISOString();
+    const result = this.db.prepare(`UPDATE lark_confirmed_replies
+      SET status = 'sending', updated_at = ?, error_code = NULL
+      WHERE draft_id = ? AND app_id = ? AND status IN ('pending', 'failed')
+        AND (? IS NULL OR text_hash = ?)`).run(now, draftId, appId, textHash ?? null, textHash ?? null);
+    if (Number(result.changes) !== 1) return null;
+    return this.db.prepare('SELECT * FROM lark_confirmed_replies WHERE draft_id = ? AND app_id = ?')
+      .get(draftId, appId) as unknown as ConfirmedReplyRecord;
   }
 
   /** Active threads by default; pass `archived: true` for the archive instead. */

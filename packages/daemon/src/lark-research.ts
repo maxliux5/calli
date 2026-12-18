@@ -21,11 +21,23 @@ import {
   type ResearchRouteCache,
   type ResearchRouteHosts,
 } from './lark-research-router.js';
+import type { ResearchReplySource } from './lark/confirmed-reply.js';
 
 const MAX_CARD_ANSWER_CHARS = 1800;
 const DEFAULT_REMOTE_POLL_MS = 5_000;
 const DEFAULT_REMOTE_TIMEOUT_MS = 30 * 60_000;
 const clip = (text: string, max: number) => [...text.trim()].slice(0, max).join('');
+
+function researchReplySource(context: LarkResearchContext): ResearchReplySource | undefined {
+  const trigger = context.trigger;
+  if (!trigger.chatId) return undefined;
+  return {
+    chatId: trigger.chatId,
+    chatName: trigger.chatName,
+    replyToMessageId: trigger.id,
+    sourceThreadId: trigger.threadId ?? null,
+  };
+}
 
 type Manager = Pick<ThreadManager, 'personal' | 'listAgents' | 'createThread' | 'canSeeImages' | 'checkImages' | 'startTurn' | 'subscribe'>
   & Partial<Pick<ThreadManager, 'lark' | 'workdirsConfig' | 'askOnce' | 'allowedWorkdirs'>>;
@@ -295,7 +307,7 @@ export class LarkResearchCoordinator {
     const answer = clip(turnAnswer(events, turnId, Number.MAX_SAFE_INTEGER), MAX_CARD_ANSWER_CHARS)
       || '调研已完成，打开线程查看结论与依据。';
     try {
-      this.push.sendResearchBrief(`lark-self-trigger:${job.threadId}:${turnId}`, job.context.title, answer, job.threadId);
+      this.push.sendResearchBrief(`lark-self-trigger:${job.threadId}:${turnId}`, job.context.title, answer, job.threadId, null, researchReplySource(job.context));
     } catch { this.noteError('research_push_failed'); }
   }
 
@@ -371,6 +383,7 @@ export class LarkResearchCoordinator {
         answer,
         job.threadId,
         job.hostId,
+        researchReplySource(job.context),
       );
     } catch { this.noteError('research_push_failed'); }
   }

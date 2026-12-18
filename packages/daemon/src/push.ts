@@ -53,6 +53,7 @@ import {
   parseCardAction,
   parseDmMessage,
   parseSlashCommand,
+  type ParsedCardAction,
   type ParsedDmMessage,
   type QuietHours,
 } from './lark/policy.js';
@@ -65,6 +66,16 @@ import {
   type CommandThreadRule,
   type ParsedCommandInvocation,
 } from './lark/command-threads.js';
+import {
+  ConfirmedReplyService,
+  confirmedReplyStatusCard,
+  withConfirmedReplyControls,
+  type ConfirmedReplyExec,
+  type ConfirmedReplyHostRegistry,
+  type ConfirmedReplyRecord,
+  type ConfirmedReplySettings,
+  type ResearchReplySource,
+} from './lark/confirmed-reply.js';
 
 export type PushTransport = 'native' | 'cli';
 export type DonePushMode = 'off' | 'long' | 'always';
@@ -192,11 +203,18 @@ export interface PushServiceOptions {
   wsMinBackoffMs?: number;
   registerPollMs?: number;
   larkConfigPath?: string;
+  /** Test/embedding seam for the explicitly confirmed identity executor. */
+  confirmedReply?: {
+    hosts?: ConfirmedReplyHostRegistry;
+    localExec?: ConfirmedReplyExec;
+    remoteExec?: ConfirmedReplyExec;
+  };
   /** Called when the native event consumer starts/stops so legacy consumers can yield or resume. */
   onConsumerChange?: () => void;
 }
 
 const SETTINGS_KEY = 'push';
+export const LEGACY_OWNER_SETTINGS_KEY = 'feishu';
 const SECRET_KEY = 'push.nativeSecret';
 const META_KEY = 'push.nativeMeta';
 const OPEN_CARDS_KEY = 'push.openCards';
@@ -254,6 +272,8 @@ type QueueItem = {
   settings: PushSettings;
   briefText?: string;
   openCardMeta?: Omit<OpenCardRecord, 'messageId' | 'chatId'>;
+  /** When set, this card carries a separate explicit-owner action for an identity reply. */
+  confirmedDraftId?: string;
   /** When set, this card is a reply to the exact Feishu message that started the turn. */
   replyTo?: ReplyTarget;
 };
@@ -337,6 +357,8 @@ export class PushService {
   private working = false;
   private stopped = false;
   private readonly abort = new AbortController();
+  readonly confirmedReplies: ConfirmedReplyService;
+  private readonly confirmedReplyTasks = new Map<string, Promise<void>>();
 
   private nativeClient: LarkClient | null = null;
   private longConn: LarkLongConn | null = null;
@@ -365,6 +387,7 @@ export class PushService {
   ) {
     this.startedAt = this.now();
     this.secretBox = new SecretBox(store.dataDir);
+    this.confirmedReplies = new ConfirmedReplyService(store, options.confirmedReply);
     this.registrar = new LarkRegistrar({
       fetchImpl: options.fetchImpl,
       accountsHost: options.accountsHost,
@@ -402,6 +425,64 @@ export class PushService {
         ? normalizeCommandThreads(raw.commandThreads)
         : base.commandThreads,
     };
+  }
+
+  attachConfirmedReplyHosts(hosts: ConfirmedReplyHostRegistry): void {
+    this.confirmedReplies.attachHosts(hosts);
+  }
+
+  confirmedReplyView(): ConfirmedReplySettings & {
+    hosts: Array<{ id: string; label: string; status: string }>;
+    records: ReturnType<ConfirmedReplyService['list']>;
+  } {
+    const appId = this.settings().appId;
+    return {
+      ...this.confirmedReplies.settings(),
+      hosts: this.confirmedReplies.hosts().filter(host => host.status === 'online'),
+      records: this.confirmedReplies.list(appId),
+    };
+  }
+
+  putConfirmedReplySettings(input: unknown): ConfirmedReplySettings {
+    return this.confirmedReplies.putSettings(input);
+  }
+
+  cancelConfirmedReply(draftId: string): ConfirmedReplyRecord {
+    const appId = this.settings().appId;
+    const current = this.confirmedReplies.get(draftId, appId);
+    if (!current) throw new HttpError(404, 'confirmed reply not found');
+    if (current.status === 'cancelled') return current;
+    const next = this.confirmedReplies.cancel(draftId, appId);
+    if (!next || next.status !== 'cancelled') throw new HttpError(409, 'this reply can no longer be cancelled');
+    return next;
+  }
+
+  /** Explicit revision interface for a pending/failed research reply. Old card hashes stop working. */
+  async reviseConfirmedReplyDraft(draftId: string, text: unknown): Promise<{ draftId: string; status: string; cardUpdated: boolean }> {
+    const appId = this.settings().appId;
+    if (!this.confirmedReplies.get(draftId, appId)) throw new HttpError(404, 'confirmed reply not found');
+    const updated = this.confirmedReplies.updateText(draftId, appId, text);
+    if (!updated) throw new HttpError(409, 'this reply can no longer be revised');
+    let cardUpdated = false;
+    if (updated.card_message_id && this.isNativeMode()) {
+      const client = this.ensureNativeClient();
+      if (client) {
+        try {
+          await client.updateCard(updated.card_message_id, confirmedReplyStatusCard(updated).json, this.abort.signal);
+          cardUpdated = true;
+        } catch {
+          // The old card's revision hash no longer matches, so its confirm button cannot send stale text.
+        }
+      }
+    }
+    return { draftId, status: updated.status, cardUpdated };
+  }
+
+  /** Wait for in-flight executor/card updates in tests and controlled shutdown paths. */
+  async flushConfirmedReplies(): Promise<void> {
+    while (this.confirmedReplyTasks.size) {
+      await Promise.allSettled([...this.confirmedReplyTasks.values()]);
+    }
   }
 
   private nativeMeta(): NativeMeta {
@@ -1006,7 +1087,7 @@ export class PushService {
   }
 
   /** Sends a rich structured DecisionBrief (up to 2,000 chars) through the normal push pipeline. */
-  sendDecisionBrief(key: string, title: string, body: string, assistantThreadId: string | null, hostId?: string | null): PushRecord | null {
+  sendDecisionBrief(key: string, title: string, body: string, assistantThreadId: string | null, hostId?: string | null, replySource?: ResearchReplySource): PushRecord | null {
     if (this.stopped || !this.settings().enabled) return null;
     const settings = this.settings(), now = this.now();
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
@@ -1019,20 +1100,39 @@ export class PushService {
     }
     const bounded = [...body.trim()].slice(0, 2000).join('');
     const openUrl = threadWebUrl(settings.baseUrl, assistantThreadId, hostId) || deskWebUrl(settings.baseUrl);
-    const card = buildDecisionBriefCard({
+    let card = buildDecisionBriefCard({
       title,
       body: bounded,
       openUrl,
       nowMs: now,
     });
-    this.queue.push({ record, body: card.fallback, card, settings });
+    let confirmedDraftId: string | undefined;
+    if (replySource && settings.appId && settings.recipient && this.isNativeMode(settings)
+      && this.confirmedReplies.settings().enabled) {
+      try {
+        const draft = this.confirmedReplies.create({
+          ...replySource,
+          appId: settings.appId,
+          threadId: assistantThreadId ?? '',
+          text: body,
+        });
+        if (draft) {
+          card = withConfirmedReplyControls(card, draft);
+          confirmedDraftId = draft.draft_id;
+        }
+      } catch {
+        // A confirmation-storage failure must not suppress the read-only research result.
+        confirmedDraftId = undefined;
+      }
+    }
+    this.queue.push({ record, body: card.fallback, card, settings, confirmedDraftId });
     void this.drain();
     return record;
   }
 
   /** A completed Lark-triggered research turn owns its own single result card. */
-  sendResearchBrief(key: string, title: string, body: string, threadId: string, hostId?: string | null): PushRecord | null {
-    const record = this.sendDecisionBrief(key, title, body, threadId, hostId);
+  sendResearchBrief(key: string, title: string, body: string, threadId: string, hostId?: string | null, replySource?: ResearchReplySource): PushRecord | null {
+    const record = this.sendDecisionBrief(key, title, body, threadId, hostId, replySource);
     if (record?.result === 'queued') {
       this.lastThreadPush.set(threadId, this.now());
       this.cancelDoneTimer(threadId);
@@ -1820,6 +1920,87 @@ export class PushService {
     }
   }
 
+  private async handleConfirmedReplyAction(
+    parsed: ParsedCardAction,
+    s: PushSettings,
+    kind: string,
+    draftId: string,
+  ): Promise<CardCallbackResponse> {
+    if (!draftId) return { toast: { type: 'info', content: '确认请求已过期' } };
+    const existing = this.confirmedReplies.get(draftId, s.appId);
+    if (!existing) return { toast: { type: 'info', content: '草稿已过期，请重新发起调研' } };
+    if (existing.card_message_id && parsed.messageId && existing.card_message_id !== parsed.messageId) {
+      return { toast: { type: 'warning', content: '确认卡片与草稿不匹配' } };
+    }
+
+    if (kind === 'cr_cancel') {
+      if (existing.status === 'pending' || existing.status === 'failed') {
+        const cancelled = this.confirmedReplies.cancel(draftId, s.appId);
+        if (cancelled) {
+          return { toast: { type: 'success', content: '已取消回发' }, card: { type: 'raw', data: confirmedReplyStatusCard(cancelled).raw } };
+        }
+      }
+      const current = this.confirmedReplies.get(draftId, s.appId) ?? existing;
+      const already = current.status === 'cancelled';
+      return {
+        toast: { type: already ? 'info' : 'warning', content: already ? '已经取消回发' : '当前状态不能取消' },
+        card: { type: 'raw', data: confirmedReplyStatusCard(current).raw },
+      };
+    }
+
+    if (existing.status !== 'pending' && existing.status !== 'failed') {
+      const content = existing.status === 'sent' ? '已经回复过原群，不会重复发送'
+        : existing.status === 'uncertain' ? '结果不确定，草稿已锁定，请先核查原群'
+          : existing.status === 'cancelled' ? '已取消回发' : '正在处理，请勿重复点击';
+      return { toast: { type: 'info', content }, card: { type: 'raw', data: confirmedReplyStatusCard(existing).raw } };
+    }
+    if (parsed.value.rev && parsed.value.rev !== existing.text_hash) {
+      return {
+        toast: { type: 'warning', content: '正文已更新，请核对新卡片后再确认' },
+        card: { type: 'raw', data: confirmedReplyStatusCard(existing).raw },
+      };
+    }
+
+    // The compare-and-swap happens before any await. Concurrent callbacks therefore have exactly
+    // one winner, even when Feishu retries the same action several times.
+    const claimed = this.confirmedReplies.claim(draftId, s.appId, parsed.value.rev || undefined);
+    if (!claimed) {
+      const current = this.confirmedReplies.get(draftId, s.appId) ?? existing;
+      return {
+        toast: { type: 'info', content: '正文或状态已变化，请核对当前卡片' },
+        card: { type: 'raw', data: confirmedReplyStatusCard(current).raw },
+      };
+    }
+    if (parsed.messageId) this.confirmedReplies.attachCardMessage(draftId, s.appId, parsed.messageId);
+    const cardMessageId = claimed.card_message_id || parsed.messageId;
+    const task = this.runConfirmedReply(claimed, s, cardMessageId);
+    const tracked = task.finally(() => {
+      if (this.confirmedReplyTasks.get(draftId) === tracked) this.confirmedReplyTasks.delete(draftId);
+    });
+    this.confirmedReplyTasks.set(draftId, tracked);
+    return {
+      toast: { type: 'success', content: '已确认，正在以你的身份回发' },
+      card: { type: 'raw', data: confirmedReplyStatusCard(claimed).raw },
+    };
+  }
+
+  private async runConfirmedReply(row: ConfirmedReplyRecord, s: PushSettings, messageId: string): Promise<void> {
+    try {
+      await this.confirmedReplies.execute(row);
+    } catch {
+      this.confirmedReplies.markUncertain(row.draft_id, row.app_id, 'invalid_response');
+    }
+    const current = this.confirmedReplies.get(row.draft_id, row.app_id);
+    if (!current || !messageId || !this.isNativeMode(s)) return;
+    const client = this.ensureNativeClient(s);
+    if (!client) return;
+    try {
+      await client.updateCard(messageId, confirmedReplyStatusCard(current).json, this.abort.signal);
+    } catch {
+      // The durable status and audit API remain correct even when Feishu card refresh fails.
+    }
+  }
+
   /**
    * Final receipt for a Feishu-started turn. This is deliberately independent of the ordinary
    * completion gates: an explicit human message always gets one answer under that same message.
@@ -1944,7 +2125,7 @@ export class PushService {
     try {
       while (this.queue.length && !this.stopped) {
         const item = this.queue.shift()!;
-        const { record, body, card, settings, briefText, openCardMeta, replyTo } = item;
+        const { record, body, card, settings, briefText, openCardMeta, replyTo, confirmedDraftId } = item;
 
         if (this.isNativeMode(settings)) {
           if (openCardMeta && this.resolvedIds.has(openCardMeta.requestId)) {
@@ -1973,6 +2154,9 @@ export class PushService {
               if (chatId) this.saveNativeMeta({ chatId });
               if (sent.messageId && record.threadId) {
                 this.store.larkLink(sent.messageId, chatId || null, record.threadId, { appId: settings.appId });
+              }
+              if (sent.messageId && confirmedDraftId) {
+                this.confirmedReplies.attachCardMessage(confirmedDraftId, settings.appId, sent.messageId);
               }
               if (openCardMeta && sent.messageId) {
                 if (this.resolvedIds.has(openCardMeta.requestId)) {
@@ -2081,12 +2265,22 @@ export class PushService {
     }
 
     const s = this.settings();
+    const kind = parsed.value.a;
+    const id = parsed.value.id ?? '';
+
+    // This is a separate human-intent gate, not an approval/input action. Only the exact bound
+    // recipient may click it; the legacy second owner identity is deliberately not accepted.
+    if (kind === 'cr_confirm' || kind === 'cr_cancel') {
+      if (!s.recipient || parsed.operatorOpenId !== s.recipient) {
+        return { toast: { type: 'warning', content: '仅绑定主人本人可执行此操作' } };
+      }
+      return this.handleConfirmedReplyAction(parsed, s, kind, id);
+    }
+
     if (!this.authorizedOwners(s).has(parsed.operatorOpenId)) {
       return { toast: { type: 'warning', content: '仅绑定主人可操作此卡片' } };
     }
 
-    const kind = parsed.value.a;
-    const id = parsed.value.id ?? '';
     if (!id) return { toast: { type: 'info', content: '卡片已过期' } };
 
     const openCard = this.openCards.get(id);
@@ -2295,7 +2489,7 @@ export class PushService {
   // --- Inbound Message Routing (owner gate, slash commands, cards, topics, default main) ---
 
   private legacyFeishuSettings(): { owner?: string; agent?: string; cwd?: string } {
-    return this.store.hubSetting<{ owner?: string; agent?: string; cwd?: string }>('feishu', {});
+    return this.store.hubSetting<{ owner?: string; agent?: string; cwd?: string }>(LEGACY_OWNER_SETTINGS_KEY, {});
   }
 
   private authorizedOwners(s: PushSettings): Set<string> {

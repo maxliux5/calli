@@ -603,6 +603,9 @@ test('research coordinator inherits global permission, shows source messages vis
   assert.equal(h.pushes.length, 1);
   assert.equal(h.pushes[0][0], 'lark-self-trigger:research-1:turn-1');
   assert.match(h.pushes[0][2], /结论：已查明/);
+  assert.equal(h.pushes[0][5].chatId, 'oc_test');
+  assert.equal(h.pushes[0][5].replyToMessageId, 'om_trigger');
+  assert.equal(h.pushes[0][5].sourceThreadId, null, 'a quoted parent id is not a topic thread id');
   h.emit({ type: 'turn.done', data: {} });
   assert.equal(h.pushes.length, 1, 'duplicate terminal events do not send twice');
   h.coordinator.dispose();

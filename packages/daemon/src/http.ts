@@ -502,6 +502,21 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (path === '/api/push/status' && method === 'GET') return sendJson(res, 200, await deps.push.status(url.searchParams.get('summary') === 'true'));
       if (path === '/api/push/connection' && method === 'GET') return sendJson(res, 200, deps.push.connectionStatus());
       if (path === '/api/push/lark-profiles' && method === 'GET') return sendJson(res, 200, deps.push.larkProfiles());
+      if (path === '/api/push/confirmed-reply' && method === 'GET') return sendJson(res, 200, deps.push.confirmedReplyView());
+      if (path === '/api/push/confirmed-reply' && method === 'PUT') return sendJson(res, 200, deps.push.putConfirmedReplySettings(await readJson(req)));
+      const confirmedCancel = /^\/api\/push\/confirmed-reply\/([^/]+)\/cancel$/.exec(path);
+      if (confirmedCancel && method === 'POST') {
+        const draft = deps.push.cancelConfirmedReply(decodeURIComponent(confirmedCancel[1]!));
+        return sendJson(res, 200, { draftId: draft.draft_id, status: draft.status });
+      }
+      const confirmedDraft = /^\/api\/push\/confirmed-reply\/([^/]+)$/.exec(path);
+      if (confirmedDraft && method === 'PATCH') {
+        const body = await readJson(req);
+        const text = body && typeof body === 'object' && !Array.isArray(body)
+          ? (body as Record<string, unknown>).text ?? (body as Record<string, unknown>).draftText
+          : undefined;
+        return sendJson(res, 200, await deps.push.reviseConfirmedReplyDraft(decodeURIComponent(confirmedDraft[1]!), text));
+      }
       if (path === '/api/push/test' && method === 'POST') return sendJson(res, 202, deps.push.test());
       if (path === '/api/push/register' && method === 'POST') {
         const body = await readJson(req);
