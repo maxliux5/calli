@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Api, LarkMentionDraftView, LarkMentionDraftSettings } from '../api';
 import { t } from '../i18n';
 import { timeAgo } from '../sessions';
+import { hourlyFromServer, hourlySynced, type HourlyDraft } from '../mention-draft-form';
 import { IconChevron, IconClose, IconPlus } from './icons';
 import { Popover } from './Popover';
 import './lark-mention-draft.css';
@@ -14,14 +15,14 @@ export function LarkMentionDraftSettings({ api }: { api: Api }) {
   const [view, setView] = useState<LarkMentionDraftView | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [error, setError] = useState('');
-  const [hourly, setHourly] = useState('6');
+  const [hourly, setHourly] = useState<HourlyDraft>({ value: '6', hourlyDirty: false, focused: false });
   const [chatInput, setChatInput] = useState<Record<ChatList, string>>({ includeChats: '', excludeChats: '' });
   const busy = useRef(false);
   const alive = useRef(true);
 
   const apply = useCallback((next: LarkMentionDraftView) => {
     setView(next);
-    setHourly(String(next.maxPerHour));
+    setHourly(current => hourlyFromServer(current, next.maxPerHour));
   }, []);
 
   const load = useCallback(async () => {
@@ -49,9 +50,16 @@ export function LarkMentionDraftSettings({ api }: { api: Api }) {
     setView({ ...view, ...patch });
     try {
       const saved = await api.saveLarkMentionDrafts(patch);
-      if (alive.current) apply(saved);
+      if (alive.current) {
+        apply(saved);
+        if (patch.maxPerHour !== undefined) setHourly(current => hourlySynced(current, saved.maxPerHour));
+      }
     } catch {
-      if (alive.current) { setView(previous); setHourly(String(previous.maxPerHour)); setError(t('lark.mentionDrafts.saveFailed')); }
+      if (alive.current) {
+        setView(previous);
+        if (patch.maxPerHour !== undefined) setHourly(current => hourlySynced(current, previous.maxPerHour));
+        setError(t('lark.mentionDrafts.saveFailed'));
+      }
     } finally {
       busy.current = false;
     }
@@ -59,14 +67,18 @@ export function LarkMentionDraftSettings({ api }: { api: Api }) {
 
   const commitHourly = () => {
     if (!view) return;
-    const value = Number(hourly);
+    if (!hourly.hourlyDirty) {
+      setHourly(current => hourlySynced(current, view.maxPerHour));
+      return;
+    }
+    const value = Number(hourly.value);
     if (!Number.isInteger(value) || value < 1 || value > 30) {
       setError(t('lark.mentionDrafts.hourlyInvalid'));
-      setHourly(String(view.maxPerHour));
+      setHourly(current => hourlySynced(current, view.maxPerHour));
       return;
     }
     if (value !== view.maxPerHour) void update({ maxPerHour: value });
-    else setHourly(String(value));
+    else setHourly(current => ({ ...current, value: String(value), hourlyDirty: false }));
   };
 
   const addChats = (kind: ChatList) => {
@@ -117,8 +129,10 @@ export function LarkMentionDraftSettings({ api }: { api: Api }) {
       <div className="lark-group">
         <span>{t('lark.mentionDrafts.hourlyLimit')}</span>
         <label className="lark-mention-draft-hourly">
-          <input type="number" min={1} max={30} step={1} value={hourly} aria-label={t('lark.mentionDrafts.hourlyLimit')}
-            onChange={event => setHourly(event.target.value)} onBlur={commitHourly}
+          <input type="number" min={1} max={30} step={1} value={hourly.value} aria-label={t('lark.mentionDrafts.hourlyLimit')}
+            onFocus={() => setHourly(current => ({ ...current, focused: true }))}
+            onChange={event => setHourly({ value: event.target.value, hourlyDirty: true, focused: true })}
+            onBlur={() => { setHourly(current => ({ ...current, focused: false })); commitHourly(); }}
             onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); commitHourly(); } }} />
           <span>{t('lark.mentionDrafts.perHour')}</span>
         </label>

@@ -40,6 +40,8 @@ export interface MentionDraftBriefMetadata {
   replyToMessageId: string;
   sourceThreadId: string | null;
   draftReply: string | null;
+  /** False when the answer has no bounded draft; confirmed-reply UI must not offer a send action. */
+  replyable: boolean;
 }
 
 type ObjectValue = Record<string, any>;
@@ -48,6 +50,7 @@ type Cursor = {
   floorAt: string | null;
   lastScanAt: string | null;
   seenMessageIds: string[];
+  pendingRetryIds: string[];
   cooldowns: Record<string, string>;
   hourlyBucket: HourlyBucket | null;
   count: number;
@@ -60,7 +63,9 @@ const DEFAULT_POLL_SEC = 30;
 const DEFAULT_MAX_PER_HOUR = 6;
 const MAX_CHATS = 50;
 const MAX_SEEN = 1000;
+const MAX_PENDING_RETRIES = 50;
 const MAX_SEARCH_PAGES = 20;
+const MAX_HISTORY_PAGES = 20;
 const MAX_CONTEXT_MESSAGES = 20;
 const MAX_CONTEXT_CHARS = 12_000;
 const LOOKBACK_MS = 5 * 60_000;
@@ -177,13 +182,15 @@ export function buildMentionDraftPrompt(context: LarkResearchContext): string {
 
 export function mentionDraftMetadata(context: LarkResearchContext, answer: string): MentionDraftBriefMetadata {
   const chatId = context.trigger.chatId;
+  const draftReply = extractDraftReply(answer);
   return {
     sourceChatId: chatId,
     chatId: chatId ?? '',
     chatName: context.trigger.chatName,
     replyToMessageId: context.trigger.id,
     sourceThreadId: context.trigger.threadId,
-    draftReply: extractDraftReply(answer),
+    draftReply,
+    replyable: draftReply !== null,
   };
 }
 
@@ -196,9 +203,15 @@ function senderOpenId(row: ObjectValue): string | null {
   return validId(id) ? id : null;
 }
 
-function senderIsBot(row: ObjectValue): boolean {
+function senderType(row: ObjectValue): string | null {
   const sender = object(row.sender);
-  const type = String(row.sender_type ?? row.senderType ?? sender.sender_type ?? sender.senderType ?? sender.type ?? '').toLowerCase();
+  const raw = row.sender_type ?? row.senderType ?? sender.sender_type ?? sender.senderType ?? sender.type;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  return raw.trim().toLowerCase();
+}
+
+function senderIsBot(row: ObjectValue): boolean {
+  const type = senderType(row);
   return type === 'bot' || type === 'app';
 }
 
@@ -241,18 +254,6 @@ function parsePosition(row: ObjectValue | null | undefined): number | null {
   if (raw === undefined || raw === null || raw === '') return null;
   const value = Number(raw);
   return Number.isInteger(value) ? value : null;
-}
-
-function emptyCursor(): Cursor {
-  return {
-    floorAt: null,
-    lastScanAt: null,
-    seenMessageIds: [],
-    cooldowns: {},
-    hourlyBucket: null,
-    count: 0,
-    lastTriggeredAt: null,
-  };
 }
 
 export class LarkMentionDraft {
@@ -380,6 +381,9 @@ export class LarkMentionDraft {
       floorAt: time(raw.floorAt),
       lastScanAt: time(raw.lastScanAt),
       seenMessageIds: Array.isArray(raw.seenMessageIds) ? raw.seenMessageIds.filter((id): id is string => validId(id)).slice(-MAX_SEEN) : [],
+      pendingRetryIds: Array.isArray(raw.pendingRetryIds)
+        ? [...new Set(raw.pendingRetryIds.filter((id): id is string => validId(id)))].slice(-MAX_PENDING_RETRIES)
+        : [],
       cooldowns: object(raw.cooldowns) as Record<string, string>,
       hourlyBucket: time(bucket.startedAt) && Number.isSafeInteger(bucket.count) && bucket.count >= 0
         ? { startedAt: time(bucket.startedAt)!, count: bucket.count }
@@ -400,6 +404,7 @@ export class LarkMentionDraft {
     if (!this.cursorFile || !this.cursor || !this.identity) return;
     const key = createHash('sha256').update(`lark-mention-draft-v1:${this.identity}`).digest('hex');
     this.cursor.seenMessageIds = this.cursor.seenMessageIds.slice(-MAX_SEEN);
+    this.cursor.pendingRetryIds = [...new Set(this.cursor.pendingRetryIds)].slice(-MAX_PENDING_RETRIES);
     const cutoff = this.now().getTime() - 24 * HOUR_MS;
     for (const [context, at] of Object.entries(this.cursor.cooldowns)) {
       if (Date.parse(at) < cutoff) delete this.cursor.cooldowns[context];
@@ -411,8 +416,18 @@ export class LarkMentionDraft {
   }
 
   private remember(cursor: Cursor, id: string): void {
+    cursor.pendingRetryIds = cursor.pendingRetryIds.filter(pending => pending !== id);
     if (!cursor.seenMessageIds.includes(id)) cursor.seenMessageIds.push(id);
     if (cursor.seenMessageIds.length > MAX_SEEN) cursor.seenMessageIds = cursor.seenMessageIds.slice(-MAX_SEEN);
+  }
+
+  /** Durably retain a message whose safety fields or reply history could not be read. */
+  private async retryLater(cursor: Cursor, id: string): Promise<void> {
+    if (!cursor.pendingRetryIds.includes(id)) {
+      if (cursor.pendingRetryIds.length >= MAX_PENDING_RETRIES) throw new Error('lark_retry_queue_full');
+      cursor.pendingRetryIds.push(id);
+    }
+    await this.saveCursor();
   }
 
   private hourlyCount(cursor: Cursor, now: number): number {
@@ -463,6 +478,16 @@ export class LarkMentionDraft {
     return messageRows(result.data ?? result);
   }
 
+  private nextHistoryPage(result: ObjectValue, current: string | null): string | null {
+    const data = object(result.data);
+    const pagination = object(result.meta?.pagination);
+    const more = data.has_more === true || pagination.complete === false;
+    if (!more) return null;
+    const next = data.page_token || pagination.next_token;
+    if (typeof next !== 'string' || !next || next.length > 500 || next === current) throw new Error('cli_pagination_stalled');
+    return next;
+  }
+
   private async scan(): Promise<LarkMentionDraftStatus> {
     const startedAt = this.now();
     const started = startedAt.toISOString();
@@ -488,33 +513,56 @@ export class LarkMentionDraft {
       const floor = Date.parse(cursor.floorAt);
       const sinceMs = Math.max(floor, previous - LOOKBACK_MS);
       const settings = this.settings();
+      const candidates = new Map<string, ObjectValue>();
+      const hydratedIds = new Set<string>();
+      let retryFailure: string | null = null;
+      if (cursor.pendingRetryIds.length) {
+        const pending = [...cursor.pendingRetryIds];
+        try {
+          const fetched = await this.mget(pending);
+          const found = new Set<string>();
+          for (const row of fetched) {
+            const id = row.message_id ?? row.id;
+            if (!validId(id)) continue;
+            found.add(id);
+            hydratedIds.add(id);
+            candidates.set(id, row);
+          }
+          // A successful mget that returns no row means the message is gone, not a transient failure.
+          for (const id of pending) if (!found.has(id)) this.remember(cursor, id);
+        } catch (error) {
+          retryFailure = this.safeError(error);
+        }
+      }
       const rows = await this.searchRows(localIso(new Date(sinceMs)));
-      const seen = new Set(cursor.seenMessageIds);
       for (const row of rows) {
+        const id = row.message_id ?? row.id;
+        if (validId(id) && !candidates.has(id)) candidates.set(id, row);
+      }
+      const seen = new Set(cursor.seenMessageIds);
+      for (const row of candidates.values()) {
         if (this.stopped) break;
         const id = row.message_id ?? row.id;
-        if (!validId(id) || seen.has(id)) continue;
+        if (!validId(id)) continue;
+        if (seen.has(id)) { this.remember(cursor, id); continue; }
         seen.add(id);
-        if (senderOpenId(row) === identity || senderIsBot(row)) { this.remember(cursor, id); continue; }
         let message = contextMessage(row);
-        const rawChat = validId(row.chat_id) ? row.chat_id : null;
-        if (settings.includeChats.length && (!rawChat || !settings.includeChats.includes(rawChat))) {
-          this.remember(cursor, id); continue;
-        }
-        if (rawChat && settings.excludeChats.includes(rawChat)) { this.remember(cursor, id); continue; }
         if (message?.at && Date.parse(message.at) < floor) { this.remember(cursor, id); continue; }
 
-        let fullRow = row;
         const mentions = mentionIds(row);
-        const needsHydration = !mentions.present || (Array.isArray(row.mentions) && row.mentions.length === 0);
+        const missingSafety = !mentions.present || (Array.isArray(row.mentions) && row.mentions.length === 0)
+          || !validId(row.chat_id) || !senderOpenId(row) || !senderType(row);
+        const needsHydration = !hydratedIds.has(id) && missingSafety;
+        let fullRow = row;
         if (needsHydration) {
           let fetched: ObjectValue | null = null;
           try {
             const rowsById = await this.mget([id]);
             fetched = rowsById.find(item => (item.message_id ?? item.id) === id) ?? rowsById[0] ?? null;
-          } catch {
-            // Leave this ID unseen so the five-minute overlap retries a transient read failure.
+          } catch (error) {
             seen.delete(id);
+            await this.retryLater(cursor, id);
+            retryFailure = this.safeError(error);
             continue;
           }
           if (fetched) {
@@ -522,33 +570,45 @@ export class LarkMentionDraft {
             message = contextMessage(fullRow) ?? message;
           }
         }
-        if (senderOpenId(fullRow) === identity || senderIsBot(fullRow)) { this.remember(cursor, id); continue; }
+
+        const senderId = senderOpenId(fullRow);
+        const senderKind = senderType(fullRow);
+        const chatId = message?.chatId ?? (validId(fullRow.chat_id) ? fullRow.chat_id : null);
+        // Unknown sender/chat fields after a successful mget are skipped, never treated as safe.
+        if (!message || !senderId || !senderKind || !chatId) { this.remember(cursor, id); continue; }
+        if (senderId === identity || senderIsBot(fullRow)) { this.remember(cursor, id); continue; }
         const verifiedMentions = mentionIds(fullRow);
         if (settings.ignoreAtAll && verifiedMentions.atAll) { this.remember(cursor, id); continue; }
         if (!verifiedMentions.ids.has(identity)) { this.remember(cursor, id); continue; }
-        if (!message) { this.remember(cursor, id); continue; }
         if (message.at && Date.parse(message.at) < floor) { this.remember(cursor, id); continue; }
-        const chatId = message.chatId;
-        if (settings.includeChats.length && (!chatId || !settings.includeChats.includes(chatId))) {
+        if (settings.includeChats.length && !settings.includeChats.includes(chatId)) {
           this.remember(cursor, id); continue;
         }
-        if (chatId && settings.excludeChats.includes(chatId)) { this.remember(cursor, id); continue; }
+        if (settings.excludeChats.includes(chatId)) { this.remember(cursor, id); continue; }
 
         const topicKey = message.threadId ? `topic:${message.threadId}`
           : message.rootId || message.parentId ? `root:${message.rootId ?? message.parentId}` : null;
-        const cooldownKeys = [...(topicKey ? [topicKey] : []), ...(chatId ? [`chat:${chatId}`] : [])];
+        const cooldownKeys = [...(topicKey ? [topicKey] : []), `chat:${chatId}`];
         if (this.cooling(cursor, cooldownKeys, startedAt.getTime())) { this.remember(cursor, id); continue; }
         if (this.hourlyCount(cursor, startedAt.getTime()) >= settings.maxPerHour) {
           this.remember(cursor, id); continue;
         }
 
-        const result = await this.buildContext(fullRow, message, identity, needsHydration);
+        let result: ContextResult;
+        try {
+          result = await this.buildContext(fullRow, message, identity, needsHydration || hydratedIds.has(id));
+        } catch (error) {
+          seen.delete(id);
+          await this.retryLater(cursor, id);
+          retryFailure = this.safeError(error);
+          continue;
+        }
         if (result.alreadyReplied) { this.remember(cursor, id); continue; }
 
         // Durably claim before creating a thread: a restart must not duplicate the private card.
         this.remember(cursor, id);
         if (topicKey) cursor.cooldowns[topicKey] = started;
-        if (chatId) cursor.cooldowns[`chat:${chatId}`] = started;
+        cursor.cooldowns[`chat:${chatId}`] = started;
         this.consumeHour(cursor, started, startedAt.getTime());
         cursor.lastTriggeredAt = started;
         cursor.count += 1;
@@ -562,7 +622,7 @@ export class LarkMentionDraft {
         this.lastScanAt = started;
         await this.saveCursor();
       }
-      this.lastError = null;
+      this.lastError = retryFailure;
     } catch (error) {
       if (!this.stopped) this.lastError = this.safeError(error);
     } finally {
@@ -576,14 +636,12 @@ export class LarkMentionDraft {
     relationAlreadyChecked = false): Promise<ContextResult> {
     let resolved = trigger;
     if (!relationAlreadyChecked && !resolved.threadId && !resolved.rootId && !resolved.parentId) {
-      try {
-        const fetched = await this.mget([resolved.id]);
-        const row = fetched.find(item => (item.message_id ?? item.id) === resolved.id);
-        if (row) {
-          triggerRow = { ...triggerRow, ...row };
-          resolved = contextMessage(triggerRow) ?? resolved;
-        }
-      } catch { /* Chat history still provides bounded context. */ }
+      const fetched = await this.mget([resolved.id]);
+      const row = fetched.find(item => (item.message_id ?? item.id) === resolved.id);
+      if (row) {
+        triggerRow = { ...triggerRow, ...row };
+        resolved = contextMessage(triggerRow) ?? resolved;
+      }
     }
 
     const related: LarkContextMessage[] = [];
@@ -600,70 +658,94 @@ export class LarkMentionDraft {
       return orderAfter ?? false;
     };
 
-    if (resolved.threadId) {
-      const args = () => ['im', '+threads-messages-list', '--as', 'user', this.threadFlag, resolved.threadId!,
-        '--order', 'asc', '--page-limit', '1', '--no-reactions', '--format', 'json'];
-      let result: ObjectValue;
-      try { result = await this.options.json(args()); }
-      catch (error) {
-        if (this.threadFlag !== '--thread') throw error;
-        this.threadFlag = '--thread-id';
-        result = await this.options.json(args());
-      }
-      const rows = messageRows(result.data ?? result);
-      const entries = rows.map(row => ({ row, message: contextMessage(row) }))
-        .filter((entry): entry is { row: ObjectValue; message: LarkContextMessage } => Boolean(entry.message));
-      const triggerIndex = entries.findIndex(entry => entry.message.id === resolved.id);
-      if (triggerPos === null && triggerIndex >= 0) triggerPos = parsePosition(entries[triggerIndex].row);
-      entries.forEach((entry, index) => {
-        if (entry.message.id === resolved.id) return;
-        const after = isAfter(entry.row, entry.message, triggerIndex >= 0 ? index > triggerIndex : null);
-        if (after && senderOpenId(entry.row) === identity) alreadyReplied = true;
-        if (!after) {
-          related.push(entry.message);
+    if (resolved.threadId && !alreadyReplied) {
+      let pageToken: string | null = null;
+      let foundTrigger = false;
+      for (let page = 0; page < MAX_HISTORY_PAGES && !alreadyReplied; page++) {
+        const args = () => ['im', '+threads-messages-list', '--as', 'user', this.threadFlag, resolved.threadId!,
+          '--order', 'desc', '--page-limit', '1', '--no-reactions', '--format', 'json',
+          ...(pageToken ? ['--page-token', pageToken] : [])];
+        let result: ObjectValue;
+        try { result = await this.options.json(args()); }
+        catch (error) {
+          if (this.threadFlag !== '--thread') throw error;
+          this.threadFlag = '--thread-id';
+          result = await this.options.json(args());
         }
-      });
-    }
-
-    const parentIds = [...new Set([resolved.rootId, resolved.parentId].filter((id): id is string => Boolean(id)))];
-    if (parentIds.length) {
-      try {
-        const fetched = await this.mget(parentIds);
-        for (const row of fetched) {
-          const message = contextMessage(row);
-          if (!message || message.id === resolved.id) continue;
-          roots.set(message.id, message);
-          const index = related.findIndex(item => item.id === message.id);
-          if (index >= 0) related[index] = message;
-          else related.push(message);
-        }
-      } catch { /* Thread history remains useful when root backfill is unavailable. */ }
-    }
-
-    if (resolved.chatId) {
-      try {
-        const result = await this.options.json(['im', '+chat-messages-list', '--as', 'user', '--chat-id', resolved.chatId,
-          '--page-size', '10', '--page-limit', '1', '--order', 'desc', '--no-reactions', '--format', 'json']);
         const rows = messageRows(result.data ?? result);
         const entries = rows.map(row => ({ row, message: contextMessage(row) }))
           .filter((entry): entry is { row: ObjectValue; message: LarkContextMessage } => Boolean(entry.message));
         const triggerIndex = entries.findIndex(entry => entry.message.id === resolved.id);
-        let added = 0;
+        if (triggerIndex >= 0) {
+          foundTrigger = true;
+          if (triggerPos === null) triggerPos = parsePosition(entries[triggerIndex].row);
+        }
+        entries.forEach((entry, index) => {
+          if (entry.message.id === resolved.id) return;
+          // Newest-first: rows before the trigger on its page, and every page scanned before it, are newer.
+          const orderAfter = triggerIndex >= 0 ? index < triggerIndex : !foundTrigger;
+          const after = isAfter(entry.row, entry.message, orderAfter);
+          if (after && senderOpenId(entry.row) === identity) alreadyReplied = true;
+          if (!after && triggerIndex >= 0) related.push(entry.message);
+        });
+        if (foundTrigger || alreadyReplied) break;
+        const next = this.nextHistoryPage(result, pageToken);
+        if (!next) break;
+        if (page === MAX_HISTORY_PAGES - 1) throw new Error('lark_history_incomplete');
+        pageToken = next;
+      }
+    }
+
+    const parentIds = [...new Set([resolved.rootId, resolved.parentId].filter((id): id is string => Boolean(id)))];
+    if (parentIds.length && !alreadyReplied) {
+      const fetched = await this.mget(parentIds);
+      for (const row of fetched) {
+        const message = contextMessage(row);
+        if (!message || message.id === resolved.id) continue;
+        roots.set(message.id, message);
+        const index = related.findIndex(item => item.id === message.id);
+        if (index >= 0) related[index] = message;
+        else related.push(message);
+      }
+    }
+
+    if (resolved.chatId && !alreadyReplied) {
+      let pageToken: string | null = null;
+      let foundTrigger = false;
+      let added = 0;
+      for (let page = 0; page < MAX_HISTORY_PAGES && !alreadyReplied; page++) {
+        const result = await this.options.json(['im', '+chat-messages-list', '--as', 'user', '--chat-id', resolved.chatId,
+          '--page-size', '20', '--page-limit', '1', '--order', 'desc', '--no-reactions', '--format', 'json',
+          ...(pageToken ? ['--page-token', pageToken] : [])]);
+        const rows = messageRows(result.data ?? result);
+        const entries = rows.map(row => ({ row, message: contextMessage(row) }))
+          .filter((entry): entry is { row: ObjectValue; message: LarkContextMessage } => Boolean(entry.message));
+        const triggerIndex = entries.findIndex(entry => entry.message.id === resolved.id);
+        if (triggerIndex >= 0) {
+          foundTrigger = true;
+          if (triggerPos === null) triggerPos = parsePosition(entries[triggerIndex].row);
+        }
         entries.forEach((entry, index) => {
           if (entry.message.id === resolved.id) return;
           // Chat history is newest-first, so an earlier array index means a later message.
-          const after = isAfter(entry.row, entry.message, triggerIndex >= 0 ? index < triggerIndex : null);
+          const orderAfter = triggerIndex >= 0 ? index < triggerIndex : !foundTrigger;
+          const after = isAfter(entry.row, entry.message, orderAfter);
           if (after) {
             if (senderOpenId(entry.row) === identity && this.referencesTopic(entry.row, entry.message, resolved)) {
               alreadyReplied = true;
             }
             return;
           }
-          if (added >= 5 || related.some(item => item.id === entry.message.id) || roots.has(entry.message.id)) return;
+          if (!foundTrigger || added >= 5 || related.some(item => item.id === entry.message.id) || roots.has(entry.message.id)) return;
           added += 1;
           related.push(entry.message);
         });
-      } catch { /* The quoted parent is still useful without nearby chat history. */ }
+        if (foundTrigger || alreadyReplied) break;
+        const next = this.nextHistoryPage(result, pageToken);
+        if (!next) break;
+        if (page === MAX_HISTORY_PAGES - 1) throw new Error('lark_history_incomplete');
+        pageToken = next;
+      }
     }
 
     const before = [...new Map([...roots.values(), ...related].map(message => [message.id, message])).values()]

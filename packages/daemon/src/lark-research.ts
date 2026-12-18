@@ -49,7 +49,11 @@ function researchPushKey(context: LarkResearchContext, threadId: string, turnId:
 }
 
 function draftMetadata(context: LarkResearchContext, answer: string): MentionDraftBriefMetadata | undefined {
-  return context.kind === 'mention_draft' ? mentionDraftMetadata(context, answer) : undefined;
+  if (context.kind !== 'mention_draft') return undefined;
+  const metadata = mentionDraftMetadata(context, answer);
+  // No bounded draft means no reply source at all: a confirmation card must never fall back to the
+  // full research answer and put its conclusion into the send box.
+  return metadata.replyable ? metadata : undefined;
 }
 
 type Manager = Pick<ThreadManager, 'personal' | 'listAgents' | 'createThread' | 'canSeeImages' | 'checkImages' | 'startTurn' | 'subscribe'>
@@ -61,7 +65,26 @@ type RemoteJob = Job & {
   startedAt: number;
   timer: ReturnType<typeof setTimeout> | null;
 };
-type RemoteAgent = { id: string; available?: boolean; capabilities?: { images?: boolean } };
+type RemoteAgent = {
+  id: string;
+  available?: boolean;
+  capabilities?: { images?: boolean; permissionModes?: readonly string[]; workModes?: readonly string[] };
+};
+type PermissionCapability = { permissionModes?: readonly string[]; workModes?: readonly string[] };
+
+/** Untrusted group input must never inherit the user's writable/full-access default. */
+export function mentionResearchThreadOptions(agent: PermissionCapability): {
+  permissionMode?: 'ask' | 'auto_edit';
+  workMode?: 'plan';
+} {
+  const modes = agent.permissionModes ?? [];
+  if (modes.includes('ask')) return { permissionMode: 'ask' };
+  // Agents without ask may use plan mode only when they also have no auto-edit mode to bypass it.
+  if (agent.workModes?.includes('plan') && (modes.length === 0 || modes.includes('auto_edit'))) {
+    return { workMode: 'plan', ...(modes.includes('auto_edit') ? { permissionMode: 'auto_edit' } : {}) };
+  }
+  throw new Error('research_permission_unavailable');
+}
 type RemoteThread = { id?: string; status?: string; waiting?: boolean; failure?: unknown };
 type RemoteTurnStart = { turnId?: string; queued?: boolean; id?: string };
 
@@ -163,6 +186,7 @@ export class LarkResearchCoordinator {
     if (!selected) throw new Error('personal_agent_unavailable');
     const agentId = selected.id;
     const model = route.agent && route.agent !== settings.agent ? null : settings.model ?? null;
+    const safety = context.kind === 'mention_draft' ? mentionResearchThreadOptions(selected.capabilities) : {};
     // A remote path must not be handed to the local daemon after an offline fallback.
     const configuredCwd = route.fallbackNote ? this.usableLocalCwd(route.cwd) : route.cwd;
     const useScratch = !configuredCwd && Boolean(this.manager.workdirsConfig?.().scratch);
@@ -172,6 +196,7 @@ export class LarkResearchCoordinator {
       ...(useScratch ? { scratch: true } : {}),
       title: context.title,
       model,
+      ...safety,
     });
     const job: Job = { context, threadId: thread.id, turnId: null, settled: false };
     this.jobs.set(thread.id, job);
@@ -231,11 +256,13 @@ export class LarkResearchCoordinator {
     }
     if (cwd === null) throw new Error('research_directory_unavailable');
 
+    const safety = context.kind === 'mention_draft' ? mentionResearchThreadOptions(agent.capabilities ?? {}) : {};
     const thread = await hosts.call<{ id?: string }>(hostId, 'POST', '/api/threads', {
       agent: agent.id,
       cwd,
       ...(useScratch ? { scratch: true } : {}),
       title: context.title,
+      ...safety,
     });
     if (!thread?.id) throw new Error('research_start_failed');
 

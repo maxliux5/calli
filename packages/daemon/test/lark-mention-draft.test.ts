@@ -10,6 +10,7 @@ import {
   LarkMentionDraft,
   defaultMentionDraftSettings,
   extractDraftReply,
+  mentionDraftMetadata,
   normalizeMentionDraftSettings,
   type LarkMentionDraftSettings,
 } from '../src/channels/lark-mention-draft.js';
@@ -28,7 +29,11 @@ type HarnessState = {
   rows: Row[];
   messagesById: Record<string, Row>;
   topics: Record<string, Row[]>;
+  topicPages: Record<string, Row[][]>;
   recent: Record<string, Row[]>;
+  chatFailures: Record<string, number>;
+  threadFailures: number;
+  mgetFailures: Record<string, number>;
   searchError: string | null;
 };
 
@@ -47,7 +52,10 @@ function mentionRow(id: string, seconds: number, patch: Row = {}): Row {
 function setup() {
   const directory = mkdtempSync(join(tmpdir(), 'calli-mention-draft-test-'));
   const store = new Store(directory);
-  const state: HarnessState = { rows: [], messagesById: {}, topics: {}, recent: {}, searchError: null };
+  const state: HarnessState = {
+    rows: [], messagesById: {}, topics: {}, topicPages: {}, recent: {},
+    chatFailures: {}, threadFailures: 0, mgetFailures: {}, searchError: null,
+  };
   const calls: string[][] = [];
   const searchSince: string[] = [];
   const started: LarkResearchContext[] = [];
@@ -66,14 +74,33 @@ function setup() {
     }
     if (key === 'im +messages-mget') {
       const ids = (arg('--message-ids') ?? '').split(',').filter(Boolean);
+      if (ids.some(id => (state.mgetFailures[id] ?? 0) > 0)) {
+        for (const id of ids) if ((state.mgetFailures[id] ?? 0) > 0) state.mgetFailures[id] -= 1;
+        throw new Error('cli_failed');
+      }
       return { data: { messages: ids.map(id => state.messagesById[id]).filter(Boolean) } };
     }
     if (key === 'im +threads-messages-list') {
+      if (state.threadFailures > 0) { state.threadFailures -= 1; throw new Error('cli_failed'); }
       const id = arg('--thread') ?? arg('--thread-id');
+      const pages = id ? state.topicPages[id] : undefined;
+      if (pages) {
+        const token = arg('--page-token');
+        const index = token ? Number(token) : 0;
+        return { data: {
+          messages: pages[index] ?? [],
+          has_more: index < pages.length - 1,
+          page_token: index < pages.length - 1 ? String(index + 1) : undefined,
+        } };
+      }
       return { data: { messages: state.topics[id ?? ''] ?? [] } };
     }
     if (key === 'im +chat-messages-list') {
       const id = arg('--chat-id');
+      if (id && (state.chatFailures[id] ?? 0) > 0) {
+        state.chatFailures[id] -= 1;
+        throw new Error('cli_failed');
+      }
       return { data: { messages: state.recent[id ?? ''] ?? [] } };
     }
     throw new Error(`unexpected command: ${key}`);
@@ -342,17 +369,135 @@ test('cursor survives restart and the draft parser handles the required section'
   } finally { await h.close(); }
 });
 
-function coordinatorHarness() {
+test('topic reply detection follows descending pages past the first page', async () => {
+  const h = setup();
+  try {
+    await h.activate();
+    const trigger = mentionRow('om_paged_trigger', 30, { thread_id: 'omt_mention_paged' });
+    const selfReply = {
+      message_id: 'om_paged_self_reply', thread_id: 'omt_mention_paged',
+      sender: { id: ME, sender_type: 'user' }, create_time: at(60), content: '已经回复',
+    };
+    h.state.rows = [trigger];
+    h.state.topicPages.omt_mention_paged = [
+      [{ message_id: 'om_paged_newest', thread_id: 'omt_mention_paged', sender: { id: OTHER, sender_type: 'user' }, create_time: at(120), content: '新消息' }],
+      [{ message_id: 'om_paged_middle', thread_id: 'omt_mention_paged', sender: { id: OTHER, sender_type: 'user' }, create_time: at(90), content: '中间消息' }],
+      [selfReply, trigger],
+    ];
+    h.advance(130);
+    const status = await h.scan();
+    assert.equal(h.started.length, 0);
+    assert.equal(status.count, 0);
+    const threadCalls = h.calls.filter(args => args[1] === '+threads-messages-list');
+    assert.ok(threadCalls.some(args => args.includes('--order') && args[args.indexOf('--order') + 1] === 'desc'));
+    assert.ok(threadCalls.some(args => args.includes('--page-token') && args[args.indexOf('--page-token') + 1] === '1'));
+    assert.ok(threadCalls.some(args => args.includes('--page-token') && args[args.indexOf('--page-token') + 1] === '2'));
+  } finally { await h.close(); }
+});
+
+test('a transient group-history failure is retained and retried instead of starting research', async () => {
+  const h = setup();
+  try {
+    await h.activate();
+    const chatId = 'oc_mention_history_retry';
+    const trigger = mentionRow('om_history_retry', 30, { chat_id: chatId, parent_id: 'om_history_parent' });
+    h.state.rows = [trigger];
+    h.state.messagesById.om_history_retry = trigger;
+    h.state.chatFailures[chatId] = 1;
+    h.advance(40);
+    const first = await h.scan();
+    assert.equal(h.started.length, 0);
+    assert.equal(first.lastError, 'cli_failed');
+    let cursor = h.cursor();
+    let identity = Object.values(cursor.identities)[0] as any;
+    assert.ok(identity.pendingRetryIds.includes('om_history_retry'));
+
+    h.state.rows = [];
+    h.state.recent[chatId] = [
+      { message_id: 'om_history_self_reply', chat_id: chatId, reply_to: 'om_history_retry',
+        sender: { id: ME, sender_type: 'user' }, create_time: at(60), content: '已回复' },
+      trigger,
+    ];
+    await h.restart();
+    h.advance(30);
+    const second = await h.scan();
+    assert.equal(h.started.length, 0, 'the recovered history proves the user already replied');
+    assert.equal(second.lastError, null);
+    cursor = h.cursor();
+    identity = Object.values(cursor.identities)[0] as any;
+    assert.ok(!identity.pendingRetryIds.includes('om_history_retry'));
+    assert.ok(identity.seenMessageIds.includes('om_history_retry'));
+  } finally { await h.close(); }
+});
+
+test('missing chat/sender fields are hydrated and still-incomplete rows fail closed', async () => {
+  const h = setup();
+  try {
+    await h.activate({ excludeChats: ['oc_mention_excluded'] });
+    const missingChat = mentionRow('om_still_missing_chat', 30);
+    delete missingChat.chat_id;
+    const excluded = mentionRow('om_excluded_after_hydration', 31);
+    delete excluded.chat_id;
+    h.state.messagesById.om_excluded_after_hydration = { ...excluded, chat_id: 'oc_mention_excluded' };
+    const bot = mentionRow('om_bot_type_hydrated', 32, { sender: { id: OTHER } });
+    h.state.messagesById.om_bot_type_hydrated = { ...bot, sender: { id: 'ou_mention_test_hidden_bot', sender_type: 'bot' } };
+    const valid = mentionRow('om_sender_hydrated', 34, { sender: undefined });
+    h.state.messagesById.om_sender_hydrated = { ...valid, sender: { id: OTHER, sender_type: 'user' } };
+    h.state.rows = [missingChat, excluded, bot, valid];
+    h.advance(40);
+    const status = await h.scan();
+    assert.deepEqual(h.started.map(context => context.trigger.id), ['om_sender_hydrated']);
+    assert.equal(status.count, 1);
+    assert.equal(status.lastError, null);
+    const cursor = h.cursor();
+    const identity = Object.values(cursor.identities)[0] as any;
+    assert.deepEqual(identity.pendingRetryIds, []);
+  } finally { await h.close(); }
+});
+
+test('pendingRetryIds survive lastScan advancement and retry outside the next search window', async () => {
+  const h = setup();
+  try {
+    await h.activate();
+    const row = mentionRow('om_pending_mget', 1);
+    delete row.mentions;
+    h.state.rows = [row];
+    h.state.messagesById.om_pending_mget = { ...row, mentions: [{ id: { open_id: ME } }] };
+    h.state.mgetFailures.om_pending_mget = 1;
+    h.advance(6 * 60);
+    const first = await h.scan();
+    assert.equal(h.started.length, 0);
+    assert.equal(first.lastError, 'cli_failed');
+    let cursor = h.cursor();
+    let identity = Object.values(cursor.identities)[0] as any;
+    assert.ok(identity.pendingRetryIds.includes('om_pending_mget'));
+
+    h.state.rows = [];
+    await h.restart();
+    h.advance(30);
+    await h.scan();
+    const nextSearchStart = Date.parse(h.searchSince.at(-1)!);
+    assert.ok(nextSearchStart > T0 + 1000, 'the old message is outside the new five-minute overlap');
+    assert.deepEqual(h.started.map(context => context.trigger.id), ['om_pending_mget']);
+    cursor = h.cursor();
+    identity = Object.values(cursor.identities)[0] as any;
+    assert.deepEqual(identity.pendingRetryIds, []);
+  } finally { await h.close(); }
+});
+
+function coordinatorHarness(agent?: any) {
   let listener: ((event: StoredEvent) => void) | null = null;
   const events: StoredEvent[] = [];
   const starts: any[] = [];
+  const creates: any[] = [];
   const pushes: any[] = [];
   const manager = {
     personal: { resolvedSettings: async () => ({ agent: 'fixture', model: 'model-a', directory: '/tmp/fake-personal' }) },
     lark: { settings: () => ({ selfTriggers: { enabled: false, phrases: [], pollIntervalSec: 30 } }) },
     workdirsConfig: () => ({ scratch: true }),
-    listAgents: async () => [{ id: 'fixture', available: true }],
-    createThread: async () => ({ id: 'mention-research-1' }),
+    listAgents: async () => [agent ?? { id: 'fixture', available: true,
+      capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'], workModes: ['execute', 'plan'] } }],
+    createThread: async (input: any) => { creates.push(input); return { id: 'mention-research-1' }; },
     canSeeImages: async () => false,
     checkImages: async () => undefined,
     startTurn: async (_id: string, input: any, _delivery: unknown, _fromQueue: boolean, _reserved: unknown, beforeStart?: (id: string) => void) => {
@@ -366,7 +511,7 @@ function coordinatorHarness() {
   const push = { sendResearchBrief: (...args: any[]) => { pushes.push(args); return { result: 'queued' }; } };
   const coordinator = new LarkResearchCoordinator(store as any, manager as any, push as any);
   return {
-    coordinator, starts, pushes,
+    coordinator, starts, creates, pushes,
     finish(text: string) {
       events.push({ threadId: 'mention-research-1', turnId: 'mention-turn-1', seq: 1, type: 'message.delta', ts: new Date().toISOString(), data: { text } } as StoredEvent);
       const done = { threadId: 'mention-research-1', turnId: 'mention-turn-1', seq: 2, type: 'turn.done', ts: new Date().toISOString(), data: {} } as StoredEvent;
@@ -387,6 +532,8 @@ test('mention research uses the draft prompt and pushes source metadata plus ext
       parent: null, before: [], links: [], imageCount: 0, images: [], title: '[调研] 帮忙查一下', kind: 'mention_draft',
     };
     await h.coordinator.start(context);
+    assert.equal(h.creates[0].permissionMode, 'ask', 'untrusted mention research starts in the ask permission mode');
+    assert.equal(h.creates[0].workMode, undefined, 'ask is already the read-only gate');
     assert.match(h.starts[0].text, /建议回复：/);
     assert.match(h.starts[0].text, /suggested reply draft/i);
     assert.match(h.starts[0].text, /read-only/i);
@@ -402,7 +549,51 @@ test('mention research uses the draft prompt and pushes source metadata plus ext
       replyToMessageId: 'om_mention_source',
       sourceThreadId: 'omt_mention_source',
       draftReply: draft,
+      replyable: true,
     });
+  } finally { h.coordinator.dispose(); }
+});
+
+function draftResearchContext(): LarkResearchContext {
+  return {
+    trigger: {
+      id: 'om_mention_source', text: '帮忙查一下', sender: '同事', chatId: 'oc_mention_source', chatName: '测试群',
+      at: null, url: null, threadId: 'omt_mention_source', rootId: null, parentId: null,
+    },
+    parent: null, before: [], links: [], imageCount: 0, images: [], title: '[调研] 帮忙查一下', kind: 'mention_draft',
+  };
+}
+
+test('mention permission fallback uses plan mode and refuses agents without a safe mode', async () => {
+  const plan = coordinatorHarness({
+    id: 'fixture', available: true,
+    capabilities: { permissionModes: ['auto_edit', 'full_access'], workModes: ['execute', 'plan'] },
+  });
+  try {
+    await plan.coordinator.start(draftResearchContext());
+    assert.equal(plan.creates[0].workMode, 'plan');
+    assert.equal(plan.creates[0].permissionMode, 'auto_edit');
+  } finally { plan.coordinator.dispose(); }
+
+  const unsafe = coordinatorHarness({
+    id: 'fixture', available: true,
+    capabilities: { permissionModes: ['auto_edit', 'full_access'] },
+  });
+  try {
+    await assert.rejects(unsafe.coordinator.start(draftResearchContext()), /research_permission_unavailable/);
+    assert.equal(unsafe.creates.length, 0);
+  } finally { unsafe.coordinator.dispose(); }
+});
+
+test('an answer without an extracted draft is explicitly non-replyable and gets no reply source', async () => {
+  const h = coordinatorHarness();
+  try {
+    const context = draftResearchContext();
+    assert.equal(mentionDraftMetadata(context, '只有核查结论').replyable, false);
+    await h.coordinator.start(context);
+    h.finish('事实核查结论：\n只有结论，没有可回发草稿。');
+    assert.equal(h.pushes.length, 1);
+    assert.equal(h.pushes[0].length, 4, 'no sixth reply-source argument means TC29 cannot show a send button');
   } finally { h.coordinator.dispose(); }
 });
 

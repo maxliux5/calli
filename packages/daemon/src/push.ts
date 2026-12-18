@@ -1117,17 +1117,18 @@ export class PushService {
       nowMs: now,
     });
     const research = replyTarget && 'sourceChatId' in replyTarget ? replyTarget : undefined;
+    const replyableResearch = research?.replyable ? research : undefined;
     const replySource: ResearchReplySource | undefined = research
-      ? (research.chatId && research.draftReply
+      ? (replyableResearch && replyableResearch.chatId && replyableResearch.draftReply
         ? {
-          chatId: research.chatId,
-          chatName: research.chatName,
-          replyToMessageId: research.replyToMessageId,
-          sourceThreadId: research.sourceThreadId,
+          chatId: replyableResearch.chatId,
+          chatName: replyableResearch.chatName,
+          replyToMessageId: replyableResearch.replyToMessageId,
+          sourceThreadId: replyableResearch.sourceThreadId,
         }
         : undefined)
       : replyTarget;
-    const replyText = research ? research.draftReply : body;
+    const replyText = research ? replyableResearch?.draftReply ?? null : body;
     let confirmedDraftId: string | undefined;
     if (replySource && replyText && settings.appId && settings.recipient && this.isNativeMode(settings)
       && this.confirmedReplies.settings().enabled) {
@@ -1147,7 +1148,7 @@ export class PushService {
         confirmedDraftId = undefined;
       }
     }
-    this.queue.push({ record, body: card.fallback, card, settings, confirmedDraftId, research });
+    this.queue.push({ record, body: card.fallback, card, settings, confirmedDraftId, research: replyableResearch });
     void this.drain();
     return record;
   }
