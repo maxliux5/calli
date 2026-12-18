@@ -421,16 +421,20 @@ const SUP_LABEL_PATROL = labelPhrase(0x5de1, 0x68c0);
 
 export type SupervisionWakeKind = 'review-passed' | 'review-stopped' | 'closing' | 'accepted' | 'loop' | 'active' | 'patrol' | 'custom';
 
-/** Classifies daemon wake labels without copying their long goal back into the conversation. */
+function supervisionWakeHead(label: string | undefined): string {
+  return (label ?? '').split(/[·•]/)[0]?.trim() ?? '';
+}
+
+/** Classifies only the short status prefix, never the goal text after the separator. */
 export function supervisionWakeKind(label: string | undefined, mode: 'watch' | 'loop' | undefined): SupervisionWakeKind {
-  const text = label ?? '';
-  if (text.includes(SUP_LABEL_REVIEW_PASSED)) return 'review-passed';
-  if (text.includes(SUP_LABEL_REVIEW_STOPPED)) return 'review-stopped';
-  if (text.includes(SUP_LABEL_CLOSING)) return 'closing';
-  if (text.includes(SUP_LABEL_ACCEPT)) return 'accepted';
-  if (mode === 'loop' || SUP_LABEL_LOOP.some((part) => text.includes(part))) return 'loop';
-  if (text.includes(SUP_LABEL_ACTIVE)) return 'active';
-  if (text.includes(SUP_LABEL_PATROL) || !text) return 'patrol';
+  const head = supervisionWakeHead(label);
+  if (head.includes(SUP_LABEL_REVIEW_PASSED)) return 'review-passed';
+  if (head.includes(SUP_LABEL_REVIEW_STOPPED)) return 'review-stopped';
+  if (head.includes(SUP_LABEL_CLOSING)) return 'closing';
+  if (head.includes(SUP_LABEL_ACCEPT)) return 'accepted';
+  if (mode === 'loop' || SUP_LABEL_LOOP.some((part) => head.includes(part))) return 'loop';
+  if (head.includes(SUP_LABEL_ACTIVE)) return 'active';
+  if (head.includes(SUP_LABEL_PATROL) || !head) return 'patrol';
   return 'custom';
 }
 
@@ -448,7 +452,10 @@ export function channelLabel(kind: string, count: number, label?: string, mode?:
       case 'loop': return t('supervise.wakeLoop');
       case 'active': return t('supervise.wakeActive', count);
       case 'patrol': return count > 0 ? t('supervise.channelWake', count) : t('supervise.wakePatrol');
-      case 'custom': return label!.length <= 20 && !/[：:]/.test(label!) ? label!.trim() : t('supervise.wakePatrol');
+      case 'custom': {
+        const head = supervisionWakeHead(label);
+        return head.length <= 20 && !/[：:]/.test(head) ? head : t('supervise.wakePatrol');
+      }
     }
   }
   return null;

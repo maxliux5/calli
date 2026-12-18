@@ -491,7 +491,7 @@ button.tsup-dispatch-hit {
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--faint);
+  color: var(--muted);
   font: inherit;
   font-size: 0.75rem;
   line-height: 1.4;
@@ -1209,14 +1209,20 @@ button.tsup-dispatch-hit {
     width: 100%;
     gap: 0;
   }
+  .tsup-dock-capsule:has(.tsup-dock-watch-bar.is-label) {
+    width: fit-content;
+  }
   .tsup-dock-pills > .pop {
     flex: 1 1 0;
+  }
+  .tsup-dock-pills > .pop:has(.tsup-dock-watch-bar.is-label) {
+    flex: 0 0 auto;
   }
   .tsup-dock-pills > .pop:has(.tsup-dock-watch-bar.is-icon) {
     flex: 0 0 32px;
   }
   .tsup-dock-sep {
-    display: none;
+    display: block;
   }
   .tsup-dock-watch-bar,
   .tsup-dock-pill {

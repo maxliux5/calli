@@ -509,7 +509,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           if (item.data.action === 'accept') return <SupervisionAcceptLine key={item.key} data={item.data} onOpenThread={onOpenThread} />;
           if (item.data.action === 'watch') return <SupervisionWatchLine key={item.key} data={item.data} />;
           if (item.data.action === 'finish') {
-            return item.data.visibility === 'user' && item.data.summary
+            return item.data.visibility === 'user' && item.data.summary && !supervision?.hasVisibleAnswer
               ? <div key={item.key} className="row tsup-row"><div className="tsup-watch-line"><IconInfo size={13} /><span>{item.data.summary}</span></div></div>
               : null;
           }

@@ -73,62 +73,108 @@ export function patrolTurnMeta(turnItems: readonly Item[]): PatrolTurnMeta | nul
   return { category: 'update', tone: 'ok', at };
 }
 
-const ERROR_ECHO_LEAD = /\bapi\s+error\b|\bhttp\s*[45]\d{2}\b|^\s*[45]\d{2}\s+(?:bad|gateway|service|internal)/im;
-const ERROR_ECHO_GENERIC = /\b[45]\d{2}\b|\bapi\s+error\b|\bhttp\s+error\b|\bbad\s+gateway\b|\bservice\s+unavailable\b|\binternal\s+server\s+error\b|\bgateway\s+timeout\b|\brequest\s+failed\b|\berror\b|\bfailed\b|\bfailure\b|\bretrying?\b|\bretry\b/gi;
+const ERROR_ECHO_LEAD = /\bapi\s+error\b|\bhttp\s*[45]\d{2}\b|^\s*[45]\d{2}\s+(?:bad|gateway|service|internal)|\bserver-side issue\b|\btry again in a moment\b/im;
+const ERROR_ECHO_GENERIC = /\b(?:[45]\d{2}|api|http|error|failed|failure|bad|gateway|service|unavailable|internal|server|timeout|request|retrying?|retry|again|moment|issue|try|later|upstream|connect(?:ion)?|reset|refused)\b/gi;
 const echoPhrase = (...codes: number[]) => String.fromCodePoint(...codes);
 const ERROR_ECHO_PHRASES = [
   echoPhrase(0x670d, 0x52a1, 0x5f02, 0x5e38),
   echoPhrase(0x8bf7, 0x6c42, 0x5931, 0x8d25),
   echoPhrase(0x63a5, 0x53e3, 0x9519, 0x8bef),
-  echoPhrase(0x540e, 0x53f0, 0x5de1, 0x68c0),
-  echoPhrase(0x76d1, 0x7763, 0x5de1, 0x68c0),
+  echoPhrase(0x540e, 0x53f0, 0x5de1, 0x68c0, 0x5931, 0x8d25),
+  echoPhrase(0x76d1, 0x7763, 0x5de1, 0x68c0, 0x5931, 0x8d25),
   echoPhrase(0x5de1, 0x68c0, 0x5931, 0x8d25),
   echoPhrase(0x7763, 0x529e, 0x5931, 0x8d25),
   echoPhrase(0x81ea, 0x52a8, 0x91cd, 0x8bd5),
   echoPhrase(0x6b63, 0x5728, 0x91cd, 0x8bd5),
   echoPhrase(0x7a0d, 0x540e, 0x91cd, 0x8bd5),
+  echoPhrase(0x8bf7, 0x7a0d, 0x540e, 0x91cd, 0x8bd5),
   echoPhrase(0x5df2, 0x91cd, 0x8bd5),
   echoPhrase(0x91cd, 0x8bd5, 0x4e2d),
   echoPhrase(0x9519, 0x8bef, 0x8be6, 0x60c5),
   echoPhrase(0x67e5, 0x770b, 0x8be6, 0x60c5),
-];
+].sort((a, b) => b.length - a.length);
 
 function normalizeEchoText(text: string): string {
   return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
 }
 
+/** Removes complete nested JSON error objects without consuming a Chinese conclusion after them. */
+function removeJsonErrorObjects(text: string): string {
+  let out = '';
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('{', cursor);
+    if (start < 0) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{') depth++;
+      else if (ch === '}' && --depth === 0) { end = i; break; }
+    }
+    if (end < 0) break;
+    out += text.slice(cursor, start) + ' ';
+    cursor = end + 1;
+  }
+  return out + text.slice(cursor);
+}
+
+function hasHanText(text: string): boolean {
+  return [...text].some((ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code >= 0x4e00 && code <= 0x9fff;
+  });
+}
+
 /**
  * A failed supervision wake can contain both the native error notice and the provider error
- * pasted into an assistant message. Hide only that second echo; structured reports and any
- * substantial explanation remain in the conversation.
+ * pasted into an assistant message. Hide only technical echoes; any remaining Chinese conclusion
+ * or decision request is substantive and stays visible.
  */
 export function isDuplicateErrorEcho(turnItems: readonly Item[], assistant: Extract<Item, { kind: 'assistant' }>): boolean {
   const errors = turnItems.filter((it): it is Extract<Item, { kind: 'error' }> => it.kind === 'error' && !it.sessionInUse);
   const text = assistant.text.trim();
-  if (!errors.length || !text || /```|^\s*\|.*\|/m.test(text)) return false;
+  if (!errors.length || !text || NEEDS_YOU_RE.test(text) || /^\s*\|.*\|/m.test(text)) return false;
 
   const rawMessages = errors.flatMap((error) => [error.message, error.detail ?? '', error.summary ?? ''])
-    .filter((message) => message.trim().length >= 4)
+    .filter((message) => message.trim())
     .sort((a, b) => b.length - a.length);
   const normalizedText = normalizeEchoText(text);
-  const normalizedAllMessages = errors.flatMap((error) => [error.message, error.detail ?? '', error.summary ?? ''])
-    .map(normalizeEchoText)
-    .filter(Boolean);
+  const normalizedAllMessages = rawMessages.map(normalizeEchoText).filter(Boolean);
   const identicalWholeMessage = normalizedAllMessages.some((message) => message === normalizedText);
   const exactMessage = identicalWholeMessage || rawMessages.some((message) => normalizedText.includes(normalizeEchoText(message)));
   const phraseLead = ERROR_ECHO_PHRASES.some((phrase) => text.includes(phrase));
   if (!exactMessage && !ERROR_ECHO_LEAD.test(text) && !phraseLead) return false;
 
-  let residual = text;
+  let residual = removeJsonErrorObjects(text);
   for (const message of rawMessages) residual = residual.split(message).join(' ');
   for (const phrase of ERROR_ECHO_PHRASES) residual = residual.split(phrase).join(' ');
-  residual = residual.replace(ERROR_ECHO_GENERIC, ' ').replace(/https?:\/\/\S+/g, ' ');
+  residual = residual
+    .replace(/```(?:json)?/gi, ' ')
+    .replace(/\brequest[_-]?id\s*[:=]\s*["']?[\w.-]+/gi, ' ')
+    .replace(/\bcode\s*=\s*["']?[\w.-]+/gi, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}:\d+\b/g, ' ')
+    .replace(ERROR_ECHO_GENERIC, ' ');
+  // Generic Chinese retry wording was removed above. Every remaining Han character is treated as
+  // a real conclusion rather than risking a short decision sentence being hidden by a length cap.
+  if (hasHanText(residual)) return false;
+
   let normalizedResidual = normalizeEchoText(residual);
   for (const message of rawMessages) {
     const normalizedMessage = normalizeEchoText(message);
     if (normalizedMessage) normalizedResidual = normalizedResidual.split(normalizedMessage).join('');
   }
-  return normalizedResidual.length < 24;
+  return normalizedResidual.length < 16;
 }
 
 function supervisionFirstUser(items: readonly Item[]): Extract<Item, { kind: 'user' }> | null {
@@ -148,10 +194,6 @@ export function supervisionTurnHasBlocker(items: readonly Item[]): boolean {
     if (it.kind === 'supervision' && it.data.action === 'finish' && it.data.visibility === 'user') return true;
     return false;
   });
-}
-
-function hasVisibleAssistantAnswer(items: readonly Item[]): boolean {
-  return items.some((it) => it.kind === 'assistant' && Boolean(it.text.trim()) && !isDuplicateErrorEcho(items, it));
 }
 
 /** Items moved into the expandable process timeline for an automatic supervision wake. */
@@ -192,6 +234,7 @@ export interface SupervisionTurnModel {
   processKeys: Set<string>;
   hiddenAssistantKeys: Set<string>;
   hiddenActionKeys: Set<string>;
+  hasVisibleAnswer: boolean;
   channelNoteHidden: boolean;
   at: string;
   summary: string;
@@ -242,7 +285,7 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
   if (!wake) {
     return {
       wake: false, source: null, foldable: false, processItems: [], processKeys: new Set(),
-      hiddenAssistantKeys: new Set(), hiddenActionKeys: new Set(), channelNoteHidden: false,
+      hiddenAssistantKeys: new Set(), hiddenActionKeys: new Set(), hasVisibleAnswer: false, channelNoteHidden: false,
       at: '', summary: '', counts: emptyCounts,
     };
   }
@@ -250,11 +293,21 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
   const hiddenAssistants = items.filter((it): it is Extract<Item, { kind: 'assistant' }> =>
     it.kind === 'assistant' && isDuplicateErrorEcho(items, it));
   const hiddenAssistantKeys = new Set(hiddenAssistants.map((it) => it.key));
-  const hiddenTexts = new Set(hiddenAssistants.map((it) => it.text.trim()));
   const assistantCount = items.filter((it) => it.kind === 'assistant' && it.text.trim()).length;
-  const hiddenActionKeys = new Set(items.filter((it) => it.kind === 'actions' && (
-    (assistantCount === 1 && hiddenAssistantKeys.size === 1) || hiddenTexts.has(it.text.trim())
-  )).map((it) => it.key));
+  const allAssistantsAreEchoes = assistantCount > 0 && hiddenAssistantKeys.size === assistantCount;
+  const hiddenActionKeys = new Set(items.filter((it) => it.kind === 'actions' && allAssistantsAreEchoes).map((it) => it.key));
+  const hasVisibleAnswer = items.some((it) =>
+    it.kind === 'assistant' && Boolean(it.text.trim()) && !hiddenAssistantKeys.has(it.key));
+
+  const processItems = items.filter(isBackgroundProcessItem);
+  const processKeys = new Set(processItems.map((it) => it.key));
+  // Folding must be a whitelist, not an action blacklist: any other card, marker, answer or action
+  // row stays in the ordinary turn instead of disappearing with a background group.
+  const hasUnhandledVisibleItem = items.some((it, index) => {
+    if (index === 0) return false;
+    if (processKeys.has(it.key) || hiddenAssistantKeys.has(it.key) || hiddenActionKeys.has(it.key)) return false;
+    return !(it.kind === 'supervision' && it.data.action === 'finish');
+  });
 
   const blocker = supervisionTurnHasBlocker(items);
   const settled = items.some((it) =>
@@ -263,16 +316,13 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
     || (it.kind === 'work' && it.done)
     || it.kind === 'stopped'
     || (it.kind === 'supervision' && it.data.action === 'finish'));
-  const foldable = settled && !blocker && (Boolean(silentSupervisionTurn(items)) || !hasVisibleAssistantAnswer(items));
-  const processItems = items.filter(isBackgroundProcessItem);
-  const processKeys = new Set(processItems.map((it) => it.key));
+  const foldable = settled && !blocker && !hasUnhandledVisibleItem
+    && (Boolean(silentSupervisionTurn(items)) || !hasVisibleAnswer);
   const source = foldable ? null : patrolTurnMeta(items);
   const at = latestStamp(items);
   const finish = [...items].reverse().find((it): it is Extract<Item, { kind: 'supervision' }> & { data: Extract<SupervisionAction, { action: 'finish' }> } =>
     it.kind === 'supervision' && it.data.action === 'finish' && Boolean(it.data.summary?.trim()));
-  const shortAnswer = items.find((it): it is Extract<Item, { kind: 'assistant' }> =>
-    it.kind === 'assistant' && Boolean(it.text.trim()) && !hiddenAssistantKeys.has(it.key));
-  const summary = finish?.data.summary?.trim() || (foldable ? shortAnswer?.text.trim() || '' : '');
+  const summary = hasVisibleAnswer ? '' : finish?.data.summary?.trim() || '';
 
   return {
     wake: true,
@@ -282,6 +332,7 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
     processKeys,
     hiddenAssistantKeys,
     hiddenActionKeys,
+    hasVisibleAnswer,
     channelNoteHidden: foldable || source !== null || processItems.length > 0,
     at,
     summary,

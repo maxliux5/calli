@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { Api, Thread } from '../src/api';
@@ -469,4 +470,112 @@ test('bottom watch control is one compact capsule segment, with a short label on
   assert.match(suppressed, /tsup-dock-watch-bar is-label/);
   assert.doesNotMatch(suppressed, /tsup-dock-sep/, 'no orphan separator when the entire bucket row is suppressed');
   assert.doesNotMatch(suppressed, /class="tsup-dock-pill(?:\s|")/, 'no status segment when the entire bucket row is suppressed');
+});
+
+test('P0-1: every unhandled visible item blocks whole-turn background folding', () => {
+  const kinds = [
+    'fork', 'changes', 'plan', 'proposal', 'notice', 'agent-warning', 'voice-recap',
+    'handover-summary', 'model-switch', 'quota-resume', 'turn-retry', 'actions', 'assistant',
+  ];
+  for (const kind of kinds) {
+    const turnId = `visible-${kind}`;
+    const extra = kind === 'assistant'
+      ? assistantItem(turnId, '这是需要保留的正式结论。')
+      : { kind, key: `extra-${kind}`, turnId, ...(kind === 'proposal' || kind === 'plan' ? { done: true } : {}) } as Item;
+    const finish: Item = {
+      kind: 'supervision', key: `finish-${kind}`, turnId,
+      data: { action: 'finish', visibility: 'silent', summary: '后台完成', at: '2026-12-18T14:05:00.000Z' },
+    };
+    const items: Item[] = [wakeUser(turnId), finish, extra];
+    const model = supervisionTurnModel(items);
+    assert.equal(model.foldable, false, `${kind} must prevent folding`);
+    assert.ok(visibleSupervisionItems(items, model).some((item) => item.key === extra.key), `${kind} remains renderable`);
+  }
+
+  const turnId = 'visible-branch';
+  const branch: Item = {
+    kind: 'supervision', key: 'branch-visible', turnId,
+    data: { action: 'branch', targetId: 'b-visible', targetTitle: '分支 B', wake: 'created', at: '2026-12-18T14:06:00.000Z' },
+  };
+  const model = supervisionTurnModel([wakeUser(turnId), branch]);
+  assert.equal(model.foldable, false);
+  assert.equal(model.processKeys.has(branch.key), false);
+});
+
+test('P0-2: Chinese decisions and conclusions survive error-echo filtering', () => {
+  const error: Item = { kind: 'error', key: 'err-cn', turnId: 'cn', message: '502 Bad Gateway' };
+  const samples = [
+    '后台巡检发现分支 A 构建失败，已暂停，请确认是否回滚。',
+    '后台巡检失败，请确认是否回滚。',
+    'API Error: 502 Bad Gateway\n\n已暂停发布，需要你拍板是否切换备用节点。',
+    'API Error: 502 Bad Gateway\n\n已暂停发布，建议先回滚到上一个稳定版本并检查迁移。',
+  ];
+  for (const [index, text] of samples.entries()) {
+    const assistant = assistantItem(`cn-${index}`, text) as Extract<Item, { kind: 'assistant' }>;
+    assert.equal(isDuplicateErrorEcho([wakeUser('cn'), error, assistant], assistant), false, text);
+  }
+
+  const retryOnly = assistantItem('cn-retry', '后台巡检失败，请稍后重试。') as Extract<Item, { kind: 'assistant' }>;
+  assert.equal(isDuplicateErrorEcho([wakeUser('cn'), error, retryOnly], retryOnly), true, 'pure retry wording remains an echo');
+});
+
+test('P0-2: nested JSON and local technical 502 payloads are removed before the residual check', () => {
+  const turnId = 'json-error';
+  const error: Item = { kind: 'error', key: 'err-json', turnId, message: '502 Bad Gateway' };
+  const json = JSON.stringify({
+    type: 'error',
+    error: { type: 'api_error', message: 'Bad Gateway', request_id: 'req_1234567890abcdef' },
+  });
+  const samples = [
+    `API Error: 502 ${json}`,
+    'API Error: 502 Bad Gateway (server-side issue, try again in a moment) at http://127.0.0.1:43210/v1/messages',
+    `HTTP 502\nrequest_id=req_abcdef123456\ncode=upstream_error`,
+  ];
+  for (const [index, text] of samples.entries()) {
+    const assistant = assistantItem(`${turnId}-${index}`, text) as Extract<Item, { kind: 'assistant' }>;
+    assert.equal(isDuplicateErrorEcho([wakeUser(turnId), error, assistant], assistant), true, text);
+  }
+});
+
+test('P1-4: all actions are hidden only when every assistant message is an error echo', () => {
+  const turnId = 'multi-echo';
+  const firstText = 'API Error: 502 Bad Gateway';
+  const secondText = 'HTTP 503 Service Unavailable';
+  const first = assistantItem(turnId, firstText);
+  const second = assistantItem(turnId, secondText);
+  const errors: Item[] = [
+    { kind: 'error', key: 'err-502', turnId, message: '502 Bad Gateway' },
+    { kind: 'error', key: 'err-503', turnId, message: '503 Service Unavailable' },
+  ];
+  const actions: Item[] = [
+    { kind: 'actions', key: 'act-1', turnId, text: firstText },
+    { kind: 'actions', key: 'act-2', turnId, text: secondText },
+  ];
+  const model = supervisionTurnModel([wakeUser(turnId), ...errors, first, second, ...actions]);
+  assert.deepEqual([...model.hiddenActionKeys].sort(), ['act-1', 'act-2']);
+});
+
+test('P1-1: a visible answer suppresses duplicate user-finish summary and process summary', () => {
+  const turnId = 'finish-with-answer';
+  const finish: Item = {
+    kind: 'supervision', key: 'finish-user-answer', turnId,
+    data: { action: 'finish', visibility: 'user', summary: '验收已完成', at: '2026-12-18T14:07:00.000Z' },
+  };
+  const answer = assistantItem(turnId, '验收已完成，测试全部通过。');
+  const model = supervisionTurnModel([wakeUser(turnId), finish, answer]);
+  assert.equal(model.hasVisibleAnswer, true);
+  assert.equal(model.summary, '');
+
+  const withoutAnswer = supervisionTurnModel([wakeUser('finish-only'), { ...finish, key: 'finish-only', turnId: 'finish-only' }]);
+  assert.equal(withoutAnswer.hasVisibleAnswer, false);
+  assert.equal(withoutAnswer.summary, '验收已完成');
+});
+
+test('P1-2/P1-3: process contrast and mobile watch/separator CSS remain explicit', () => {
+  const css = readFileSync(new URL('../src/components/supervision-feed.css', import.meta.url), 'utf8');
+  const processRule = css.match(/\.tsup-process-toggle\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(processRule, /color:\s*var\(--muted\)/);
+  const mobile = css.slice(css.indexOf('@media (max-width: 640px)'));
+  assert.match(mobile, /\.tsup-dock-capsule:has\(\.tsup-dock-watch-bar\.is-label\)\s*\{[^}]*width:\s*fit-content/s);
+  assert.match(mobile, /\.tsup-dock-sep\s*\{\s*display:\s*block;/);
 });

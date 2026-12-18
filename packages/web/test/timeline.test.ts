@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { channelLabel, channelRows, turnChannel } from '../src/timeline.js';
+import { channelLabel, channelRows, supervisionWakeKind, turnChannel } from '../src/timeline.js';
 import {
   buildTimeline,
   errorSummary,
@@ -1326,10 +1326,20 @@ test('supervision wake labels keep a short status and never repeat the long goal
   assert.equal(channelLabel('supervise', 2, `循环唤醒 · ${longGoal}`, 'loop'), '循环唤醒');
   assert.equal(channelLabel('supervise', 2, `自动盲审通过 · 2 个分支待验收`, 'watch'), '自动盲审通过');
   assert.equal(channelLabel('supervise', 2, `自动盲审熔断 · 2 个分支待介入`, 'watch'), '自动盲审熔断');
-  assert.equal(channelLabel('supervise', 2, `督办巡检 · 2 个分支有新动态`, 'watch'), '督办巡检 · 2 个分支有新动态');
   const patrol = channelLabel('supervise', 2, `督办巡检 · ${longGoal}`, 'watch');
-  assert.equal(patrol, '督办巡检 · 2 个接力分支');
+  assert.equal(channelLabel('supervise', 2, `督办巡检 · ${longGoal}`, 'watch'), '督办巡检 · 2 个接力分支');
   assert.ok(!patrol?.includes('很长的任务目标'));
+});
+
+test('supervision wake classification reads only the short status prefix', () => {
+  assert.equal(supervisionWakeKind('督办巡检 · 跟进任务，只在验收完成时汇报', 'watch'), 'patrol');
+  assert.equal(supervisionWakeKind('督办巡检 · 自动盲审通过后再验收', 'watch'), 'patrol');
+  assert.equal(supervisionWakeKind('循环唤醒 · 核对验收结果', 'watch'), 'loop');
+  assert.equal(supervisionWakeKind('督办收尾 · 等待盲审通过', 'watch'), 'closing');
+  assert.equal(supervisionWakeKind('自动盲审熔断 · 等待验收', 'watch'), 'review-stopped');
+  assert.equal(supervisionWakeKind('督办验收 · 跟进收尾目标', 'loop'), 'accepted', 'explicit acceptance head wins over loop mode');
+  assert.equal(channelLabel('supervise', 2, '督办巡检 · 2 个分支有新动态', 'watch'), '督办巡检 · 2 个接力分支');
+  assert.equal(channelLabel('supervise', 2, '自定义状态 · 跟进直到验收完成', 'watch'), '自定义状态');
 });
 
 test('a mixed batch keeps its parts in order: a person\'s words stay words, the rest are quiet lines', () => {
