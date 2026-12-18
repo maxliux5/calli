@@ -566,6 +566,8 @@ export class TopicSupervision {
   private readonly pushedTurnIds = new Set<string>();
   private readonly ownerLastPushedAt = new Map<string, number>();
   private readonly pendingChildNotices = new Map<string, { seq: number; text: string }>();
+  /** In-flight spawns counted synchronously before their first await, keyed by topic root. */
+  private readonly reservedBranchSlots = new Map<string, number>();
   private readonly checking = new Set<string>();
   private readonly userSpokeAt = new Map<string, number>();
   private readonly reviewJournal: ReviewJournal;
@@ -1028,7 +1030,7 @@ export class TopicSupervision {
   }
 
   /** Enforces single-level supervision: pure workers (dispatched sub-agents or side-chat asks) cannot dispatch or steer branches. */
-  private assertIsTopicSupervisor(owner: string) {
+  assertIsTopicSupervisor(owner: string) {
     if (owner === 'operator') throw new HttpError(403, 'supervision commands require thread-scoped credentials');
     const ownerThread = this.manager.getThread(owner);
     if (isPureWorkerBranch(ownerThread)) {
@@ -1554,13 +1556,32 @@ export class TopicSupervision {
     };
   }
 
-  /** Counts active (non-archived) child branches in the topic family to prevent runaway fork loops. */
-  private assertBranchQuota(owner: string): void {
+  /** Counts active child branches plus spawns that have not created their thread yet. */
+  private assertBranchQuota(owner: string, swarm = false, rootId?: string): void {
     const listing = this.manager.forkFamilyList(owner);
-    const activeBranches = listing.threads.filter((t) => !t.archived && !t.remote && t.kind !== 'root').length;
-    if (activeBranches >= MAX_ACTIVE_TOPIC_BRANCHES) {
+    const activeBranches = listing.threads.filter((t) => !t.archived && !t.remote && t.kind !== 'root'
+      // A swarm batch can contain up to 12 tasks and several sequential batches. Its own scheduler
+      // owns concurrency; idle finished branches must not consume the running-branch quota.
+      && (!swarm || t.status === 'running')).length;
+    const reserved = this.reservedBranchSlots.get(rootId ?? listing.rootId) ?? 0;
+    if (activeBranches + reserved >= MAX_ACTIVE_TOPIC_BRANCHES) {
       throw new HttpError(409, `同话题活跃接力分支已达上限（${MAX_ACTIVE_TOPIC_BRANCHES}），请先归档或复用既有分支`);
     }
+  }
+
+  /** Reserves one slot without awaiting, so concurrent spawns cannot all pass the same count. */
+  private reserveBranchSlot(ownerThread: ThreadRecord, swarm: boolean): () => void {
+    const rootId = ownerThread.forkGroup || ownerThread.id;
+    this.assertBranchQuota(ownerThread.id, swarm, rootId);
+    this.reservedBranchSlots.set(rootId, (this.reservedBranchSlots.get(rootId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const count = (this.reservedBranchSlots.get(rootId) ?? 1) - 1;
+      if (count > 0) this.reservedBranchSlots.set(rootId, count);
+      else this.reservedBranchSlots.delete(rootId);
+    };
   }
 
   /** Spawns a new grouped sub-branch in the same topic so the main chat can delegate work cleanly. */
@@ -1571,12 +1592,28 @@ export class TopicSupervision {
     opts: { review?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const ownerThread = this.assertIsTopicSupervisor(owner);
-    this.assertBranchQuota(owner);
+    const releaseSlot = this.reserveBranchSlot(ownerThread, input.swarm === true);
+    try {
+      return await this.spawnWithReservedSlot(ownerThread, input, signal, opts);
+    } finally {
+      releaseSlot();
+    }
+  }
+
+  private async spawnWithReservedSlot(
+    ownerThread: ThreadRecord,
+    input: Record<string, unknown>,
+    signal?: AbortSignal,
+    opts: { review?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    const owner = ownerThread.id;
     const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (!text) throw new HttpError(400, '--text-file (or --text) with non-empty task is required');
     if (text.length > 16_000) throw new HttpError(400, 'task exceeds 16000 characters');
     const doneWhen = parseDoneWhen(input.doneWhen);
-    const firstMessage = doneWhen
+    // Swarm text already contains its acceptance criteria; appending them here a second time would
+    // both duplicate the prompt and push a validated 16k task over the spawn limit.
+    const firstMessage = doneWhen && input.swarm !== true
       ? `${text}\n\n验收要点：\n${doneWhen}\n完成后请逐条给出可核验的证据，并以 \`[进度] 待验收：...\` 结尾。`
       : text;
     const tag = typeof input.tag === 'string' && input.tag.trim() ? clip(input.tag.trim(), 40) : '接力';
@@ -1605,7 +1642,7 @@ export class TopicSupervision {
       const defaults = this.dispatchSettings();
       const policy = resolveDispatchPolicy(defaults, owner);
       const policyAvailable = Boolean(policy && agents.some((a) => a.id === policy.choice.agent));
-      if (!forceChoose && policy && policyAvailable && policy.direct) {
+      if (!forceChoose && policy && policyAvailable && (policy.direct || input.swarm === true)) {
         agent = policy.choice.agent;
         const pref = preferences[agent];
         if (requestedModel === undefined) {
@@ -1630,7 +1667,7 @@ export class TopicSupervision {
         }
         remembered = policy.choice;
         rememberedScope = policy.scope;
-      } else if (forceChoose || agents.length > 1 || (policy && policyAvailable && !policy.direct)) {
+      } else if (input.swarm !== true && (forceChoose || agents.length > 1 || (policy && policyAvailable && !policy.direct))) {
         const defaultHint = policy && policyAvailable ? policy.choice : null;
         const initialWorktree = input.worktree === true || (input.worktree === undefined && Boolean(defaultHint?.worktree));
         const choice = await this.askDispatchTarget(owner, text, agents, preferences, defaultHint, initialWorktree, signal);
@@ -1700,6 +1737,7 @@ export class TopicSupervision {
         forkKind: 'fork',
         forkTag: tag,
         supervised: true,
+        ...(input.swarm === true ? { swarm: true, awaitStart: true } : {}),
         ...(branchName ? { branchName } : {}),
         agent: agent!,
         ...(forkModel !== undefined ? { model: forkModel } : {}),
@@ -1900,8 +1938,8 @@ export class TopicSupervision {
    */
   async takeover(owner: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
     const targetId = String(input.target ?? '').trim();
-    const { target } = this.assertCanSupervise(owner, targetId);
-    this.assertBranchQuota(owner);
+    const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
+    this.assertBranchQuota(owner, false, ownerThread.forkGroup || ownerThread.id);
     const rawText = typeof input.text === 'string' ? input.text.trim() : '';
     if (rawText.length > 16_000) throw new HttpError(400, 'instruction exceeds 16000 characters');
     const text = rawText || '接手上一分支未完成的工作并继续推进，先核对现状再补齐验证。';

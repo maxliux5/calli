@@ -173,7 +173,7 @@ export class AutoRetry {
         const ended = events.find(e => e.type === 'turn.done' || e.type === 'turn.error');
         const code = typeof failed?.data.code === 'string' ? failed.data.code : null;
         if (!start || !failed || !isTransientTurnError(code, String(failed.data.message ?? ''), ended?.data.stopReason as string | undefined)
-          || start.data.handover || start.data.control || start.data.imported || start.data.fromTerminal) { this.drop(id); continue; }
+          || start.data.handover || start.data.control || start.data.imported || start.data.fromTerminal || start.data.swarm) { this.drop(id); continue; }
         const current = this.watches()[id];
         if (!current || current.failedTurn !== last) continue;
         if (current.attempts >= this.maxAttempts()) {

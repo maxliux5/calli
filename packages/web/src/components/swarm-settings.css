@@ -1,0 +1,222 @@
+.swarm-settings {
+  margin-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.swarm-numbers {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 4px 0 12px;
+}
+
+.swarm-number {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.swarm-choice {
+  max-width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  font-size: 12px;
+}
+
+.swarm-choice > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.swarm-roles-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 0 4px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.swarm-roles-head small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.swarm-tier {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+}
+
+.swarm-tier-name {
+  min-width: 0;
+  font-size: 12px;
+}
+
+.swarm-tier-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  min-width: 0;
+}
+
+.swarm-control {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.swarm-control > small {
+  padding-left: 2px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.swarm-control .swarm-choice {
+  width: 100%;
+}
+
+.swarm-menu {
+  width: min(320px, calc(100vw - 32px));
+}
+
+.swarm-custom-value {
+  display: flex;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.swarm-custom-value input {
+  min-width: 0;
+  flex: 1;
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.swarm-custom-value button {
+  flex: none;
+}
+
+.swarm-breakers {
+  margin-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.swarm-status-line {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 340px;
+  min-height: 30px;
+  padding: 0 3px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.swarm-status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.swarm-status-action {
+  flex: none;
+  min-height: 28px;
+  padding: 2px 4px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.swarm-status-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.swarm-status-line.halted {
+  color: var(--danger);
+}
+
+@media (max-width: 720px) {
+  .swarm-tier {
+    grid-template-columns: 1fr;
+    gap: 5px;
+  }
+
+  .topbar:has(.swarm-status-line) {
+    position: relative;
+  }
+
+  .topbar-title-pill:has(.swarm-status-line) {
+    /* A backdrop filter would make the narrow title pill the positioning containing block. */
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+
+  .swarm-status-line {
+    position: absolute;
+    top: calc(100% - 2px);
+    left: 12px;
+    right: 12px;
+    z-index: var(--z-thread-peek);
+    max-width: none;
+    min-height: 34px;
+    padding: 0 10px;
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-pill);
+  }
+
+  .swarm-status-text {
+    flex: 1;
+  }
+}
+
+@media (max-width: 480px) {
+  .swarm-numbers {
+    gap: 7px;
+  }
+
+  .swarm-number {
+    font-size: 11px;
+  }
+
+  .swarm-tier-controls {
+    gap: 4px;
+  }
+
+  .swarm-choice {
+    padding-inline: 7px;
+  }
+
+  .swarm-status-line {
+    gap: 2px;
+  }
+
+  .swarm-status-action {
+    min-height: 34px;
+    padding-inline: 3px;
+  }
+}

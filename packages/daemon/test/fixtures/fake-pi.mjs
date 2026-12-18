@@ -364,6 +364,11 @@ rl.on('line', (line) => {
       running = true;
       reply({ disposition: 'started' });
       out({ type: 'agent_start' });
+      if (askBody.includes('swarm-403')) {
+        out({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: '403 Access denied by swarm test fixture' } });
+        running = false;
+        return out({ type: 'agent_settled', aborted: false });
+      }
       if (askBody.includes('wait-first')) {
         out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() } });
         pendingFirstOutput = setTimeout(() => {

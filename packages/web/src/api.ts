@@ -1070,6 +1070,44 @@ export interface StreamBridgeCapability {
   temporaryMegabytes: number;
 }
 
+export interface SwarmTierTarget {
+  agent?: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface SwarmSettings {
+  enabled: boolean;
+  maxConcurrentRead: number;
+  maxConcurrentWrite: number;
+  maxTasksPerBatch: number;
+  tiers: {
+    director?: SwarmTierTarget;
+    codeWorker?: SwarmTierTarget;
+    readWorker?: SwarmTierTarget;
+    reviewer?: SwarmTierTarget;
+  };
+  circuitBreaker: { throttleOn429: boolean; haltOn403: boolean };
+}
+
+export interface SwarmBatchView {
+  id: string;
+  status: 'running' | 'completed' | 'partial' | 'cancelled';
+  breakerState: 'closed' | 'throttled' | 'halted';
+  total: number;
+  queued: number;
+  running: number;
+  completed: number;
+  error: { message: string; threadId: string | null } | null;
+  lastTrip: { kind: '403' | '429'; message: string; threadId: string | null } | null;
+  tasks: Array<{ id: string; tag: string; status: string; threadId: string | null; error: string | null }>;
+}
+
+export interface SwarmBatchList {
+  batches: SwarmBatchView[];
+  active: SwarmBatchView[];
+}
+
 export interface AgentInfo {
   id: string;
   label: string;
@@ -1578,6 +1616,11 @@ export class Api {
   patchDraftModelPreference(agent: string, patch: ModelPreferencePatch): Promise<DraftModelPreference> { return this.request('PATCH', '/api/draft-model-preferences', { agent, ...patch }, { keepalive: true }); }
   dispatchSettings(): Promise<DispatchDefaultsSettings> { return this.request('GET', '/api/dispatch-settings'); }
   patchDispatchSettings(patch: DispatchDefaultsPatch): Promise<DispatchDefaultsSettings> { return this.request('PATCH', '/api/dispatch-settings', patch); }
+  swarmSettings(): Promise<SwarmSettings> { return this.request('GET', '/api/settings/swarm'); }
+  saveSwarmSettings(value: SwarmSettings): Promise<SwarmSettings> { return this.request('PUT', '/api/settings/swarm', value); }
+  swarmBatches(threadId: string): Promise<SwarmBatchList> { return this.request('GET', `/api/threads/${encodeURIComponent(threadId)}/related/swarm`); }
+  cancelSwarmBatch(threadId: string, batchId: string): Promise<SwarmBatchView> { return this.request('POST', `/api/threads/${encodeURIComponent(threadId)}/related/swarm/${encodeURIComponent(batchId)}/cancel`, {}); }
+  resetSwarmBreaker(threadId: string, batchId: string): Promise<SwarmBatchView> { return this.request('POST', `/api/threads/${encodeURIComponent(threadId)}/related/swarm/${encodeURIComponent(batchId)}/reset-breaker`, {}); }
   personalSettings(): Promise<PersonalSettings> { return this.request('GET', '/api/personal/settings'); }
   superagentSettings(): Promise<SuperagentSettings> { return this.request('GET', '/api/personal/superagent/settings'); }
   saveSuperagentSettings(value: Partial<SuperagentSettings>): Promise<SuperagentSettings> { return this.request('PUT', '/api/personal/superagent/settings', value); }

@@ -283,6 +283,10 @@ export class ContextReferences {
     if (input.op === 'related.accept') return this.manager.topicSupervision.accept(owner, input);
     if (input.op === 'related.review') return this.manager.topicSupervision.startReview(owner, input, signal);
     if (input.op === 'related.spawn') return this.manager.topicSupervision.spawn(owner, input, signal);
+    if (input.op === 'related.swarm.create') return this.manager.swarm.create(owner, input);
+    if (input.op === 'related.swarm.status') return this.manager.swarm.list(owner);
+    if (input.op === 'related.swarm.cancel') return this.manager.swarm.cancelQueued(owner, String(input.batchId ?? ''));
+    if (input.op === 'related.swarm.reset') return this.manager.swarm.resetBreaker(owner, String(input.batchId ?? ''));
     if (input.op === 'related.takeover') return this.manager.topicSupervision.takeover(owner, input);
     if (input.op === 'related.stop') return this.manager.topicSupervision.stop(owner, input);
     if (input.op === 'related.watch') return this.manager.topicSupervision.watch(owner, input);

@@ -1,12 +1,14 @@
 import { useState, type ReactNode } from 'react';
-import type { Thread } from '../api';
+import type { Api, Thread } from '../api';
 import { copyText } from '../clipboard';
 import { t } from '../i18n';
 import { folderName } from '../paths';
 import { IconCheck, IconCopy } from './icons';
 import { Popover } from './Popover';
+import { SwarmStatusLine } from './SwarmStatusLine';
 
 interface Props {
+  api: Api;
   thread: Thread;
   agent: string;
   /** The machine, when it is not the hub's own. */
@@ -20,7 +22,7 @@ interface Props {
  * project (and the branch of a worktree, and the machine when it is another one) on hover, and
  * opening the full path, agent and the command to continue in a terminal, each one copyable.
  */
-export function ThreadPlace({ thread, agent, host, title }: Props) {
+export function ThreadPlace({ api, thread, agent, host, title }: Props) {
   const project = thread.scratch ? t('projects.none') : folderName(thread.worktree?.of ?? thread.cwd);
   const rows: Array<{ id: string; label: string; value: string; mono?: boolean }> = [
     { id: 'dir', label: t('place.directory'), value: thread.cwdReal || thread.cwd, mono: true },
@@ -29,7 +31,7 @@ export function ThreadPlace({ thread, agent, host, title }: Props) {
     { id: 'agent', label: t('place.agent'), value: agent },
     ...(thread.resumeCommand ? [{ id: 'resume', label: t('place.resume'), value: thread.resumeCommand, mono: true }] : []),
   ];
-  return (
+  return <>
     <Popover
       label={t('place.details')}
       placement="below"
@@ -47,7 +49,8 @@ export function ThreadPlace({ thread, agent, host, title }: Props) {
     >
       {() => rows.map(row => <PlaceRow key={row.id} {...row} />)}
     </Popover>
-  );
+    <SwarmStatusLine api={api} threadId={thread.id} />
+  </>;
 }
 
 function PlaceRow({ label, value, mono }: { label: string; value: string; mono?: boolean }) {

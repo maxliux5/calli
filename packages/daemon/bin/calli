@@ -23,6 +23,10 @@ calli related
 calli related answer THREAD_ID --request-id ID (--recommended | --option-id OPT | --answers-file FILE|-) [--reason TEXT]
 calli related say THREAD_ID --text-file FILE|- [--interrupt]
 calli related spawn [--tag TAG] [--branch SLUG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--choose] [--worktree] [--done CRITERION ...] (--text TEXT | --text-file FILE|-)
+calli related swarm --spec <json-file|->
+calli related swarm status
+calli related swarm cancel BATCH_ID
+calli related swarm reset BATCH_ID
 calli related takeover THREAD_ID [--tag TAG] [--branch SLUG] [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE] [--worktree] [--interrupt] [--done CRITERION ...] [--text TEXT | --text-file FILE|-]
 calli related accept THREAD_ID [--note TEXT]
 calli related review THREAD_ID [--agent ID] [--model ID] [--effort LEVEL] [--permission MODE]
@@ -342,6 +346,37 @@ try {
       if (!input.text) throw new Error('Give --text TEXT or --text-file FILE|- for the spawned branch task.');
       // Without a remembered target, spawn may wait for the person on the dispatch choice card.
       send(input, true, 600000);
+    } else if (sub === 'swarm') {
+      const action = ['status', 'cancel', 'reset'].includes(rest[0]) ? rest.shift() : 'create';
+      if (action === 'create') {
+        const input = { op: 'related.swarm.create' };
+        let specFile;
+        while (rest.length) {
+          const flag = rest.shift();
+          if (flag !== '--spec') throw new Error('Use calli related swarm --spec <json-file|->.');
+          if (specFile !== undefined) throw new Error('Duplicate argument: --spec');
+          specFile = rest.shift();
+          if (!specFile) throw new Error('Missing value: --spec');
+        }
+        if (!specFile) throw new Error('Give --spec <json-file|-> with goal and tasks.');
+        let spec;
+        try {
+          spec = JSON.parse(readFileSync(specFile === '-' ? 0 : specFile, 'utf8'));
+        } catch {
+          throw new Error('--spec must contain valid JSON');
+        }
+        if (Array.isArray(spec)) spec = { tasks: spec };
+        if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw new Error('--spec must be an object with a tasks array.');
+        Object.assign(input, spec, { op: 'related.swarm.create' });
+        send(input, true, 600000);
+      } else if (action === 'status') {
+        if (rest.length) throw new Error('Use calli related swarm status.');
+        send({ op: 'related.swarm.status' }, true);
+      } else {
+        const batchId = rest.shift();
+        if (!batchId || batchId.startsWith('--') || rest.length) throw new Error(`Use calli related swarm ${action} BATCH_ID.`);
+        send({ op: action === 'cancel' ? 'related.swarm.cancel' : 'related.swarm.reset', batchId }, true);
+      }
     } else if (sub === 'takeover') {
       const target = rest.shift();
       if (!target || target.startsWith('--')) throw new Error('Give a thread ID from calli related.');
@@ -429,7 +464,7 @@ try {
       if (!input.visibility || !input.summary) throw new Error('Use calli related finish --visibility silent|user --summary TEXT.');
       send(input, true);
     } else {
-      throw new Error('Use calli related [answer|say|spawn|takeover|accept|review|stop|watch|finish].');
+      throw new Error('Use calli related [answer|say|spawn|takeover|accept|review|stop|watch|finish]. Swarm: calli related swarm --spec FILE|-|status|cancel BATCH_ID|reset BATCH_ID.');
     }
   } else if (args[0] === 'remote') {
     const [, action, member, ...rest] = args;

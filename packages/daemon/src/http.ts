@@ -371,6 +371,10 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'PUT') return sendJson(res, 200, await manager.topicSupervision.saveDispatchSettings(await readJson(req)));
       if (method === 'PATCH') return sendJson(res, 200, await manager.topicSupervision.patchDispatchSettings(await readJson(req)));
     }
+    if (path === '/api/settings/swarm') {
+      if (method === 'GET') return sendJson(res, 200, manager.swarm.settings());
+      if (method === 'PUT') return sendJson(res, 200, manager.swarm.saveSettings(await readJson(req)));
+    }
     if (path === '/api/personal/plan' && method === 'GET') return sendJson(res, 200, await manager.personal.plan.get(url.searchParams.get('range') ?? 'day'));
     // POST /api/personal/agent: switch her agent in place; a conversation under way is handed over.
     if (path === '/api/personal/agent' && method === 'POST') return sendJson(res, 200, await manager.personal.switchAgent(await readJson(req)));
@@ -1245,10 +1249,22 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
 
       // GET /api/threads/:id/related: the same enriched family view `calli related` prints.
-      // POST /api/threads/:id/related/:childId/review: dispatch a one-shot independent reviewer.
+      // GET/POST /api/threads/:id/related/swarm and batch breaker/queue controls.
+      // GET/POST /api/threads/:id/related/:childId/review: dispatch or inspect a one-shot independent reviewer.
       if (sub === 'related') {
         if (!parts[4] && method === 'GET') {
           return sendJson(res, 200, manager.topicSupervision.related(threadId));
+        }
+        if (parts[4] === 'swarm') {
+          if (!parts[5] && method === 'GET') return sendJson(res, 200, manager.swarm.list(threadId));
+          if (!parts[5] && method === 'POST') return sendJson(res, 200, await manager.swarm.create(threadId, await readJson(req, 256 * 1024)));
+          if (parts[5] && parts[6] === 'cancel' && !parts[7] && method === 'POST') {
+            return sendJson(res, 200, await manager.swarm.cancelQueued(threadId, parts[5]));
+          }
+          if (parts[5] && parts[6] === 'reset-breaker' && !parts[7] && method === 'POST') {
+            return sendJson(res, 200, await manager.swarm.resetBreaker(threadId, parts[5]));
+          }
+          throw new HttpError(404, 'swarm route not found');
         }
         if (parts[4] && parts[5] === 'review' && parts.length === 6) {
           const childId = parts[4];

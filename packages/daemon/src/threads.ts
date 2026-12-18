@@ -58,6 +58,7 @@ import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type Ev
 import { TopicSupervision, type TopicWatchView } from './topic-supervision.js';
 import { AutoRecommendEngine } from './auto-recommend.js';
 import type { ReviewMetadata, ReviewStatus } from './topic-review.js';
+import { SwarmDispatcher } from './swarm-dispatcher.js';
 import { ProjectLessons } from './project-lessons.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
@@ -594,6 +595,7 @@ export class ThreadManager {
       requested: pending => this.autoRecommend.onRequest(pending),
       settled: requestId => this.autoRecommend.onSettled(requestId),
     };
+    this.swarm = new SwarmDispatcher(store, this, this.topicSupervision);
     this.autoHandover.onSaved = settings => this.quotaResume.onSettings(settings.resume);
     for (const [id, adapter] of adapters) adapter.onQuotaObserved = quota => this.observeQuota(id, quota);
     this.startQuotaWatch();
@@ -628,6 +630,9 @@ export class ThreadManager {
 
   /** Global non-redline recommendation countdown for ordinary question cards. */
   readonly autoRecommend: AutoRecommendEngine;
+
+  /** Bounded fan-out, per-role model targets, queueing, and provider error breakers. */
+  readonly swarm: SwarmDispatcher;
 
   /** Idle/soft-limit compaction policy, per-thread human clock and loop circuit breaker. */
   readonly autoCompact: AutoCompactGovernor;
@@ -1004,6 +1009,8 @@ export class ThreadManager {
       supervised?: boolean;
       /** Independent review opening turn: omit project lessons, source anchors and directory hints. */
       review?: boolean;
+      /** Marks the opening turn as swarm-dispatched so only the swarm scheduler retries its 429s. */
+      swarm?: boolean;
       /** Preferred branch name or task text; sanitized into `calli/<slug>`. */
       branchName?: string;
       /** Title hint for the branch when no explicit branch name or tag yields a slug. */
@@ -1263,6 +1270,7 @@ export class ThreadManager {
           ...(explicitReferences.length ? { references: explicitReferences } : {}),
           ...(claimCollaboration ? { handoverFrom: id } : supervised ? {} : { fromUser: true }),
           ...(opts.review === true ? { review: true } : {}),
+          ...(opts.swarm ? { swarm: true } : {}),
         },
         claimCollaboration && turnId
           ? {
@@ -3742,7 +3750,7 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; human?: boolean; dispatchRunId?: string; replaceKey?: string; lowPriority?: boolean; delegate?: boolean },
+    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; human?: boolean; dispatchRunId?: string; replaceKey?: string; lowPriority?: boolean; delegate?: boolean; swarm?: boolean },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
@@ -4022,6 +4030,7 @@ export class ThreadManager {
           ...(input.scheduled === true ? { scheduled: true } : {}),
           ...(input.review === true || reviewTurn ? { review: true } : {}),
           ...(input.proactive === true ? { proactive: true } : {}),
+          ...(input.swarm === true ? { swarm: true } : {}),
         });
       });
     } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
@@ -4389,6 +4398,7 @@ export class ThreadManager {
     this.resilience.dispose();
     this.autoRetry.dispose();
     this.autoAdvance.dispose();
+    this.swarm.dispose();
     this.topicSupervision.dispose();
     this.autoRecommend.dispose();
     this.projectLessons.dispose();
@@ -4616,7 +4626,7 @@ export class ThreadManager {
         const failureCode = typeof failed?.data.code === 'string' ? failed.data.code : null;
         const retryRearmed = Boolean(failed && this.resilience.settings().enabled && settled !== 'moved'
           && !this.running.has(thread.id) && !this.threadView(thread.id).waiting
-          && start && !start.data.handover && !start.data.control && !start.data.imported && !start.data.fromTerminal
+          && start && !start.data.handover && !start.data.control && !start.data.imported && !start.data.fromTerminal && !start.data.swarm
           && isTransientTurnError(failureCode, String(failed.data.message ?? '')));
         if (retryRearmed) this.autoRetry.parked(thread.id, turnId);
         else if (!this.stopping && typeof retrySource?.retry === 'string') {

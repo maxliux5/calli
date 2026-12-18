@@ -144,6 +144,10 @@ export class BorrowingService {
       case 'related.accept':
       case 'related.review':
       case 'related.spawn':
+      case 'related.swarm.create':
+      case 'related.swarm.status':
+      case 'related.swarm.cancel':
+      case 'related.swarm.reset':
       case 'related.takeover':
       case 'related.stop':
       case 'related.watch':
