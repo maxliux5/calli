@@ -153,7 +153,7 @@ const SECTION_DEFS = [
   { key: 'evidence', pattern: /^(?:证据|依据|evidence|references?)\s*[:：]\s*(.*)$/i },
   { key: 'verified', pattern: /^(?:已验证|验证通过|verified|checked)\s*[:：]\s*(.*)$/i },
   { key: 'unverified', pattern: /^(?:未验证|未覆盖|待验证|unverified|not tested)\s*[:：]\s*(.*)$/i },
-  { key: 'risks', pattern: /^(?:风险|偏差|问题|risks?|gaps?)\s*[:：]\s*(.*)$/i },
+  { key: 'risks', pattern: /^(?:风险(?:(?:与|和|及)\s*(?:偏差(?:点)?|问题(?:点)?|点)|点)?|偏差(?:点)?|问题|risks?(?:\s*(?:and|&)\s*gaps?)?|gaps?)\s*[:：]\s*(.*)$/i },
 ] as const;
 
 type SectionKey = typeof SECTION_DEFS[number]['key'];
@@ -203,15 +203,17 @@ function firstSentence(reply: string): string {
 
 const FILE_LINE_RE = /(?:^|[\s([{（【"'`])([A-Za-z0-9_./@-]+\.(?:ts|tsx|js|mjs|cjs|jsx|css|scss|html|json|md|py|go|rs|java|kt|swift|sh|sql|ya?ml|toml):\d+(?:[-–,]\d+)?)/gim;
 
-function extractEvidence(reply: string): string[] {
+function extractEvidence(...replies: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const match of reply.matchAll(FILE_LINE_RE)) {
-    const value = match[1];
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    out.push(value);
-    if (out.length >= THIN_RESULT_MAX_ITEMS) break;
+  for (const reply of replies) {
+    for (const match of reply.matchAll(FILE_LINE_RE)) {
+      const value = match[1];
+      if (!value || seen.has(value)) continue;
+      seen.add(value);
+      out.push(value);
+      if (out.length >= THIN_RESULT_MAX_ITEMS) return out;
+    }
   }
   return out;
 }
@@ -231,8 +233,11 @@ function parseJsonObject(text: string): Record<string, unknown> | null {
 }
 
 function resultFromRecord(raw: Record<string, unknown>, fallbackSummary: string): ThinResult {
+  const summary = [raw.summary, raw.conclusion, raw['结论']]
+    .map((value) => cleanLine(value, MAX_SUMMARY_CHARS))
+    .find(Boolean) || fallbackSummary;
   return boundedResult({
-    summary: raw.summary ?? raw.conclusion ?? raw['结论'] ?? fallbackSummary,
+    summary,
     evidence: raw.evidence ?? raw.references ?? raw['证据'],
     verified: raw.verified ?? raw['已验证'],
     unverified: raw.unverified ?? raw['未验证'],
@@ -248,26 +253,32 @@ function resultFromRecord(raw: Record<string, unknown>, fallbackSummary: string)
 export function parseThinResult(replyText: string | null | undefined): ThinResult {
   const reply = typeof replyText === 'string' ? replyText : '';
   if (!reply.trim()) return boundedResult({}, false);
-  const cleaned = cleanReviewText(reply, 60_000).text;
+  // Keep the beginning for the first-sentence conclusion and a separate tail window for the
+  // protocol block, progress line and final evidence. A single head-only 60k window loses all
+  // three on the long tool-heavy replies where degradation matters most.
+  const oversized = reply.length > 60_000;
+  const head = cleanReviewText(oversized ? reply.slice(0, 12_000) : reply, oversized ? 12_000 : 60_000).text;
+  const tail = oversized ? cleanReviewText(reply.slice(-48_000), 48_000).text : head;
+  const structureText = tail;
 
-  const openings = [...cleaned.matchAll(/<\s*calli-result[^>]*>/gi)];
+  const openings = [...structureText.matchAll(/<\s*calli-result[^>]*>/gi)];
   if (openings.length) {
     const opening = openings.at(-1)!;
     const start = (opening.index ?? 0) + opening[0].length;
-    const remainder = cleaned.slice(start);
+    const remainder = structureText.slice(start);
     const closing = /<\s*\/\s*calli-result\s*>/i.exec(remainder);
     const body = (closing ? remainder.slice(0, closing.index) : remainder.slice(0, 12_000))
       .replace(/^\s*```(?:json)?\s*/i, '')
       .replace(/\s*```\s*$/, '');
     const record = parseJsonObject(body);
     if (record) {
-      const fallback = firstSentence(cleaned);
+      const fallback = firstSentence(head);
       return resultFromRecord(record, fallback);
     }
     const sections = parseSections(body);
     if (sections.count > 0) {
       return boundedResult({
-        summary: sections.values.summary.join(' ') || firstSentence(cleaned),
+        summary: sections.values.summary.join(' ') || firstSentence(head),
         evidence: sections.values.evidence,
         verified: sections.values.verified,
         unverified: sections.values.unverified,
@@ -276,7 +287,7 @@ export function parseThinResult(replyText: string | null | undefined): ThinResul
     }
   }
 
-  const sections = parseSections(cleaned);
+  const sections = parseSections(structureText);
   if (sections.count >= 2 && sections.values.summary.length > 0) {
     return boundedResult({
       summary: sections.values.summary.join(' '),
@@ -287,15 +298,15 @@ export function parseThinResult(replyText: string | null | undefined): ThinResul
     }, true);
   }
 
-  const first = firstSentence(cleaned);
-  const progress = parseProgress(cleaned)?.note ?? '';
+  const first = firstSentence(head);
+  const progress = parseProgress(tail)?.note ?? '';
   const firstClause = first.replace(/[。！？!?；;.]+$/, '');
   const summary = firstClause && progress && !first.includes(progress)
     ? `${firstClause}；进度：${progress}`
     : first || progress;
   return boundedResult({
     summary,
-    evidence: extractEvidence(cleaned),
+    evidence: extractEvidence(tail, head),
     // A progress line in review stage is evidence of a handoff, not a successfully executed check.
     verified: [],
     unverified: [],
@@ -604,10 +615,17 @@ export class DriftJournal {
 
   save(record: DriftMetadata): void {
     const all = this.all();
+    const previous = all[record.targetId];
     all[record.targetId] = {
       ...record,
       autoApprove: false,
-      checkerThreadIds: Array.from(new Set([record.checkerThreadId, ...record.checkerThreadIds])),
+      // Merge with the persisted history as well as the caller's list so a stale/overlapping start
+      // cannot erase earlier checker identities used by thread views and 403 guards.
+      checkerThreadIds: Array.from(new Set([
+        ...(previous?.checkerThreadIds ?? []),
+        ...record.checkerThreadIds,
+        record.checkerThreadId,
+      ])),
     };
     const ordered = Object.values(all)
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))

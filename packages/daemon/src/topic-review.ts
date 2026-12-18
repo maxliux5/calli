@@ -102,6 +102,7 @@ export function sanitizeReviewData(raw: unknown, maxChars: number): string {
   const cleaned = cleanReviewText(raw, maxChars).text;
   return cleaned
     .replace(/\[\s*\/?\s*盲审结论\s*\]/gi, (match) => `［${match.replace(/[\[\]\s]/g, '')}］`)
+    .replace(/\[\s*\/?\s*漂移裁决\s*\]/gi, (match) => `［${match.replace(/[\[\]\s]/g, '')}］`)
     .replace(/\[\s*进度\s*\]/g, '［进度］')
     .replace(/<\s*\/?\s*(calli-[a-z0-9-]+)([^>]*)>/gi, (_all, name: string, rest: string) => `＜${name}${rest}＞`);
 }

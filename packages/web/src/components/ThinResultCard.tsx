@@ -63,17 +63,21 @@ export function ThinResultCard({
   return (
     <div className="trc" data-thin-result={result ? (result.structured ? 'structured' : 'fallback') : 'none'} data-drift-status={drift?.status ?? ''} data-drift-verdict={drift?.verdict ?? ''}>
       <div className="trc-head">
-        <button
-          type="button"
-          className="trc-toggle"
-          aria-expanded={open}
-          aria-label={`${open ? t('thin.collapse') : t('thin.expand')}: ${summary}`}
-          title={summary}
-          onClick={() => setOpen((value) => !value)}
-        >
-          <span className="trc-chevron" aria-hidden="true"><IconChevron size={11} open={open} /></span>
-          <span className="trc-summary">{summary}</span>
-        </button>
+        {hasDetails ? (
+          <button
+            type="button"
+            className="trc-toggle"
+            aria-expanded={open}
+            aria-label={`${open ? t('thin.collapse') : t('thin.expand')}: ${summary}`}
+            title={summary}
+            onClick={() => setOpen((value) => !value)}
+          >
+            <span className="trc-chevron" aria-hidden="true"><IconChevron size={11} open={open} /></span>
+            <span className="trc-summary">{summary}</span>
+          </button>
+        ) : (
+          <span className="trc-summary trc-summary-static" title={summary}>{summary}</span>
+        )}
         {drift ? (
           checkerId && onOpenChecker ? (
             <button

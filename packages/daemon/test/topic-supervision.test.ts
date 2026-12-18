@@ -2245,3 +2245,84 @@ test('thin results reach related; drift API and CLI stay context-free, read-only
     await h.close();
   }
 });
+
+test('drift check rejects write modes before creating a checker and allows only genuinely ungated agents', async () => {
+  const prompts: string[] = [];
+  const h = await setupHarness({
+    async onTurn(_sessionId, input, hooks) {
+      prompts.push(String(input.text));
+      hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
+      return { stopReason: 'end_turn' };
+    },
+  }, {
+    extraAgent: true,
+    extraAgentOpts: { capabilities: { permissionModes: ['auto_edit'], defaultPermissionMode: 'auto_edit' } },
+  });
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '漂移权限主对话' });
+    const child = await h.manager.forkThread(main.id, {
+      agent: 'fake', grouped: true, lightweight: true, supervised: true, forkTag: '实现',
+    });
+    const threadCount = async () => (await (await h.req('GET', '/api/threads')).json()).length;
+    const before = await threadCount();
+
+    for (const extra of [
+      { permissionMode: 'full_access' },
+      { permissionMode: 'auto_edit' },
+      { permissionMode: 'auto_edit', allowUngated: true },
+      { permissionMode: 'auto_edit', allowPermissionFallback: true },
+    ]) {
+      const response = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/drift`, { agent: 'fake-b', ...extra });
+      assert.equal(response.status, 400, JSON.stringify(extra));
+      assert.match(String((await response.json()).error), /严格只读|不支持 ask/);
+      assert.equal(h.manager.topicSupervision.driftFor(child.id), null);
+      assert.equal(await threadCount(), before, `rejected request must create no checker: ${JSON.stringify(extra)}`);
+    }
+
+    h.adapters.get('fake-b')!.capabilities.permissionModes = [];
+    const ungatedDenied = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/drift`, { agent: 'fake-b' });
+    assert.equal(ungatedDenied.status, 400);
+    assert.match(String((await ungatedDenied.json()).error), /allowUngated/);
+    assert.equal(await threadCount(), before);
+
+    const allowed = await h.req('POST', `/api/threads/${main.id}/related/${child.id}/drift`, { agent: 'fake-b', allowUngated: true });
+    assert.equal(allowed.status, 202);
+    const record = h.manager.topicSupervision.driftFor(child.id);
+    assert.equal(record?.permissionGate, 'none');
+    assert.equal(record?.autoApprove, false);
+    await waitFor(() => prompts.some((text) => text.includes('你是独立的防漂移检查员') && text.includes('当前 agent 没有权限确认门禁')));
+  } finally {
+    await h.close();
+  }
+});
+
+test('concurrent drift starts for one target create exactly one checker', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  try {
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '漂移并发主对话' });
+    const child = await h.manager.forkThread(main.id, {
+      agent: 'fake', grouped: true, lightweight: true, supervised: true, forkTag: '实现',
+    });
+    const [first, second] = await Promise.allSettled([
+      h.manager.topicSupervision.startDriftCheck(main.id, { target: child.id, agent: 'fake' }),
+      h.manager.topicSupervision.startDriftCheck(main.id, { target: child.id, agent: 'fake' }),
+    ]);
+    assert.equal(first.status, 'fulfilled');
+    assert.equal(second.status, 'rejected');
+    assert.equal((second as PromiseRejectedResult).reason?.status, 409);
+
+    const threads = await (await h.req('GET', '/api/threads')).json();
+    const checkers = threads.filter((thread: any) => thread.forkTag === '漂移检查');
+    assert.equal(checkers.length, 1);
+    const record = h.manager.topicSupervision.driftFor(child.id);
+    assert.equal(record?.checkerThreadIds.length, 1);
+    assert.equal(record?.checkerThreadId, checkers[0].id);
+  } finally {
+    await h.close();
+  }
+});

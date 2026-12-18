@@ -59,6 +59,14 @@
   line-height: 1.35;
 }
 
+.trc-summary-static {
+  flex: 1 1 auto;
+  min-height: 28px;
+  padding: 3px 4px 3px 22px;
+  color: var(--muted);
+  text-align: left;
+}
+
 .trc-drift {
   display: inline-flex;
   align-items: center;
@@ -121,7 +129,7 @@ button.trc-drift {
 
 .trc-section {
   display: grid;
-  grid-template-columns: 52px minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
   gap: 6px;
   align-items: start;
 }
@@ -131,6 +139,7 @@ button.trc-drift {
   color: var(--faint);
   font-size: 0.68rem;
   line-height: 1.45;
+  white-space: nowrap;
 }
 
 .trc-list {
@@ -162,6 +171,6 @@ button.trc-drift {
   }
 
   .trc-section {
-    grid-template-columns: 46px minmax(0, 1fr);
+    gap: 5px;
   }
 }

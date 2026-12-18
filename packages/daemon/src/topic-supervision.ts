@@ -628,6 +628,8 @@ export class TopicSupervision {
   /** Targets whose terminal result already woke the owner; prevents the watch waking twice. */
   private readonly autoTerminalAnnounced = new Set<string>();
   private readonly driftJournal: DriftJournal;
+  /** Synchronous per-target startup lock, held across the awaits before a checker record exists. */
+  private readonly driftStarting = new Set<string>();
   /** Caches parsed results by the last lifecycle event so frequent thread-list reads do not reparse. */
   private readonly thinResultCache = new Map<string, { seq: number; result: ThinResult }>();
   private unsubscribe: (() => void) | null = null;
@@ -1414,6 +1416,7 @@ export class TopicSupervision {
     owner: string,
     ownerThread: ThreadRecord,
     input: Record<string, unknown>,
+    options: { strictReadOnly?: boolean } = {},
   ): Promise<{
     agent: string;
     permission: { permissionMode: PermissionMode | null; gate: ReviewPermissionGate };
@@ -1430,27 +1433,52 @@ export class TopicSupervision {
     if (rawPermission && !requestedPermission) {
       throw new HttpError(400, 'permissionMode must be one of ask, auto_edit, full_access');
     }
-    const allowFallback = input.allowPermissionFallback === true || input.allowUngated === true;
+    const strictReadOnly = options.strictReadOnly === true;
+    if (strictReadOnly && requestedPermission && requestedPermission !== 'ask') {
+      throw new HttpError(400, '防漂移检查严格只读：只允许 ask，不能使用 auto_edit 或 full_access');
+    }
+    const allowFallback = strictReadOnly
+      ? false
+      : input.allowPermissionFallback === true || input.allowUngated === true;
+    const allowUngated = strictReadOnly && input.allowUngated === true;
     const agents = await this.dispatchCandidates();
     if (requestedAgent && !agents.some((candidate) => candidate.id === requestedAgent)) {
       throw new HttpError(400, `agent is unavailable: ${requestedAgent}`);
     }
     const policy = resolveDispatchPolicy(this.dispatchSettings(), owner);
+    const askCapable = agents.filter((candidate) => (candidate.capabilities.permissionModes ?? []).includes('ask'));
+    const ungated = agents.filter((candidate) => (candidate.capabilities.permissionModes ?? []).length === 0);
     // Prefer a real ask gate, then an ungated agent that needs an explicit prompt warning. Never
     // let a saved auto_edit/full_access policy override either safe default. An explicit non-ask
     // mode narrows selection to agents that actually support it.
-    const preferred = (() => {
-      if (requestedPermission && requestedPermission !== 'ask') {
-        return agents.filter((candidate) => {
-          const modes = candidate.capabilities.permissionModes ?? [];
-          return modes.length === 0 || modes.includes(requestedPermission);
-        });
+    let preferred: AgentInfo[];
+    if (strictReadOnly) {
+      if (requestedAgent) {
+        const requested = agents.find((candidate) => candidate.id === requestedAgent)!;
+        const modes = requested.capabilities.permissionModes ?? [];
+        if (modes.length > 0 && !modes.includes('ask')) {
+          throw new HttpError(400, `防漂移检查严格只读：agent ${requestedAgent} 不支持 ask；请换支持 ask 的 agent，不能降级到写入模式`);
+        }
+        if (modes.length === 0 && !allowUngated) {
+          throw new HttpError(400, `agent ${requestedAgent} 没有权限模式；如确认它只能只读运行，请显式传 allowUngated: true`);
+        }
       }
-      const askCapable = agents.filter((candidate) => (candidate.capabilities.permissionModes ?? []).includes('ask'));
-      if (askCapable.length) return askCapable;
-      const ungated = agents.filter((candidate) => (candidate.capabilities.permissionModes ?? []).length === 0);
-      return ungated.length ? ungated : agents;
-    })();
+      preferred = allowUngated ? [...askCapable, ...ungated] : askCapable;
+      if (!preferred.length) {
+        throw new HttpError(400, 'no ask-capable agent for the read-only drift check; specify another agent or explicitly allow a genuinely ungated agent with allowUngated: true');
+      }
+    } else {
+      preferred = (() => {
+        if (requestedPermission && requestedPermission !== 'ask') {
+          return agents.filter((candidate) => {
+            const modes = candidate.capabilities.permissionModes ?? [];
+            return modes.length === 0 || modes.includes(requestedPermission);
+          });
+        }
+        if (askCapable.length) return askCapable;
+        return ungated.length ? ungated : agents;
+      })();
+    }
     const selectable = preferred.length ? preferred : agents;
     let agent = requestedAgent;
     if (!agent && policy && selectable.some((candidate) => candidate.id === policy.choice.agent)) agent = policy.choice.agent;
@@ -2159,6 +2187,25 @@ export class TopicSupervision {
    */
   async startDriftCheck(owner: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const targetId = String(input.target ?? input.childId ?? '').trim();
+    // Async functions run synchronously until their first await: reserve before git/agent I/O so
+    // two concurrent HTTP/CLI starts cannot both spawn and overwrite each other's journal record.
+    if (this.driftStarting.has(targetId)) {
+      throw new HttpError(409, '该分支的防漂移检查正在启动，请勿重复触发');
+    }
+    this.driftStarting.add(targetId);
+    try {
+      return await this.startDriftCheckExclusive(owner, input, signal, targetId);
+    } finally {
+      this.driftStarting.delete(targetId);
+    }
+  }
+
+  private async startDriftCheckExclusive(
+    owner: string,
+    input: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    targetId: string,
+  ): Promise<Record<string, unknown>> {
     const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
     if (this.isReadOnlyChecker(targetId)) {
       throw new HttpError(403, '只读检查分支不能再接受防漂移检查');
@@ -2174,10 +2221,10 @@ export class TopicSupervision {
     }
 
     const first = this.firstTaskForReview(target);
+    const { agent, permission, model, effort } = await this.selectCheckerAgent(owner, ownerThread, input, { strictReadOnly: true });
     const snapshot = await collectGitReviewSnapshot(target.cwd, { mainDir: target.worktree?.of ?? null });
     const finished = this.latestFinishedAnswer(targetId);
     const thinResult = finished ? parseThinResult(finished.answer) : null;
-    const { agent, permission, model, effort } = await this.selectCheckerAgent(owner, ownerThread, input);
 
     const prompt = buildDriftPrompt({
       targetId,
