@@ -2366,16 +2366,21 @@ export class Store {
     return Boolean(this.db.prepare("SELECT 1 FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' AND json_extract(data, '$.voiceSummary') IS NOT NULL LIMIT 1").get(threadId, turnId));
   }
 
-  /** Inclusive sequence window for one turn, using the partial turn-start index to avoid full-thread scans. */
+  /** Inclusive sequence window for one turn, bounded by its own start and terminal lifecycle events so interleaved turns never truncate it. */
   private turnSeqBounds(threadId: string, turnId: string): { startSeq: number; endSeq: number } {
     const start = this.db
-      .prepare("SELECT seq FROM events INDEXED BY idx_events_turn_starts WHERE thread_id = ? AND type = 'turn.started' AND turn_id = ? ORDER BY seq DESC LIMIT 1")
+      .prepare("SELECT seq FROM events INDEXED BY idx_events_turn_starts WHERE thread_id = ? AND type = 'turn.started' AND turn_id = ? ORDER BY seq ASC LIMIT 1")
       .get(threadId, turnId) as { seq: number } | undefined;
     if (!start) return { startSeq: 0, endSeq: Number.MAX_SAFE_INTEGER };
-    const next = this.db
-      .prepare("SELECT seq FROM events INDEXED BY idx_events_turn_starts WHERE thread_id = ? AND seq > ? AND type = 'turn.started' ORDER BY seq ASC LIMIT 1")
-      .get(threadId, start.seq) as { seq: number } | undefined;
-    return { startSeq: start.seq, endSeq: next ? next.seq - 1 : Number.MAX_SAFE_INTEGER };
+    const terminal = this.db
+      .prepare(`SELECT seq FROM events INDEXED BY idx_events_turn_lifecycle
+        WHERE thread_id = ? AND seq > ?
+          AND type IN ('turn.started', 'turn.done', 'turn.error')
+          AND type != 'turn.started'
+          AND turn_id = ?
+        ORDER BY seq DESC LIMIT 1`)
+      .get(threadId, start.seq, turnId) as { seq: number } | undefined;
+    return { startSeq: start.seq, endSeq: terminal ? terminal.seq : Number.MAX_SAFE_INTEGER };
   }
 
   /** Latest non-message boundary within a turn's sequence range, read purely from the covering index. */

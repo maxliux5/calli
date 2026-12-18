@@ -84,6 +84,24 @@ test('voiceAnswerEvents and finalTurnAnswer match full turnAnswer/routerReply ac
     const boundaries = t1Voice.filter((e) => e.type === 'tool.start' || e.type === 'reasoning.delta' || e.type === 'approval.request');
     assert.equal(boundaries.length, 1);
     assert.equal(boundaries[0].type, 'tool.start');
+
+    // Interleaved turn (e.g. /goal control or overlapping native turn) must never truncate Turn A's closing answer or leak Turn B's text.
+    h.store.appendEvent('t1', 'turn-a', 'turn.started', { text: 'long task' });
+    h.store.appendEvent('t1', 'turn-a', 'message.delta', { text: 'Starting work. ' });
+    h.store.appendEvent('t1', 'turn-a', 'tool.start', { id: 'tool-a', title: 'bash' });
+    h.store.appendEvent('t1', 'turn-b', 'turn.started', { text: '/goal', control: true });
+    h.store.appendEvent('t1', 'turn-b', 'message.delta', { text: 'Control reply (must not leak).' });
+    h.store.appendEvent('t1', 'turn-b', 'turn.done', { stopReason: 'end_turn' });
+    h.store.appendEvent('t1', 'turn-a', 'message.delta', { text: 'Complete closing answer for Turn A.' });
+    h.store.appendEvent('t1', 'turn-a', 'turn.done', { stopReason: 'end_turn' });
+
+    const turnAFull = h.store.listTurnEvents('t1', 'turn-a');
+    const turnAVoice = h.store.voiceAnswerEvents('t1', 'turn-a');
+    assert.equal(turnAnswer(turnAVoice, 'turn-a'), 'Complete closing answer for Turn A.');
+    assert.equal(h.store.finalTurnAnswer('t1', 'turn-a'), 'Complete closing answer for Turn A.');
+    assert.equal(turnAnswer(turnAVoice, 'turn-a'), turnAnswer(turnAFull, 'turn-a'));
+    assert.equal(routerReply(turnAVoice), routerReply(turnAFull));
+    assert.equal(turnAVoice.some((e) => String(e.data.text ?? '').includes('Control reply')), false);
   } finally {
     await h.close();
   }
@@ -173,10 +191,13 @@ test('listThreads and listTodos batch views match single-thread views identicall
     h.store.appendEvent('child', 'tc', 'turn.done', {});
 
     h.store.saveHubSetting('handover.threads', { root: true });
-    h.store.saveHubSetting('autoAdvance.overrides', { root: false });
+    h.manager.autoAdvance.setOverride('root', false);
 
     const listed = h.manager.listThreads();
     assert.equal(listed.length, 4);
+    const rootListed = listed.find((t) => t.id === 'root')!;
+    assert.equal(rootListed.followUp?.override, false);
+    assert.equal(rootListed.followUp?.override, h.manager.threadView('root').followUp?.override);
     for (const view of listed) {
       assert.deepEqual(view, h.manager.threadView(view.id), `batch view matches single view for ${view.id}`);
     }
