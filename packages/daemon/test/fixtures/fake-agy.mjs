@@ -195,6 +195,11 @@ function runTurn(text) {
     .split(/<calli-(?:coordination|team|tools|todo|progress)>/)[0]
     .trim();
   const isForkContinuation = text.includes('<calli-fork-anchor>');
+  if (process.env.FAKE_AGY_SCHEDULE_WAIT && body.includes('schedule-wait')) {
+    update({ sessionUpdate: 'tool_call', toolCallId: `schedule-${stepIndex++}`, title: 'Run schedule', name: 'schedule', status: 'in_progress', rawInput: { DurationSeconds: 180 } });
+    waiting = true;
+    return;
+  }
   // FAKE_AGY_ADVANCE names a script file consumed one line per turn, in order: "wait:<what>[:<minutes>]"
   // ends the reply with a `[进度] 等外部` line, "doing:<note>" with `[进度] 进行中`, "review" / "blocked"
   // with their stages, "error:<message>" fails the turn, "plain:<text>" answers with no progress

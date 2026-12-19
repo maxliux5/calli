@@ -3592,7 +3592,7 @@ export class TopicSupervision {
           : `同话题接力分支有新动态（第 ${watch.attempts + 1}/${watch.maxAttempts} 次督办）${watch.goal ? `，目标：${watch.goal}` : ''}。`,
         '当前关注分支：',
         ...(branchLines.length ? branchLines : ['- 暂无待处理分支，请用 calli related 确认最新状态']),
-        '处理规则：先用 `calli related` 确认最新状态、验收要点与待答选项。安全选择题/计划确认/非红线单次审批直接用 `calli related answer` 代答（优先 `--recommended`）；未完成且空闲的分支用 `calli related say` 推进；核验达标的分支用 `calli related accept <id> [--note 摘要]` 标为已完成；红线操作或真要用户拍板的，停下并给出选项与推荐，调 `calli related finish --visibility user --summary "..."`；若本轮仅完成安静巡检/代答/推进且无需打扰用户，调 `calli related finish --visibility silent --summary "一句话概括做了什么"` 后结束本轮。不要复述子会话全文。',
+        '处理规则：先用 `calli related` 确认最新状态、验收要点与待答选项。安全选择题/计划确认/非红线单次审批直接用 `calli related answer` 代答（优先 `--recommended`）；未完成且空闲的分支用 `calli related say` 推进；核验达标的分支用 `calli related accept <id> [--note 摘要]` 标为已完成；红线操作或真要用户拍板的，停下并给出选项与推荐，调 `calli related finish --visibility user --summary "..."`；若本轮仅完成安静巡检/代答/推进且无需打扰用户，调 `calli related finish --visibility silent --summary "一句话概括做了什么"` 后结束本轮。若子分支仍在运行，直接调 `calli related finish --visibility silent --summary "..."` 结束本轮，交由后台 `watch` 自动唤醒；不要调用自身的 `schedule`/定时器或 `sleep` 挂起当前轮轮询。不要复述子会话全文。',
         '</calli-supervision-wake>',
       ].join('\n');
 

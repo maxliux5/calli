@@ -311,6 +311,29 @@ test('agy ACP: multi-step background loops stay in one turn across thinking/tool
   }
 });
 
+test('agy ACP: a schedule-only wait is recognizable through real updates and cancellation clears it', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-schedule-wait-'));
+  const adapter = new AgyAdapter([process.execPath, fixture], { FAKE_AGY_SCHEDULE_WAIT: '1' });
+  const s = await adapter.start({ cwd });
+  try {
+    const pending = s.prompt(
+      { text: 'schedule-wait', images: [] },
+      { emit: () => {}, requestApproval: async () => ({ optionId: 'allow' }) },
+    );
+    const deadline = Date.now() + 5000;
+    while (s.isWaitingOnlyOnSchedule?.() !== true) {
+      if (Date.now() > deadline) throw new Error('schedule tool never became the only active tool');
+      await new Promise(r => setTimeout(r, 15));
+    }
+    await s.cancel();
+    assert.equal((await pending).stopReason, 'cancelled');
+    assert.equal(s.isWaitingOnlyOnSchedule?.(), false);
+  } finally {
+    await s.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test('agy ACP: trailing inline executor/provider error chunks surface as turn errors without mangling normal prose', async () => {
   assert.equal(
     parseAgyInlineError('\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n'),

@@ -160,6 +160,11 @@ export function mapAcpUpdate(update: any): EmittedEvent | null {
   }
 }
 
+/** Whether one ACP tool call is the agent's own schedule timer. */
+function isScheduleToolCall(tool?: string, title?: string): boolean {
+  return tool?.toLowerCase() === 'schedule' || /^run\s+schedule$/i.test(title?.trim() ?? '');
+}
+
 /** Effort levels in the agent's effort config option. "default" and "" mean no override. */
 export function effortsFromConfig(configOptions: ConfigOption[] | undefined): EffortLevel[] {
   const option = (configOptions ?? []).find((o) => o.id === 'effort' || o.category === 'thought_level');
@@ -293,6 +298,10 @@ export class AcpSession implements AgentSession {
   onQuota?: (quota: PlanQuota) => void;
   onEphemeralClose?: () => Promise<void>;
   private hooks: TurnHooks | null = null;
+  /** Unfinished tool calls of the prompted turn, used to recognize a turn parked on schedule timers. */
+  private readonly activeTools = new Map<string, { tool?: string; title?: string }>();
+  /** Approval/elicitation requests waiting for a person in the prompted turn. */
+  private pendingRequests = 0;
   private sessionHooks?: SessionHooks;
   /**
    * Work the agent started between prompts, e.g. Claude Code waking up when a background task
@@ -410,6 +419,19 @@ export class AcpSession implements AgentSession {
       if (this.toolCalls.size >= 100) this.toolCalls.delete(this.toolCalls.keys().next().value!);
       this.toolCalls.set(value.toolCallId, { title: value.title, kind: value.kind, rawInput: value.rawInput, content: value.content });
     }
+    if (this.hooks && typeof value?.toolCallId === 'string'
+      && (value.sessionUpdate === 'tool_call' || value.sessionUpdate === 'tool_call_update')) {
+      const id = value.toolCallId;
+      if (value.status === 'completed' || value.status === 'failed') {
+        this.activeTools.delete(id);
+      } else {
+        const previous = this.activeTools.get(id);
+        this.activeTools.set(id, {
+          tool: typeof value.name === 'string' && value.name ? value.name : previous?.tool,
+          title: typeof value.title === 'string' && value.title ? value.title : previous?.title,
+        });
+      }
+    }
     const modeUpdate = update as any;
     if (modeUpdate?.sessionUpdate === 'config_option_update') {
       this.configOptions = modeUpdate.configOptions ?? [];
@@ -475,6 +497,8 @@ export class AcpSession implements AgentSession {
     if (inBackground) {
       this.backgroundPendingRequests++;
       this.clearBackgroundIdle();
+    } else {
+      this.pendingRequests++;
     }
     try {
       // An agent may name only the call; the card then borrows what the call's own update showed.
@@ -511,6 +535,8 @@ export class AcpSession implements AgentSession {
         this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
         this.backgroundPhase = 'work';
         this.scheduleBackgroundIdle();
+      } else {
+        this.pendingRequests = Math.max(0, this.pendingRequests - 1);
       }
     }
   }
@@ -523,6 +549,8 @@ export class AcpSession implements AgentSession {
     if (inBackground) {
       this.backgroundPendingRequests++;
       this.clearBackgroundIdle();
+    } else {
+      this.pendingRequests++;
     }
     try {
       const answer = await hooks.requestInput({ id: params.toolCallId, title: params.message || '需要你的意见', questions });
@@ -545,6 +573,8 @@ export class AcpSession implements AgentSession {
         this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
         this.backgroundPhase = 'work';
         this.scheduleBackgroundIdle();
+      } else {
+        this.pendingRequests = Math.max(0, this.pendingRequests - 1);
       }
     }
   }
@@ -662,6 +692,8 @@ export class AcpSession implements AgentSession {
     let samples: UsageSample[] = [];
     // The hub holds prompts until the agent's own work ends; if one gets through, it owns what follows.
     this.finishBackground('end_turn');
+    this.activeTools.clear();
+    this.pendingRequests = 0;
     this.hooks = hooks;
     this.activeLive = live ?? null;
     this.costBefore = this.costReading;
@@ -694,7 +726,14 @@ export class AcpSession implements AgentSession {
         if (remainder) emit(timedUsage(remainder, start));
       }
       this.hooks = null;
+      this.activeTools.clear();
+      this.pendingRequests = 0;
     }
+  }
+
+  isWaitingOnlyOnSchedule(): boolean {
+    if (!this.hooks || this.activeTools.size === 0 || this.pendingRequests > 0) return false;
+    return [...this.activeTools.values()].every(tool => isScheduleToolCall(tool.tool, tool.title));
   }
 
   async cancel(): Promise<void> {

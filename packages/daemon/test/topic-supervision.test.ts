@@ -834,6 +834,8 @@ test('continuous watch wakes main thread on branch block, deduplicates, supports
     assert.equal(woke1, true);
     await waitFor(() => h.manager.getThread(main.id).status !== 'running');
     assert.equal(mainWakeups.length, 1);
+    assert.match(mainWakeups[0], /若子分支仍在运行，直接调 `calli related finish --visibility silent --summary "\.\.\."` 结束本轮/);
+    assert.match(mainWakeups[0], /交由后台 `watch` 自动唤醒；不要调用自身的 `schedule`\/定时器或 `sleep` 挂起当前轮轮询/);
 
     const wokeDup = await h.manager.topicSupervision.checkWatch(main.id, 'event');
     assert.equal(wokeDup, false);
@@ -1401,6 +1403,8 @@ test('delegate switch and explicit speech force fresh fork instructions without 
     assert.match(supervision.prompt, /<calli-forks>[\s\S]*calli related spawn[\s\S]*<\/calli-forks>/);
     assert.doesNotMatch(supervision.prompt, /<calli-dispatch>/);
     const forkBlock = supervision.prompt.match(/<calli-forks>[\s\S]*?<\/calli-forks>/)![0];
+    assert.match(forkBlock, /不要调用自身的 `schedule`\/定时器或 `sleep` 挂起当前轮去轮询子分支/);
+    assert.match(forkBlock, /calli related watch on --interval/);
     assert.equal(new Injections(h.store).needed(main.id, 'forks', forkBlock), false, 'the unchanged block is inside its normal deduplication window');
 
     const spoken = await send('派agent修复');
@@ -1418,6 +1422,10 @@ test('delegate switch and explicit speech force fresh fork instructions without 
       assert.equal(result.display, text);
       assert.doesNotMatch(result.display, /<calli-(?:dispatch|forks)>/);
     }
+    for (const result of [spoken, switched]) {
+      assert.match(result.prompt, /派完即结束本轮，由 Calli 后台 `watch` 自动唤醒/);
+      assert.match(result.prompt, /不要调用自身的 `schedule`\/定时器或 `sleep` 挂起当前轮轮询子分支/);
+    }
 
     const plain = await send('今天天气不错');
     assert.doesNotMatch(plain.prompt, /<calli-forks>|<calli-dispatch>/);
@@ -1430,6 +1438,12 @@ test('delegate switch and explicit speech force fresh fork instructions without 
     await waitFor(() => h.manager.getThread(worker.id).status !== 'running');
     const workerPrompt = String(h.store.listEventsOfType(worker.id, 'turn.started').at(-1)!.data.text);
     assert.doesNotMatch(workerPrompt, /<calli-dispatch>|calli related spawn/);
+
+    const withBranches = await send('督促一下分支进度');
+    const branchFork = withBranches.prompt.match(/<calli-forks>[\s\S]*?<\/calli-forks>/)![0];
+    assert.match(branchFork, /同话题关联分支/);
+    assert.match(branchFork, /派发或推进子分支后直接结束本轮[\s\S]*不要调用自身的 `schedule`\/定时器或 `sleep` 挂起当前轮去轮询子分支/);
+    assert.match(branchFork, /需要定期巡检请用 `calli related watch on --interval`/);
 
     const collab = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '协作主控' });
     await h.coordination.enable(collab.id, { directories: [h.dir], agents: ['fake'] });

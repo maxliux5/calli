@@ -333,8 +333,8 @@ export function detectDelegationIntent(rawText: string): boolean {
   return hasExplicitDispatchIntent(rawText) || SUPERVISION_INTENT.test(rawText);
 }
 
-const SWITCH_DISPATCH_PROMPT = '<calli-dispatch>\n用户已开启本轮「派给子 Agent」开关，要求把本轮任务委派给受督办子分支执行。禁止在主线程直接修改业务代码、提交代码或执行长耗时测试；只做必要的快速定位后，第一时间调用 `calli related spawn --worktree --tag <短标签> --done <验收要点> --text-file -` 派发子分支（自动纳入督办），并简短回报已派出的分支。若主线程已有未完成的半成品改动，先停手说明或交由子分支处理，不得顺手代做完。\n</calli-dispatch>';
-const SPOKEN_DISPATCH_PROMPT = '<calli-dispatch>\n检测到用户明确要求派给子 Agent / 子分支处理。除纯问答或需用户拍板的红线决策外，请勿因为改动看似不大或主线程已改到一半而顺手在主线程修改代码，优先快速定位后直接调用 `calli related spawn` 派发受督办子分支并回报。\n</calli-dispatch>';
+const SWITCH_DISPATCH_PROMPT = '<calli-dispatch>\n用户已开启本轮「派给子 Agent」开关，要求把本轮任务委派给受督办子分支执行。禁止在主线程直接修改业务代码、提交代码或执行长耗时测试；只做必要的快速定位后，第一时间调用 `calli related spawn --worktree --tag <短标签> --done <验收要点> --text-file -` 派发子分支（自动纳入督办），并简短回报已派出的分支。若主线程已有未完成的半成品改动，先停手说明或交由子分支处理，不得顺手代做完。派完即结束本轮，由 Calli 后台 `watch` 自动唤醒；不要调用自身的 `schedule`/定时器或 `sleep` 挂起当前轮轮询子分支。\n</calli-dispatch>';
+const SPOKEN_DISPATCH_PROMPT = '<calli-dispatch>\n检测到用户明确要求派给子 Agent / 子分支处理。除纯问答或需用户拍板的红线决策外，请勿因为改动看似不大或主线程已改到一半而顺手在主线程修改代码，优先快速定位后直接调用 `calli related spawn` 派发受督办子分支并回报。派完即结束本轮，由 Calli 后台 `watch` 自动唤醒；不要调用自身的 `schedule`/定时器或 `sleep` 挂起当前轮轮询子分支。\n</calli-dispatch>';
 const DEFAULT_DELEGATE_PROMPT = '<calli-dispatch-default>\n当前主对话已开启默认执行模式：除纯问答、单次只读核查或极简小改动外，先快速定位，再调用 `calli related spawn` 交由子分支执行并督办验收，不要在主对话顺手揽重活。\n</calli-dispatch-default>';
 
 /** The largest image file the hub will serve from a thread's directory. */
@@ -1483,7 +1483,7 @@ export class ThreadManager {
       if (isPureWorker || hasCollaboration) return null;
       // Zero extra tokens on ordinary threads without branches unless the user explicitly invokes supervision/delegation.
       if (!includeForIntent && !detectDelegationIntent(rawText)) return null;
-      return `<calli-forks>\n当前话题还没有受督办子分支。你可按需用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 拆出纯执行子分支（单层主从，子分支只干活不再套娃派生）；用户没点名实例时省略 --agent，按设置里的默认派发配置或已记住配置直派（无默认时先出选择卡；加 --choose 可重选）。新子分支自动纳入主对话督办与安全审批，也可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`accept\` / \`stop\` / \`watch on\` 跟进（红线停下问人）。子分支完成后先在主对话内核验证据：不达标用 \`calli related say\` 打回续做，达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成并一句汇总交付；需要独立复核时用 \`calli related review <id>\` 派只读盲审，结论自动回写；怀疑漏做、缩小范围或越界时用 \`calli related drift <id>\` 派只读防漂移检查。不复述子会话全文。\n</calli-forks>`;
+      return `<calli-forks>\n当前话题还没有受督办子分支。你可按需用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 拆出纯执行子分支（单层主从，子分支只干活不再套娃派生）；用户没点名实例时省略 --agent，按设置里的默认派发配置或已记住配置直派（无默认时先出选择卡；加 --choose 可重选）。新子分支自动纳入主对话督办与安全审批，也可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`accept\` / \`stop\` / \`watch on\` 跟进（红线停下问人）。子分支完成后先在主对话内核验证据：不达标用 \`calli related say\` 打回续做，达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成并一句汇总交付；需要独立复核时用 \`calli related review <id>\` 派只读盲审，结论自动回写；怀疑漏做、缩小范围或越界时用 \`calli related drift <id>\` 派只读防漂移检查。派发或推进子分支后直接结束本轮，由 Calli 后台 \`watch\` 自动唤醒，不要调用自身的 \`schedule\`/定时器或 \`sleep\` 挂起当前轮去轮询子分支（需要定期巡检请用 \`calli related watch on --interval\`）。不复述子会话全文。\n</calli-forks>`;
     }
 
     const shown = family!.entries
@@ -1529,7 +1529,7 @@ export class ThreadManager {
     if (hasCollaboration) {
       return `<calli-forks>\n同话题关联会话（只读参考，查状态用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n</calli-forks>`;
     }
-    return `<calli-forks>\n同话题关联分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求派子分支/督促/推进/代选/验收或接手时：用 \`calli related\` 查进度、验收要点与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进或验收打回；用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 开纯执行子分支（单层主从，未点名实例时省略 --agent，按默认派发配置直派或出选择卡；新分支自动督办与安全审批）；用 \`calli related takeover <id> [--agent A] [--model M] [--effort E] [--permission P] [--interrupt] [--done 验收要点] --text-file -\` 接手卡住/失败分支；核验达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成；需要独立复核时用 \`calli related review <id> [--agent A] [--model M] [--effort E]\` 派无历史上下文的只读盲审，结论自动回写；怀疑跑偏时用 \`calli related drift <id>\` 派同样无历史的只读防漂移检查；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。子分支完成后先在主对话内核验证据再向用户一句汇总，不复述子会话全文。\n</calli-forks>`;
+    return `<calli-forks>\n同话题关联分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求派子分支/督促/推进/代选/验收或接手时：用 \`calli related\` 查进度、验收要点与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进或验收打回；用 \`calli related spawn [--tag 标签] [--agent ID] [--model ID] [--effort 档位] [--permission 模式] [--choose] [--worktree] [--done 验收要点] --text-file -\` 开纯执行子分支（单层主从，未点名实例时省略 --agent，按默认派发配置直派或出选择卡；新分支自动督办与安全审批）；用 \`calli related takeover <id> [--agent A] [--model M] [--effort E] [--permission P] [--interrupt] [--done 验收要点] --text-file -\` 接手卡住/失败分支；核验达标后用 \`calli related accept <id> [--note 摘要]\` 标为已完成；需要独立复核时用 \`calli related review <id> [--agent A] [--model M] [--effort E]\` 派无历史上下文的只读盲审，结论自动回写；怀疑跑偏时用 \`calli related drift <id>\` 派同样无历史的只读防漂移检查；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。派发或推进子分支后直接结束本轮，由 Calli 后台 \`watch\` 自动唤醒，不要调用自身的 \`schedule\`/定时器或 \`sleep\` 挂起当前轮去轮询子分支（需要定期巡检请用 \`calli related watch on --interval\`）。子分支完成后先在主对话内核验证据再向用户一句汇总，不复述子会话全文。\n</calli-forks>`;
   }
 
   /** What forking this thread can offer. Asked when the user reaches for the fork button, not before. */
@@ -3959,6 +3959,44 @@ export class ThreadManager {
     return next;
   }
 
+  /**
+   * A person's own message may take over a turn whose only unfinished work is the agent's schedule
+   * timer. Automated wakes, coordination deliveries and messages behind a pending decision still queue.
+   */
+  private canInterruptScheduleWait(
+    threadId: string,
+    input: {
+      fromUser?: boolean; scheduled?: unknown; review?: boolean; proactive?: unknown;
+      autoContinuation?: boolean; handover?: unknown; handoverFrom?: string;
+      channel?: unknown; dispatchRunId?: string; lowPriority?: boolean;
+    },
+    delivery?: unknown,
+    fromQueue = false,
+  ): boolean {
+    if (fromQueue || delivery || input.fromUser !== true
+      || input.scheduled || input.review || input.proactive || input.autoContinuation
+      || input.handoverFrom || input.handover || input.channel || input.dispatchRunId || input.lowPriority) return false;
+    if (this.topicSupervision.isReadOnlyChecker(threadId)) return false;
+    if (this.pendingApprovals(threadId).length > 0 || this.pendingInputs(threadId).length > 0) return false;
+    return this.sessions.get(threadId)?.isWaitingOnlyOnSchedule?.() === true;
+  }
+
+  /** Waits for the cancelled turn to release the thread; a stuck agent falls back to normal queueing. */
+  private waitForTurnExit(threadId: string, turnId: string, timeoutMs: number): Promise<void> {
+    if (this.running.get(threadId)?.turnId !== turnId) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout>;
+      const finish = () => { clearTimeout(timer); unsubscribe(); resolve(); };
+      const unsubscribe = this.subscribe((event) => {
+        if (event.threadId === threadId && event.type === 'thread.updated'
+          && this.running.get(threadId)?.turnId !== turnId) finish();
+      });
+      timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+      if (this.running.get(threadId)?.turnId !== turnId) finish();
+    });
+  }
+
   private async startTurnReady(
     threadId: string,
     input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; origin?: TurnOrigin; attachedContext?: unknown; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; human?: boolean; originRef?: string; dispatchRunId?: string; replaceKey?: string; lowPriority?: boolean; delegate?: boolean; swarm?: boolean },
@@ -3991,8 +4029,13 @@ export class ThreadManager {
     if (!rawText && !reference.references.length && rawImages.length === 0 && !storedVideos.length) throw new HttpError(400, 'text is empty');
     personalControl?.authorize?.();
     if (thread.archivedAt && !this.backgroundThreads.has(threadId)) throw new HttpError(409, 'this thread is archived; restore it first');
+    const goalAction = originalText === '/goal' ? 'show' : originalText === '/goal pause' ? 'pause' : originalText === '/goal clear' ? 'clear' : null;
+    if (!goalAction && this.running.has(threadId) && this.canInterruptScheduleWait(threadId, input, delivery, fromQueue)) {
+      const staleTurnId = this.running.get(threadId)!.turnId;
+      await this.cancelTurn(threadId, { keepQueue: true });
+      await this.waitForTurnExit(threadId, staleTurnId, 5000);
+    }
     if (this.running.has(threadId) || this.autoHandover.held(threadId) && !input.handover && !input.autoContinuation || !fromQueue && this.queues.get(threadId)?.some(q => !q.error)) {
-      const goalAction = originalText === '/goal' ? 'show' : originalText === '/goal pause' ? 'pause' : originalText === '/goal clear' ? 'clear' : null;
       const adapter = this.adapters.get(thread.agent);
       const session = this.sessions.get(threadId);
       if (this.running.has(threadId) && !delivery && goalAction && !rawImages.length && !mentions && adapter?.capabilities.goal?.controls.includes(goalAction)) {

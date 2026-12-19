@@ -123,6 +123,11 @@ export interface AgentSession {
   /** Returns true if the change applied to the live session; false means the session must restart. */
   setEffort?(effort: EffortLevel): Promise<boolean>;
   prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult>;
+  /**
+   * True only while the prompted turn has unfinished schedule tools and no other tool or human
+   * request open. A person's new message may cancel such an idle wait instead of queueing behind it.
+   */
+  isWaitingOnlyOnSchedule?(): boolean;
   /** Native controls that can run without queueing behind the current goal. */
   controlGoal?(action: GoalControl): Promise<string>;
   /** The native goal right now, for the goal card. Null when there is none. */
