@@ -503,11 +503,11 @@ export class AcpSession implements AgentSession {
 
   /** Called by the peer for session/request_permission. */
   async onPermission(params: any): Promise<unknown> {
-    const promptedHooks = this.hooks;
     if (this.syncThinking) await this.updateQueue;
     const hooks = this.turnHooks;
     if (!hooks) return { outcome: { outcome: 'cancelled' } };
-    const inBackground = !this.hooks && Boolean(this.background);
+    const promptedHooks = this.hooks;
+    const inBackground = !promptedHooks && Boolean(this.background);
     if (inBackground) {
       this.backgroundPendingRequests++;
       this.clearBackgroundIdle();

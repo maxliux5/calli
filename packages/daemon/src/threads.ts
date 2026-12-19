@@ -4121,16 +4121,23 @@ export class ThreadManager {
       this.attachments.check(rawImages);
       if (rawImages.length) await this.checkImages(thread.agent, thread.model, rawImages);
       this.git.assertTurnAllowed(thread.cwd);
-      const staleTurnId = this.running.get(threadId)!.turnId;
-      await this.cancelTurn(threadId, { keepQueue: true });
-      await this.waitForTurnExit(threadId, staleTurnId, this.schedulePreemptTimeoutMs);
+      // Re-check after async image capability lookup in case the turn already finished or left schedule wait.
+      const staleTurnId = (!rawImages.length || (!this.autoHandover.held(threadId)
+        && !(queuedHumanAhead() && input.queue !== true)
+        && this.canInterruptScheduleWait(threadId, input, delivery, fromQueue)))
+        ? this.running.get(threadId)?.turnId
+        : undefined;
+      if (staleTurnId) {
+        await this.cancelTurn(threadId, { keepQueue: true });
+        await this.waitForTurnExit(threadId, staleTurnId, this.schedulePreemptTimeoutMs);
+      }
       // The thread may have been deleted, archived or switched while cancellation was in flight.
       thread = this.getThread(threadId);
       if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
       if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
       else if (thread.workMode !== expectedWorkMode) throw new HttpError(409, '工作模式已变化，请重新发送');
       if (thread.archivedAt && !this.backgroundThreads.has(threadId)) throw new HttpError(409, 'this thread is archived; restore it first');
-      preemptedSchedule = !this.running.has(threadId) && !this.autoHandover.held(threadId) && !queuedHumanAhead();
+      preemptedSchedule = Boolean(staleTurnId) && !this.running.has(threadId) && !this.autoHandover.held(threadId) && !queuedHumanAhead();
     }
     const queuedWorkAhead = !fromQueue && Boolean(this.queues.get(threadId)?.some(q => !q.error));
     if (this.running.has(threadId)
