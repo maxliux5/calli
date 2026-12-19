@@ -335,7 +335,7 @@ export function detectDelegationIntent(rawText: string): boolean {
 
 const SWITCH_DISPATCH_PROMPT = '<calli-dispatch>\n用户已开启本轮「派给子 Agent」开关，要求把本轮任务委派给受督办子分支执行。禁止在主线程直接修改业务代码、提交代码或执行长耗时测试；只做必要的快速定位后，第一时间调用 `calli related spawn --worktree --tag <短标签> --done <验收要点> --text-file -` 派发子分支（自动纳入督办），并简短回报已派出的分支。若主线程已有未完成的半成品改动，先停手说明或交由子分支处理，不得顺手代做完。派完即结束本轮，由 Calli 后台 `watch` 自动唤醒；不要调用自身的 `schedule`/定时器或 `sleep` 挂起当前轮轮询子分支。\n</calli-dispatch>';
 const SPOKEN_DISPATCH_PROMPT = '<calli-dispatch>\n检测到用户明确要求派给子 Agent / 子分支处理。除纯问答或需用户拍板的红线决策外，请勿因为改动看似不大或主线程已改到一半而顺手在主线程修改代码，优先快速定位后直接调用 `calli related spawn` 派发受督办子分支并回报。派完即结束本轮，由 Calli 后台 `watch` 自动唤醒；不要调用自身的 `schedule`/定时器或 `sleep` 挂起当前轮轮询子分支。\n</calli-dispatch>';
-const DEFAULT_DELEGATE_PROMPT = '<calli-dispatch-default>\n当前主对话已开启默认执行模式：除纯问答、单次只读核查或极简小改动外，先快速定位，再调用 `calli related spawn` 交由子分支执行并督办验收，不要在主对话顺手揽重活。\n</calli-dispatch-default>';
+const DEFAULT_DELEGATE_PROMPT = '<calli-dispatch-default>\n当前主对话已开启默认执行模式：除纯问答、单次只读核查或极简小改动外，先快速定位，再调用 `calli related spawn` 交由子分支执行并督办验收，不要在主对话顺手揽重活。派完即结束本轮，由 Calli 后台 `watch` 自动唤醒；不要调用自身的 `schedule`/定时器或 `sleep` 挂起当前轮轮询子分支。\n</calli-dispatch-default>';
 
 /** The largest image file the hub will serve from a thread's directory. */
 const MAX_SERVED_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -535,6 +535,10 @@ export class ThreadManager {
 
   /** Turns in flight. `cancelRequested` covers cancels that arrive before the agent session exists. */
   private readonly running = new Map<string, { turnId: string; cancelRequested: boolean; since: string }>();
+  /** Resolved only after runTurn's status write and handover settlement for that turn are done. */
+  private readonly turnExits = new Map<string, { promise: Promise<void>; resolve: () => void; settled: boolean }>();
+  /** How long a person's send waits for a cancelled schedule turn before falling back to the queue. */
+  private readonly schedulePreemptTimeoutMs = 5000;
   readonly inputs = new UserInputs(
     (thread, turn, type, data) => this.emitThreadEvent(thread, turn, type, data),
     submission => this.acceptInput(submission),
@@ -3966,14 +3970,16 @@ export class ThreadManager {
   private canInterruptScheduleWait(
     threadId: string,
     input: {
-      fromUser?: boolean; scheduled?: unknown; review?: boolean; proactive?: unknown;
+      fromUser?: boolean; human?: boolean; scheduled?: unknown; review?: boolean; proactive?: unknown;
       autoContinuation?: boolean; handover?: unknown; handoverFrom?: string;
       channel?: unknown; dispatchRunId?: string; lowPriority?: boolean;
     },
     delivery?: unknown,
     fromQueue = false,
   ): boolean {
-    if (fromQueue || delivery || input.fromUser !== true
+    const run = this.running.get(threadId);
+    if (!run || run.cancelRequested) return false;
+    if (fromQueue || delivery || !(input.fromUser === true || input.human === true)
       || input.scheduled || input.review || input.proactive || input.autoContinuation
       || input.handoverFrom || input.handover || input.channel || input.dispatchRunId || input.lowPriority) return false;
     if (this.topicSupervision.isReadOnlyChecker(threadId)) return false;
@@ -3981,20 +3987,42 @@ export class ThreadManager {
     return this.sessions.get(threadId)?.isWaitingOnlyOnSchedule?.() === true;
   }
 
-  /** Waits for the cancelled turn to release the thread; a stuck agent falls back to normal queueing. */
-  private waitForTurnExit(threadId: string, turnId: string, timeoutMs: number): Promise<void> {
-    if (this.running.get(threadId)?.turnId !== turnId) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      let timer: ReturnType<typeof setTimeout>;
-      const finish = () => { clearTimeout(timer); unsubscribe(); resolve(); };
-      const unsubscribe = this.subscribe((event) => {
-        if (event.threadId === threadId && event.type === 'thread.updated'
-          && this.running.get(threadId)?.turnId !== turnId) finish();
-      });
-      timer = setTimeout(finish, timeoutMs);
-      timer.unref?.();
-      if (this.running.get(threadId)?.turnId !== turnId) finish();
+  /** Creates the exit signal before a turn can finish; a small bound keeps old ids from accumulating. */
+  private armTurnExit(turnId: string): Promise<void> {
+    const existing = this.turnExits.get(turnId);
+    if (existing) return existing.promise;
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => { resolve = r; });
+    this.turnExits.set(turnId, { promise, resolve, settled: false });
+    if (this.turnExits.size > 200) {
+      const oldest = this.turnExits.keys().next().value as string | undefined;
+      if (oldest && oldest !== turnId) this.turnExits.delete(oldest);
+    }
+    return promise;
+  }
+
+  private markTurnExited(turnId: string): void {
+    const exit = this.turnExits.get(turnId);
+    if (!exit || exit.settled) return;
+    exit.settled = true;
+    exit.resolve();
+  }
+
+  /** Waits until runTurn's final status write and handover settlement are complete, not merely until
+   *  `running` is cleared. A stuck agent falls back to the ordinary queue after the timeout. */
+  private async waitForTurnExit(threadId: string, turnId: string, timeoutMs: number): Promise<void> {
+    const existing = this.turnExits.get(turnId);
+    const exited = existing
+      ? existing.promise
+      : this.running.get(threadId)?.turnId === turnId
+        ? this.armTurnExit(turnId)
+        : Promise.resolve();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
     });
+    try { await Promise.race([exited, timeout]); }
+    finally { if (timer) clearTimeout(timer); }
   }
 
   private async startTurnReady(
@@ -4030,12 +4058,31 @@ export class ThreadManager {
     personalControl?.authorize?.();
     if (thread.archivedAt && !this.backgroundThreads.has(threadId)) throw new HttpError(409, 'this thread is archived; restore it first');
     const goalAction = originalText === '/goal' ? 'show' : originalText === '/goal pause' ? 'pause' : originalText === '/goal clear' ? 'clear' : null;
-    if (!goalAction && this.running.has(threadId) && this.canInterruptScheduleWait(threadId, input, delivery, fromQueue)) {
+    const expectedWorkMode = thread.workMode;
+    const queuedHumanAhead = () => (this.queues.get(threadId) ?? []).some(q => !q.error && (q.fromUser || q.human));
+    let preemptedSchedule = false;
+    if (!goalAction && this.running.has(threadId) && !this.autoHandover.held(threadId)
+      && !(queuedHumanAhead() && input.queue !== true)
+      && this.canInterruptScheduleWait(threadId, input, delivery, fromQueue)) {
+      // Refuse invalid work before stopping a turn that is already running.
+      this.attachments.check(rawImages);
+      if (rawImages.length) await this.checkImages(thread.agent, thread.model, rawImages);
+      this.git.assertTurnAllowed(thread.cwd);
       const staleTurnId = this.running.get(threadId)!.turnId;
       await this.cancelTurn(threadId, { keepQueue: true });
-      await this.waitForTurnExit(threadId, staleTurnId, 5000);
+      await this.waitForTurnExit(threadId, staleTurnId, this.schedulePreemptTimeoutMs);
+      // The thread may have been deleted, archived or switched while cancellation was in flight.
+      thread = this.getThread(threadId);
+      if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
+      if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
+      else if (thread.workMode !== expectedWorkMode) throw new HttpError(409, '工作模式已变化，请重新发送');
+      if (thread.archivedAt && !this.backgroundThreads.has(threadId)) throw new HttpError(409, 'this thread is archived; restore it first');
+      preemptedSchedule = !this.running.has(threadId) && !this.autoHandover.held(threadId) && !queuedHumanAhead();
     }
-    if (this.running.has(threadId) || this.autoHandover.held(threadId) && !input.handover && !input.autoContinuation || !fromQueue && this.queues.get(threadId)?.some(q => !q.error)) {
+    const queuedWorkAhead = !fromQueue && Boolean(this.queues.get(threadId)?.some(q => !q.error));
+    if (this.running.has(threadId)
+      || this.autoHandover.held(threadId) && !input.handover && !input.autoContinuation
+      || queuedWorkAhead && !preemptedSchedule) {
       const adapter = this.adapters.get(thread.agent);
       const session = this.sessions.get(threadId);
       if (this.running.has(threadId) && !delivery && goalAction && !rawImages.length && !mentions && adapter?.capabilities.goal?.controls.includes(goalAction)) {
@@ -4295,7 +4342,9 @@ export class ThreadManager {
     } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
     // A local, zero-cost upgrade when the first ask already contains English. Never delays the turn.
     if (firstMessageText) void this.renameWorktreeBranchFromText(threadId, firstMessageText).catch(() => null);
-    void this.runTurn(thread, turnId, { text: promptText, images: modelImages });
+    void this.runTurn(thread, turnId, { text: promptText, images: modelImages })
+      .finally(() => this.markTurnExited(turnId))
+      .catch(() => undefined);
     return { turnId };
   }
 
@@ -4788,6 +4837,7 @@ export class ThreadManager {
   }
 
   private async runTurn(thread: ThreadRecord, turnId: string, input: TurnInput): Promise<void> {
+    this.armTurnExit(turnId);
     const start = this.store.listTurnEvents(thread.id, turnId).find(e => e.type === 'turn.started');
     if (!start?.data.handover && !start?.data.control) this.autoHandover.reserve(thread.id, turnId);
     let finalStatus: ThreadRecord['status'] = 'idle';
@@ -4898,6 +4948,8 @@ export class ThreadManager {
         // The agent said where the work stands: with auto-advance on, an external wait or unfinished
         // work arms the hub to nudge the thread on by itself (it re-checks all facts itself).
         this.autoAdvance.settled(thread.id, turnId);
+        // Release a preemption sender only after the status write and handover settlement above.
+        this.markTurnExited(turnId);
         if (failed?.data.code !== 'plan_exhausted' || settled === 'moved') this.startNextQueued(thread.id);
       }
     }

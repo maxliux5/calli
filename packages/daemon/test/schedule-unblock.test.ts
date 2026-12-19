@@ -93,6 +93,109 @@ test('AcpSession: only a prompted turn whose unfinished tools are all schedule t
   await session.close();
 });
 
+test('AcpSession: schedule title guards, terminal ids and elicitation pending state stay strict', async () => {
+  const promptResponse = deferred<any>();
+  const peer = {
+    request: (method: string) => method === 'session/prompt' ? promptResponse.promise : Promise.resolve({}),
+    notify: () => {},
+    close: () => {},
+  };
+  const session = new AcpSession('schedule-test-2', peer as any, { ask: [], auto_edit: [], full_access: [] }, []);
+  let inputDecision: Promise<UserInputAnswer> | null = null;
+  const hooks: TurnHooks = {
+    emit: () => {},
+    requestApproval: async () => ({ cancelled: true }),
+    requestInput: () => inputDecision ?? Promise.resolve({ cancelled: true }),
+  };
+  const prompt = session.prompt({ text: 'wait', images: [] }, hooks);
+  await session.waitForSubmission();
+
+  session.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'cmd1', name: 'run_command', title: 'Run schedule', kind: 'execute', status: 'in_progress' });
+  assert.equal(session.isWaitingOnlyOnSchedule(), false, 'explicit run_command must not be treated as a schedule timer');
+  session.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'cmd1', status: 'completed' });
+  session.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'cmd2', title: 'Run schedule', kind: 'execute', status: 'in_progress' });
+  assert.equal(session.isWaitingOnlyOnSchedule(), false, 'an execute-kind command without a raw name is still not a timer');
+  session.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'cmd2', status: 'completed' });
+
+  session.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 's1', title: 'Run schedule', status: 'in_progress' });
+  assert.equal(session.isWaitingOnlyOnSchedule(), true, 'generic title-only schedule remains recognizable');
+  session.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 's1', status: 'cancelled' });
+  assert.equal(session.isWaitingOnlyOnSchedule(), false, 'cancelled is terminal');
+  session.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 's1' });
+  assert.equal(session.isWaitingOnlyOnSchedule(), false, 'a late status-less update cannot revive a terminal tool');
+  session.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'unknown', title: 'Run schedule' });
+  assert.equal(session.isWaitingOnlyOnSchedule(), false, 'an unknown quiet update cannot activate a tool');
+
+  session.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 's2', name: 'schedule', status: 'in_progress' });
+  assert.equal(session.isWaitingOnlyOnSchedule(), true);
+  const answer = deferred<UserInputAnswer>();
+  inputDecision = answer.promise;
+  const elicitation = session.onElicitation({
+    toolCallId: 's2',
+    mode: 'form',
+    message: 'Need an answer',
+    requestedSchema: { type: 'object', properties: { choice: { type: 'string', title: 'Choice' } }, required: ['choice'] },
+  });
+  assert.equal(session.isWaitingOnlyOnSchedule(), false, 'a pending question blocks preemption');
+  answer.resolve({ answers: { choice: ['a'] } });
+  await elicitation;
+  assert.equal(session.isWaitingOnlyOnSchedule(), true);
+
+  promptResponse.resolve({ stopReason: 'cancelled' });
+  await prompt;
+
+  session.setSessionHooks({
+    turnStarted: () => ({ emit: () => {}, requestApproval: async () => ({ cancelled: true }) }),
+    turnFinished: () => {},
+  });
+  session.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'bg1', name: 'schedule', status: 'in_progress' });
+  assert.equal(session.isWaitingOnlyOnSchedule(), false, 'autonomous background work is never a prompted schedule wait');
+  await session.close();
+});
+
+test('AcpSession: an old permission resolving in a new turn cannot clear the new pending guard', async () => {
+  const responses: Array<ReturnType<typeof deferred<any>>> = [];
+  const peer = {
+    request: () => {
+      const response = deferred<any>();
+      responses.push(response);
+      return response.promise;
+    },
+    notify: () => {},
+    close: () => {},
+  };
+  const session = new AcpSession('schedule-test-3', peer as any, { ask: [], auto_edit: [], full_access: [] }, []);
+  const firstDecision = deferred<ApprovalDecision>();
+  const firstPrompt = session.prompt({ text: 'first', images: [] }, {
+    emit: () => {}, requestApproval: () => firstDecision.promise,
+  });
+  await session.waitForSubmission();
+  const oldPermission = session.onPermission({ toolCall: { toolCallId: 'old' }, options: [] });
+
+  responses[0].resolve({ stopReason: 'cancelled' });
+  await firstPrompt;
+
+  const secondDecision = deferred<ApprovalDecision>();
+  const secondPrompt = session.prompt({ text: 'second', images: [] }, {
+    emit: () => {}, requestApproval: () => secondDecision.promise,
+  });
+  await session.waitForSubmission();
+  session.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 's-new', name: 'schedule', status: 'in_progress' });
+  const newPermission = session.onPermission({ toolCall: { toolCallId: 'new' }, options: [] });
+  assert.equal(session.isWaitingOnlyOnSchedule(), false);
+
+  firstDecision.resolve({ cancelled: true });
+  await oldPermission;
+  assert.equal(session.isWaitingOnlyOnSchedule(), false, 'the old turn finally must not decrement the new turn count');
+
+  secondDecision.resolve({ cancelled: true });
+  await newPermission;
+  assert.equal(session.isWaitingOnlyOnSchedule(), true);
+  responses[1].resolve({ stopReason: 'cancelled' });
+  await secondPrompt;
+  await session.close();
+});
+
 type FakeMode = 'schedule' | 'normal' | 'approval' | 'question';
 
 class FakeScheduleSession implements AgentSession {
@@ -100,7 +203,10 @@ class FakeScheduleSession implements AgentSession {
   readonly prompts: string[] = [];
   cancelCount = 0;
   waiting = false;
+  cancelStuck = false;
+  blockFollowups = false;
   private resolveFirst: ((result: TurnResult) => void) | null = null;
+  private resolveFollowup: ((result: TurnResult) => void) | null = null;
 
   constructor(private readonly mode: FakeMode) {}
 
@@ -108,7 +214,10 @@ class FakeScheduleSession implements AgentSession {
 
   async prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
     this.prompts.push(input.text);
-    if (this.prompts.length > 1) return { stopReason: 'end_turn' };
+    if (this.prompts.length > 1) {
+      if (!this.blockFollowups) return { stopReason: 'end_turn' };
+      return new Promise<TurnResult>((resolve) => { this.resolveFollowup = resolve; });
+    }
     if (this.mode === 'approval') {
       this.waiting = true;
       const decision = await hooks.requestApproval({
@@ -132,15 +241,27 @@ class FakeScheduleSession implements AgentSession {
 
   async cancel(): Promise<void> {
     this.cancelCount++;
+    if (this.cancelStuck) return;
     this.waiting = false;
+    this.finishFirst('cancelled');
+  }
+
+  finishFirst(stopReason: 'cancelled' | 'end_turn' = 'cancelled'): void {
     const resolve = this.resolveFirst;
     this.resolveFirst = null;
-    resolve?.({ stopReason: 'cancelled' });
+    resolve?.({ stopReason });
+  }
+
+  finishFollowup(): void {
+    const resolve = this.resolveFollowup;
+    this.resolveFollowup = null;
+    resolve?.({ stopReason: 'end_turn' });
   }
 
   async close(): Promise<void> {
-    this.resolveFirst?.({ stopReason: 'cancelled' });
-    this.resolveFirst = null;
+    this.finishFirst('cancelled');
+    this.resolveFollowup?.({ stopReason: 'cancelled' });
+    this.resolveFollowup = null;
   }
 }
 
@@ -165,7 +286,10 @@ async function setupManager(mode: FakeMode) {
     capabilities: CAPS,
     available: async () => true,
     models: async () => [],
-    start: async () => (session = new FakeScheduleSession(mode)),
+    start: async () => {
+      if (!session) session = new FakeScheduleSession(mode);
+      return session;
+    },
     resumeCommand: () => 'fake --resume',
   };
   const manager = new ThreadManager(store, new Map([['fake', adapter]]), [dir], new AttachmentStore(dir));
@@ -299,6 +423,185 @@ test('ThreadManager: a pending question keeps the user message queued and the qu
     assert.equal(h.manager.pendingInputs(h.thread.id).length, 1, 'preemption must not cancel the question');
   } finally {
     await h.removeAndStop(queuedId);
+    await h.close();
+  }
+});
+
+test('P0: refreshAfterTurn session drop cannot let the old finally overwrite turn 2 status', async () => {
+  const h = await setupManager('schedule');
+  const manager = h.manager as any;
+  const dropEntered = deferred<void>();
+  let releaseDrop!: () => void;
+  const dropGate = new Promise<void>((resolve) => { releaseDrop = resolve; });
+  let dropBlocked = false;
+  const originalDrop = manager.dropSession.bind(h.manager);
+  manager.dropSession = async (id: string, reason: string) => {
+    if (!dropBlocked && reason === 'model_changed') {
+      dropBlocked = true;
+      dropEntered.resolve();
+      await dropGate;
+    }
+    return originalDrop(id, reason);
+  };
+  try {
+    await h.firstTurn();
+    h.session()!.blockFollowups = true;
+    manager.refreshAfterTurn.set(h.thread.id, 'model_changed');
+
+    const send = h.manager.startTurn(h.thread.id, { text: 'start after drop', fromUser: true, queue: true });
+    await dropEntered.promise;
+    // An unrelated update during drop used to satisfy the old event-based waiter immediately.
+    manager.emitThreadEvent(h.thread.id, null, 'thread.updated', {});
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(h.session()!.prompts.length, 1, 'turn 2 must wait for the old status write and handover settlement');
+
+    releaseDrop();
+    const result = await send;
+    assert.equal('queued' in result, false);
+    await waitFor(() => h.session()!.prompts.length === 2);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(h.manager.getThread(h.thread.id)?.status, 'running', 'the old idle write must not clobber turn 2');
+
+    h.session()!.finishFollowup();
+    await h.idle();
+  } finally {
+    releaseDrop();
+    h.session()?.finishFollowup();
+    h.session()?.finishFirst();
+    await h.removeAndStop();
+    await h.close();
+  }
+});
+
+test('P1: queued automated work does not stand between a real user and the newly free turn', async () => {
+  const h = await setupManager('schedule');
+  const queuedIds: string[] = [];
+  try {
+    await h.firstTurn();
+    for (const input of [
+      { text: 'scheduled automatic', scheduled: true },
+      { text: 'worker automatic', channel: { kind: 'worker', count: 1 } },
+    ] as const) {
+      const result = await h.manager.startTurn(h.thread.id, { ...input, queue: true });
+      assert.equal('queued' in result, true);
+      if ('queued' in result) queuedIds.push(result.id);
+    }
+
+    const result = await h.manager.startTurn(h.thread.id, { text: 'user jumps queue', fromUser: true, queue: true });
+    assert.equal('queued' in result, false, `user should start directly, got ${JSON.stringify(result)}`);
+    await waitFor(() => h.session()!.prompts.length === 4);
+    await h.idle();
+    assert.match(h.session()!.prompts[1], /user jumps queue/);
+    assert.match(h.session()!.prompts[2], /scheduled automatic/);
+    assert.match(h.session()!.prompts[3], /worker automatic/);
+  } finally {
+    for (const id of queuedIds.reverse()) {
+      try { h.manager.removeQueued(h.thread.id, id); } catch { /* already dispatched */ }
+    }
+    h.session()?.finishFollowup();
+    await h.removeAndStop();
+    await h.close();
+  }
+});
+
+test('P1: queue omitted with an earlier human message returns 409 before cancelling the schedule wait', async () => {
+  const h = await setupManager('schedule');
+  let queuedId = '';
+  try {
+    await h.firstTurn();
+    h.session()!.waiting = false;
+    const earlier = await h.manager.startTurn(h.thread.id, { text: 'earlier human', fromUser: true, queue: true });
+    assert.equal('queued' in earlier, true);
+    queuedId = 'queued' in earlier ? earlier.id : '';
+    h.session()!.waiting = true;
+
+    await assert.rejects(
+      h.manager.startTurn(h.thread.id, { text: 'no queue flag', fromUser: true }),
+      (error: any) => error?.status === 409,
+    );
+    assert.equal(h.session()!.cancelCount, 0, 'a message that will 409 must not stop the running turn');
+  } finally {
+    await h.removeAndStop(queuedId);
+    await h.close();
+  }
+});
+
+test('P1: invalid attachments are rejected before cancelling the schedule wait', async () => {
+  const h = await setupManager('schedule');
+  try {
+    await h.firstTurn();
+    const images = Array.from({ length: 7 }, () => ({ data: '', mimeType: 'image/png' }));
+    await assert.rejects(
+      h.manager.startTurn(h.thread.id, { text: 'too many images', fromUser: true, queue: true, images }),
+      /at most 6 images/,
+    );
+    assert.equal(h.session()!.cancelCount, 0);
+    assert.equal(h.session()!.prompts.length, 1);
+
+    const oneImage = [{
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX2kAAAAASUVORK5CYII=',
+      mimeType: 'image/png',
+    }];
+    await assert.rejects(
+      h.manager.startTurn(h.thread.id, { text: 'unsupported image', fromUser: true, queue: true, images: oneImage }),
+      /does not accept images/,
+    );
+    assert.equal(h.session()!.cancelCount, 0, 'an image the agent cannot read is also rejected before cancellation');
+  } finally {
+    await h.removeAndStop();
+    await h.close();
+  }
+});
+
+test('P1: cancelRequested guard prevents a second message from cancelling and waiting again', async () => {
+  const h = await setupManager('schedule');
+  (h.manager as any).schedulePreemptTimeoutMs = 120;
+  const queuedIds: string[] = [];
+  try {
+    await h.firstTurn();
+    h.session()!.cancelStuck = true;
+
+    const first = await h.manager.startTurn(h.thread.id, { text: 'first takeover', fromUser: true, queue: true });
+    assert.equal('queued' in first, true, 'a stuck cancellation falls back to the queue after the timeout');
+    if ('queued' in first) queuedIds.push(first.id);
+    assert.equal(h.session()!.cancelCount, 1);
+
+    const started = Date.now();
+    const second = await h.manager.startTurn(h.thread.id, { text: 'second takeover', fromUser: true, queue: true });
+    assert.equal('queued' in second, true);
+    assert.ok(Date.now() - started < 1000, 'second send must not wait another cancellation timeout');
+    if ('queued' in second) queuedIds.push(second.id);
+    assert.equal(h.session()!.cancelCount, 1, 'second send must not call cancel again');
+  } finally {
+    for (const id of queuedIds.reverse()) {
+      try { h.manager.removeQueued(h.thread.id, id); } catch { /* already gone */ }
+    }
+    h.session()!.finishFirst();
+    await h.removeAndStop();
+    await h.close();
+  }
+});
+
+test('P1: authenticated external human (Feishu) can unblock, while a channel signal cannot', async () => {
+  const h = await setupManager('schedule');
+  let queuedId = '';
+  try {
+    await h.firstTurn();
+    const channel = await h.manager.startTurn(h.thread.id, {
+      text: 'lark channel signal', human: true, channel: { kind: 'lark', count: 1 }, queue: true,
+    });
+    assert.equal('queued' in channel, true);
+    queuedId = 'queued' in channel ? channel.id : '';
+    h.manager.removeQueued(h.thread.id, queuedId);
+
+    const result = await h.manager.startTurn(h.thread.id, { text: 'real Feishu human reply', human: true, queue: true });
+    assert.equal('queued' in result, false, `human:true without channel should preempt, got ${JSON.stringify(result)}`);
+    await waitFor(() => h.session()!.prompts.length === 2);
+    await h.idle();
+    assert.equal(h.session()!.cancelCount, 1);
+    assert.match(h.session()!.prompts[1], /real Feishu human reply/);
+  } finally {
+    await h.removeAndStop();
     await h.close();
   }
 });

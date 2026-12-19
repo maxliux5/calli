@@ -160,9 +160,12 @@ export function mapAcpUpdate(update: any): EmittedEvent | null {
   }
 }
 
-/** Whether one ACP tool call is the agent's own schedule timer. */
-function isScheduleToolCall(tool?: string, title?: string): boolean {
-  return tool?.toLowerCase() === 'schedule' || /^run\s+schedule$/i.test(title?.trim() ?? '');
+/** Whether one unfinished ACP tool call is the agent's own schedule timer. */
+function isScheduleToolCall(tool?: string, title?: string, kind?: string): boolean {
+  // An explicit raw tool name wins: a shell command titled "Run schedule" is still a command.
+  if (tool) return tool.toLowerCase() === 'schedule';
+  // Older bridges omit the name. Only the generic tool kind may be recognized by its title.
+  return (!kind || kind === 'other') && /^run\s+schedule$/i.test(title?.trim() ?? '');
 }
 
 /** Effort levels in the agent's effort config option. "default" and "" mean no override. */
@@ -299,7 +302,9 @@ export class AcpSession implements AgentSession {
   onEphemeralClose?: () => Promise<void>;
   private hooks: TurnHooks | null = null;
   /** Unfinished tool calls of the prompted turn, used to recognize a turn parked on schedule timers. */
-  private readonly activeTools = new Map<string, { tool?: string; title?: string }>();
+  private readonly activeTools = new Map<string, { tool?: string; title?: string; kind?: string }>();
+  /** Terminal tool ids ignore late status-less updates that would otherwise resurrect them. */
+  private readonly finishedTools = new Set<string>();
   /** Approval/elicitation requests waiting for a person in the prompted turn. */
   private pendingRequests = 0;
   private sessionHooks?: SessionHooks;
@@ -422,14 +427,22 @@ export class AcpSession implements AgentSession {
     if (this.hooks && typeof value?.toolCallId === 'string'
       && (value.sessionUpdate === 'tool_call' || value.sessionUpdate === 'tool_call_update')) {
       const id = value.toolCallId;
-      if (value.status === 'completed' || value.status === 'failed') {
-        this.activeTools.delete(id);
-      } else {
-        const previous = this.activeTools.get(id);
-        this.activeTools.set(id, {
-          tool: typeof value.name === 'string' && value.name ? value.name : previous?.tool,
-          title: typeof value.title === 'string' && value.title ? value.title : previous?.title,
-        });
+      const status = value.status;
+      const terminal = status === 'completed' || status === 'failed' || status === 'cancelled';
+      if (!this.finishedTools.has(id)) {
+        const untrackedQuietUpdate = value.sessionUpdate === 'tool_call_update' && !this.activeTools.has(id)
+          && status !== 'pending' && status !== 'in_progress';
+        if (terminal) {
+          this.activeTools.delete(id);
+          this.finishedTools.add(id);
+        } else if (!untrackedQuietUpdate) {
+          const previous = this.activeTools.get(id);
+          this.activeTools.set(id, {
+            tool: typeof value.name === 'string' && value.name ? value.name : previous?.tool,
+            title: typeof value.title === 'string' && value.title ? value.title : previous?.title,
+            kind: typeof value.kind === 'string' && value.kind ? value.kind : previous?.kind,
+          });
+        }
       }
     }
     const modeUpdate = update as any;
@@ -490,6 +503,7 @@ export class AcpSession implements AgentSession {
 
   /** Called by the peer for session/request_permission. */
   async onPermission(params: any): Promise<unknown> {
+    const promptedHooks = this.hooks;
     if (this.syncThinking) await this.updateQueue;
     const hooks = this.turnHooks;
     if (!hooks) return { outcome: { outcome: 'cancelled' } };
@@ -535,13 +549,14 @@ export class AcpSession implements AgentSession {
         this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
         this.backgroundPhase = 'work';
         this.scheduleBackgroundIdle();
-      } else {
+      } else if (this.hooks === promptedHooks) {
         this.pendingRequests = Math.max(0, this.pendingRequests - 1);
       }
     }
   }
 
   async onElicitation(params: any): Promise<unknown> {
+    const promptedHooks = this.hooks;
     const questions = params.mode === 'form' ? formQuestions(params.requestedSchema, params.message) : null;
     const hooks = this.turnHooks;
     if (!questions?.length || !hooks?.requestInput) return { action: 'cancel' };
@@ -573,7 +588,7 @@ export class AcpSession implements AgentSession {
         this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
         this.backgroundPhase = 'work';
         this.scheduleBackgroundIdle();
-      } else {
+      } else if (this.hooks === promptedHooks) {
         this.pendingRequests = Math.max(0, this.pendingRequests - 1);
       }
     }
@@ -693,6 +708,7 @@ export class AcpSession implements AgentSession {
     // The hub holds prompts until the agent's own work ends; if one gets through, it owns what follows.
     this.finishBackground('end_turn');
     this.activeTools.clear();
+    this.finishedTools.clear();
     this.pendingRequests = 0;
     this.hooks = hooks;
     this.activeLive = live ?? null;
@@ -727,13 +743,14 @@ export class AcpSession implements AgentSession {
       }
       this.hooks = null;
       this.activeTools.clear();
+      this.finishedTools.clear();
       this.pendingRequests = 0;
     }
   }
 
   isWaitingOnlyOnSchedule(): boolean {
     if (!this.hooks || this.activeTools.size === 0 || this.pendingRequests > 0) return false;
-    return [...this.activeTools.values()].every(tool => isScheduleToolCall(tool.tool, tool.title));
+    return [...this.activeTools.values()].every(tool => isScheduleToolCall(tool.tool, tool.title, tool.kind));
   }
 
   async cancel(): Promise<void> {

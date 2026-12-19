@@ -1513,6 +1513,9 @@ test('defaultDelegate persists through the settings API and is injected only int
     const root = await send(main.id, '修复一个非极简问题');
     assert.match(root.prompt, /<calli-dispatch-default>[\s\S]*calli related spawn[\s\S]*<\/calli-dispatch-default>/);
     assert.doesNotMatch(root.prompt, /<calli-dispatch>/);
+    const defaultBlock = root.prompt.match(/<calli-dispatch-default>[\s\S]*?<\/calli-dispatch-default>/)![0];
+    assert.match(defaultBlock, /派完即结束本轮，由 Calli 后台 `watch` 自动唤醒/);
+    assert.match(defaultBlock, /不要调用自身的 `schedule`\/定时器或 `sleep` 挂起当前轮轮询子分支/);
     assert.equal(askedText(root.prompt), '修复一个非极简问题');
     assert.equal(root.display, '修复一个非极简问题');
     assert.doesNotMatch(root.display, /<calli-dispatch-default>/);
