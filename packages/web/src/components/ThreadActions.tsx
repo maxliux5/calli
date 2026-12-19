@@ -10,11 +10,13 @@ import { ChatQuotaMenu } from './ChatQuotaMenu';
 import { IconDesktop, IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconRefresh, IconShield, IconSparkle, IconTarget, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
 import { formatList, t } from '../i18n';
 import { boardStage, snoozed, threadAttention, type BoardStage } from '../sidebar';
-import { canRequestRelatedDrift, canRequestRelatedReview } from '../supervision';
+import { canRequestRelatedDrift, canRequestRelatedReview, effectiveSupervisorId } from '../supervision';
 
 interface Deps {
   api: Api | null;
   agents: AgentInfo[];
+  /** All loaded threads, used to resolve the real supervisor for review/drift requests. */
+  threads?: Thread[];
   sections: Section[];
   /** The plan page's list, for the "link to plan" submenu. */
   todos: Todo[];
@@ -90,7 +92,7 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
  * open thread's own menu serves the conversation being read.
  */
 export function useThreadActions(deps: Deps) {
-  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenDesktop, onNewBeside, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, routerThreadId } = deps;
+  const { api, agents, threads = [], sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenDesktop, onNewBeside, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, routerThreadId } = deps;
   const machineId = useReferenceMachine(api?.demo ? null : api);
   const warmReferenceMachine = () => { if (api && !api.demo) void referenceMachine(api).catch(() => {}); };
   const copyReference = async (thread: Thread) => {
@@ -146,10 +148,11 @@ export function useThreadActions(deps: Deps) {
   };
 
   const requestReview = async (thread: Thread) => {
-    if (!api || api.demo || !thread.forkGroup || !canRequestRelatedReview(thread)) return;
+    const ownerId = effectiveSupervisorId(thread, threads) ?? thread.forkGroup;
+    if (!api || api.demo || !ownerId || !canRequestRelatedReview(thread)) return;
     onBusy({ threadId: thread.id, message: t('actions.reviewStarting') });
     try {
-      const result = await api.reviewRelatedThread(thread.forkGroup, thread.id);
+      const result = await api.reviewRelatedThread(ownerId, thread.id);
       onThreadChange(result.target);
       onThreadChange(result.reviewer);
     } catch (e) {
@@ -178,10 +181,11 @@ export function useThreadActions(deps: Deps) {
   };
 
   const requestDrift = async (thread: Thread) => {
-    if (!api || api.demo || !thread.forkGroup || !canRequestRelatedDrift(thread)) return;
+    const ownerId = effectiveSupervisorId(thread, threads) ?? thread.forkGroup;
+    if (!api || api.demo || !ownerId || !canRequestRelatedDrift(thread)) return;
     onBusy({ threadId: thread.id, message: t('actions.driftStarting') });
     try {
-      const result = await api.driftRelatedThread(thread.forkGroup, thread.id);
+      const result = await api.driftRelatedThread(ownerId, thread.id);
       onThreadChange(result.target);
       onThreadChange(result.checker);
     } catch (e) {

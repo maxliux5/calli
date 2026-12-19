@@ -1905,9 +1905,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     api, routerThreadId,
     autotitle: Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled),
     board: Boolean(boardExt?.source === 'builtin' && boardExt.installed && boardExt.enabled),
-    agents,
-    sections,
-    todos,
+    agents, threads,
+    sections, todos,
     onTodosChange: reloadTodos,
     onThreadOpen: openThread,
     onOpenHandoff: (target) => {

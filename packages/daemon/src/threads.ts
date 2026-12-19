@@ -1208,7 +1208,22 @@ export class ThreadManager {
       ? (opts.forkKind ?? (lightweight ? 'handoff' : 'fork'))
       : (opts.forkKind ?? null);
     const supervised = Boolean(opts.supervised === true && forkGroup);
-    const supervisedBy = supervised ? (opts.supervisedBy ?? thread.id) : null;
+    let supervisedBy: string | null = null;
+    if (supervised) {
+      if (opts.supervisedBy) {
+        supervisedBy = opts.supervisedBy;
+      } else {
+        const candidate = { ...thread, id: copyId, forkGroup } as ThreadRecord;
+        if (this.topicSupervision.isEligibleSupervisor(candidate, thread.id)) {
+          supervisedBy = thread.id;
+        } else {
+          // A pure worker or archived source cannot own its continuation. Keep the real owner
+          // (root/handoff) instead of letting the superseded worker capture the new branch.
+          supervisedBy = this.topicSupervision.effectiveSupervisorId(thread)
+            ?? this.topicSupervision.defaultSupervisorId(candidate);
+        }
+      }
+    }
     const explicitMessage = typeof opts.firstMessage === 'string' ? opts.firstMessage.trim() : '';
     const hasExplicitInput = Boolean(explicitMessage || explicitImages.length);
     const continueFromSource = opts.continueFromSource === true;
@@ -2898,17 +2913,23 @@ export class ThreadManager {
         throw new HttpError(400, 'forkGroup must be a thread id or null');
       }
     }
-    if (updates.supervised !== undefined) {
-      if (typeof updates.supervised !== 'boolean') throw new HttpError(400, 'supervised must be true or false');
+    const groupChanged = updates.forkGroup !== undefined && patch.forkGroup !== thread.forkGroup;
+    if (updates.supervised !== undefined || (groupChanged && thread.supervised === true)) {
+      if (updates.supervised !== undefined && typeof updates.supervised !== 'boolean') {
+        throw new HttpError(400, 'supervised must be true or false');
+      }
       const effectiveGroup = patch.forkGroup !== undefined ? patch.forkGroup : thread.forkGroup;
-      if (updates.supervised && (!effectiveGroup || effectiveGroup === id)) {
+      const nextSupervised = updates.supervised !== undefined
+        ? updates.supervised
+        : Boolean(patch.supervised ?? thread.supervised);
+      if (updates.supervised === true && (!effectiveGroup || effectiveGroup === id)) {
         throw new HttpError(400, 'only a child branch inside a topic can be marked supervised');
       }
-      if (updates.supervised && thread.supervised !== true && this.topicSupervision.isActiveSupervisor(id)) {
+      if (updates.supervised === true && thread.supervised !== true && this.topicSupervision.isActiveSupervisor(id)) {
         throw new HttpError(409, '该分支正在独立督办自己的子任务，不能将其作为子分支干预或纳入督办');
       }
-      patch.supervised = updates.supervised;
-      if (!updates.supervised) {
+      patch.supervised = nextSupervised;
+      if (!nextSupervised) {
         patch.supervisedBy = null;
         this.topicSupervision.clearThreadFallbackTimers(id);
       } else {
@@ -4562,6 +4583,9 @@ export class ThreadManager {
     const inTeam = isTeamMember || isTeamLead;
     const sourceThread = this.store.getThread(id);
     const carrySupervised = Boolean(!inTeam && sourceThread?.supervised && sourceThread.forkGroup);
+    const carryOwner = carrySupervised && sourceThread
+      ? this.topicSupervision.effectiveSupervisorId(sourceThread)
+      : null;
     const fork = await this.forkThread(id, {
       grouped: !inTeam,
       lightweight: true,
@@ -4571,6 +4595,7 @@ export class ThreadManager {
       forkKind: 'handoff',
       forkTag: inTeam ? null : '自动续跑',
       ...(carrySupervised ? { supervised: true } : {}),
+      ...(carryOwner ? { supervisedBy: carryOwner } : {}),
       claimCollaboration: inTeam,
       ...(failedTurnId ? { failedTurnId } : {}),
       awaitStart: true,

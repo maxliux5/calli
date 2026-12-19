@@ -493,48 +493,62 @@ export class TopicSupervision {
     if (this.push === push) this.push = null;
   }
 
+  private lookupThread(ownerId: string, byId?: Map<string, ThreadRecord>): ThreadRecord | null {
+    return byId ? (byId.get(ownerId) ?? null) : this.store.getThread(ownerId);
+  }
+
   /** True when `ownerId` is an active, non-worker conversation in `thread`'s topic family. */
-  isEligibleSupervisor(thread: ThreadRecord, ownerId: string | null | undefined): boolean {
+  isEligibleSupervisor(
+    thread: ThreadRecord,
+    ownerId: string | null | undefined,
+    byId?: Map<string, ThreadRecord>,
+  ): boolean {
     if (!ownerId || ownerId === thread.id || !isTopicChild(thread)) return false;
     const groupId = thread.forkGroup!;
-    const owner = this.store.getThread(ownerId);
+    const owner = this.lookupThread(ownerId, byId);
     return Boolean(owner
       && !owner.archivedAt
       && !isPureWorkerBranch(owner)
       && (owner.forkGroup || owner.id) === groupId);
   }
 
+  private rootSupervisorId(thread: ThreadRecord, byId?: Map<string, ThreadRecord>): string | null {
+    const groupId = thread.forkGroup;
+    if (!groupId || !this.isEligibleSupervisor(thread, groupId, byId)) return null;
+    return groupId;
+  }
+
   /**
    * Default owner for a newly adopted or legacy unspecified branch: the direct fork source when it
    * can supervise, otherwise the topic root. This never consults the watch map.
    */
-  defaultSupervisorId(thread: ThreadRecord): string | null {
+  defaultSupervisorId(thread: ThreadRecord, byId?: Map<string, ThreadRecord>): string | null {
     if (!isTopicChild(thread)) return null;
-    const groupId = thread.forkGroup!;
-    if (this.isEligibleSupervisor(thread, thread.forkedFrom)) return thread.forkedFrom!;
-    const root = this.store.getThread(groupId);
-    if (!root || root.archivedAt || isPureWorkerBranch(root)) return null;
-    if ((root.forkGroup || root.id) !== groupId) return null;
-    return root.id;
+    if (this.isEligibleSupervisor(thread, thread.forkedFrom, byId)) return thread.forkedFrom!;
+    return this.rootSupervisorId(thread, byId);
   }
 
   /**
-   * The single source of truth for who owns a supervised branch. Explicit `supervisedBy` wins;
-   * legacy rows with NULL fall back to `forkedFrom`, then the topic root. An invalid explicit owner
-   * does not silently transfer ownership to a parallel conversation.
+   * The single source of truth for who owns a supervised branch. Explicit `supervisedBy` wins while
+   * that owner is active and eligible. An archived/deleted handoff owner falls back to the topic
+   * root only (never a parallel handoff); an active but cross-topic/pure-worker owner invalidates
+   * the link. Legacy rows with NULL fall back to `forkedFrom`, then the topic root.
    */
-  effectiveSupervisorId(thread: ThreadRecord | null | undefined): string | null {
+  effectiveSupervisorId(thread: ThreadRecord | null | undefined, byId?: Map<string, ThreadRecord>): string | null {
     if (!thread || !thread.supervised || !isTopicChild(thread)) return null;
     if (thread.supervisedBy) {
-      return this.isEligibleSupervisor(thread, thread.supervisedBy) ? thread.supervisedBy : null;
+      const owner = this.lookupThread(thread.supervisedBy, byId);
+      if (!owner || owner.archivedAt) return this.rootSupervisorId(thread, byId);
+      return this.isEligibleSupervisor(thread, thread.supervisedBy, byId) ? thread.supervisedBy : null;
     }
-    return this.defaultSupervisorId(thread);
+    return this.defaultSupervisorId(thread, byId);
   }
 
   /** Returns the conversation that actually owns this supervised worker, or null. */
-  supervisorOf(threadId: string): ThreadRecord | null {
-    const ownerId = this.effectiveSupervisorId(this.store.getThread(threadId));
-    return ownerId ? this.store.getThread(ownerId) : null;
+  supervisorOf(threadId: string, byId?: Map<string, ThreadRecord>): ThreadRecord | null {
+    const thread = this.store.getThread(threadId);
+    const ownerId = this.effectiveSupervisorId(thread, byId);
+    return ownerId ? this.lookupThread(ownerId, byId) : null;
   }
 
   /** IDs of conversations that currently run a watch or own unfinished supervised children. */
@@ -543,9 +557,28 @@ export class TopicSupervision {
     for (const watch of Object.values(this.watches())) {
       if (!watch.exhausted) ids.add(watch.ownerId);
     }
-    for (const child of this.store.listThreads()) {
+    // One global snapshot backs every lookup below. Archived owners are intentionally absent:
+    // effectiveSupervisorId treats them as gone and falls back to the topic root.
+    const children = this.store.listThreads();
+    const byId = new Map(children.map((thread) => [thread.id, thread]));
+    const journalCheckers = new Set<string>();
+    for (const review of this.reviewJournal.list()) {
+      for (const reviewerId of review.reviewerThreadIds) journalCheckers.add(reviewerId);
+    }
+    for (const drift of this.driftJournal.list()) {
+      for (const checkerId of drift.checkerThreadIds) journalCheckers.add(checkerId);
+    }
+    for (const child of children) {
       if (child.doneAt || !child.supervised) continue;
-      const ownerId = this.effectiveSupervisorId(child);
+      if (child.status !== 'running') {
+        // Journals identify both reviewers and drift checkers without touching per-thread rows.
+        // Drift-style tags are sufficient on their own; a plain "盲审" tag still needs its journal
+        // because ordinary workers may be spawned with that display label.
+        const checker = journalCheckers.has(child.id)
+          || Boolean(child.forkTag && DRIFT_CHECKER_TAG_RE.test(child.forkTag));
+        if (checker) continue;
+      }
+      const ownerId = this.effectiveSupervisorId(child, byId);
       if (ownerId) ids.add(ownerId);
     }
     return ids;
@@ -565,13 +598,17 @@ export class TopicSupervision {
     ownerThread: ThreadRecord | null | undefined,
     target: ThreadRecord,
     activeSupervisors?: Set<string>,
+    byId?: Map<string, ThreadRecord>,
+    currentOwnerId?: string | null,
   ): string | null {
     if ((activeSupervisors ?? this.activeSupervisorIds()).has(target.id)) {
       return '该分支正在独立督办自己的子任务，不能将其作为子分支干预或纳入督办';
     }
     if (target.supervised) {
-      const currentOwnerId = this.effectiveSupervisorId(target);
-      if (currentOwnerId ? currentOwnerId !== owner : isTopicChild(ownerThread)) {
+      const resolvedOwnerId = currentOwnerId === undefined
+        ? this.effectiveSupervisorId(target, byId)
+        : currentOwnerId;
+      if (resolvedOwnerId ? resolvedOwnerId !== owner : isTopicChild(ownerThread)) {
         return '该子分支当前由其他会话督办，不能跨分支抢单、推进或验收';
       }
       return null;
@@ -1074,13 +1111,27 @@ export class TopicSupervision {
     const localIds = listing.threads.filter((item) => !item.remote && !item.archived).map((item) => item.id);
     const recordsById = localIds.length ? this.store.getThreadsByIds(localIds) : new Map<string, ThreadRecord>();
     const latestById = localIds.length ? this.store.latestLifecycles(localIds) : new Map<string, LatestLifecycle>();
+    // Resolve every owner/parent/root from one cache. Candidate ids outside the active family
+    // (archived owners, cross-topic bad data) are loaded in a single bulk query, never per row.
+    const resolutionById = new Map(recordsById);
+    if (ownerRecord) resolutionById.set(owner, ownerRecord);
+    const missingOwnerIds = new Set<string>();
+    for (const record of recordsById.values()) {
+      for (const candidateId of [record.supervisedBy, record.forkedFrom, record.forkGroup]) {
+        if (candidateId && !resolutionById.has(candidateId)) missingOwnerIds.add(candidateId);
+      }
+    }
+    if (missingOwnerIds.size) {
+      for (const [id, record] of this.store.getThreadsByIds([...missingOwnerIds])) resolutionById.set(id, record);
+    }
     const activeSupervisors = this.activeSupervisorIds();
     const threads: EnrichedRelatedThreadItem[] = listing.threads.map((item) => {
       const local = !item.remote && !item.archived;
       const record = local ? (recordsById.get(item.id) ?? null) : null;
       const supervised = Boolean(record?.supervised);
+      const effectiveOwner = record ? this.effectiveSupervisorId(record, resolutionById) : null;
       const ownershipBlock = record
-        ? this.supervisionBlockReason(owner, ownerRecord, record, activeSupervisors)
+        ? this.supervisionBlockReason(owner, ownerRecord, record, activeSupervisors, resolutionById, effectiveOwner)
         : null;
       // Single-level supervision: topic roots and manual handoff/fork sessions can supervise child branches; pure workers stay read-only.
       const canSupervise = Boolean(
@@ -1110,7 +1161,7 @@ export class TopicSupervision {
       return {
         ...item,
         supervised,
-        supervisedBy: record ? this.effectiveSupervisorId(record) : null,
+        supervisedBy: effectiveOwner,
         doneWhen: criteria[item.id] ?? null,
         canSupervise,
         waiting,
@@ -1715,8 +1766,7 @@ export class TopicSupervision {
     };
     const plan = planAutoReviewStart(settings, state, fact);
     if (plan.action === 'exhaust' && state) {
-      const owner = this.supervisorOf(targetId)
-        ?? (target.forkGroup ? this.store.getThread(target.forkGroup) : null);
+      const owner = this.supervisorOf(targetId);
       if (owner) await this.exhaustAutoReviewRounds(owner.id, state, settings.maxRounds);
       return { started: false, reason: 'max_rounds', round: plan.round };
     }
@@ -1731,8 +1781,7 @@ export class TopicSupervision {
     if (this.autoReviewStarting.has(targetId) || state?.status === 'reviewing') {
       return { started: false, reason: 'reviewing' };
     }
-    const owner = this.supervisorOf(targetId)
-      ?? (target.forkGroup ? this.store.getThread(target.forkGroup) : null);
+    const owner = this.supervisorOf(targetId);
     if (!owner || owner.archivedAt || isPureWorkerBranch(owner)) {
       this.convergeReworkingSkip(targetId, 'no_supervisor');
       return { started: false, reason: 'no_supervisor' };
@@ -2549,7 +2598,7 @@ export class TopicSupervision {
     const targetId = String(input.target ?? '').trim();
     const { target } = this.assertCanSupervise(owner, targetId);
     const note = typeof input.note === 'string' && input.note.trim() ? clip(input.note.trim(), 300) : null;
-    await this.manager.updateThread(targetId, { done: true, supervised: true, unread: false });
+    await this.manager.updateThread(targetId, { done: true, supervised: true, supervisedBy: owner, unread: false });
     this.clearThreadFallbackTimers(targetId);
     this.pendingChildNotices.delete(targetId);
     this.autoTerminalAnnounced.delete(targetId);
@@ -3383,7 +3432,12 @@ export class TopicSupervision {
     if (!thread || thread.archivedAt) return;
     const review = this.reviewJournal.findByReviewer(threadId);
     const drift = this.driftJournal.findByChecker(threadId);
-    const ownerId = review?.ownerId ?? drift?.ownerId ?? thread.forkedFrom ?? thread.forkGroup ?? threadId;
+    const ownerId = review?.ownerId
+      ?? drift?.ownerId
+      ?? this.effectiveSupervisorId(thread)
+      ?? thread.forkedFrom
+      ?? thread.forkGroup
+      ?? threadId;
     const ownerTitle = this.store.getThread(ownerId)?.title ?? '只读检查';
     const eventApprovalId = event?.type === 'approval.request'
       ? String(event.data.approvalId ?? '')

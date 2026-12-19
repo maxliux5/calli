@@ -1620,6 +1620,7 @@ export class Store {
   /** Re-parents grouped forks when a collaboration lead auto-forks to a new lead thread. */
   reparentForkGroup(fromId: string, toId: string): void {
     this.db.prepare('UPDATE threads SET fork_group = ? WHERE fork_group = ? AND id != ?').run(toId, fromId, toId);
+    this.db.prepare('UPDATE threads SET supervised_by = ? WHERE supervised_by = ? AND id != ?').run(toId, fromId, toId);
   }
 
   getThread(id: string): ThreadRecord | null {

@@ -1581,6 +1581,18 @@ test('legacy supervised rows fall back forkedFrom then forkGroup, and PATCH adop
     assert.equal(sup.effectiveSupervisorId(h.store.getThread(legacyFromRoot.id)), root.id);
     assert.equal(sup.supervisorOf(legacyFromRoot.id)?.id, root.id);
 
+    const otherRoot = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '另一个话题根' });
+    const crossTopicOwner = await h.manager.createThread({
+      agent: 'fake', cwd: h.dir, title: '显式 owner 跨话题',
+      forkGroup: root.id, forkKind: 'fork', supervised: true, supervisedBy: otherRoot.id,
+    });
+    assert.equal(sup.effectiveSupervisorId(h.store.getThread(crossTopicOwner.id)), null);
+    const pureWorkerOwner = await h.manager.createThread({
+      agent: 'fake', cwd: h.dir, title: '显式 owner 是纯 worker',
+      forkGroup: root.id, forkKind: 'fork', supervised: true, supervisedBy: legacyFromParent.id,
+    });
+    assert.equal(sup.effectiveSupervisorId(h.store.getThread(pureWorkerOwner.id)), null);
+
     const claimedByParent = await h.manager.createThread({
       agent: 'fake', cwd: h.dir, title: '待纳入：forkedFrom handoff',
       forkedFrom: handoff.id, forkGroup: root.id, forkKind: 'fork',
@@ -1635,6 +1647,171 @@ test('an old threads table gains supervised_by losslessly on open', async () => 
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('archived handoff owner falls back to the topic root for events, watches, summaries and mute routing', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const root = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '话题根' });
+    const makeHandoff = (title: string) => h.manager.createThread({
+      agent: 'fake', cwd: h.dir, title, forkedFrom: root.id, forkGroup: root.id, forkKind: 'handoff',
+    });
+    const handoffA = await makeHandoff('即将归档的 A');
+    const handoffB = await makeHandoff('平行 B');
+    const workerA = await h.manager.forkThread(handoffA.id, {
+      grouped: true, lightweight: true, forkKind: 'fork', supervised: true,
+    });
+    const sup = h.manager.topicSupervision;
+
+    await h.manager.updateThread(handoffA.id, { archived: true });
+    assert.equal(sup.effectiveSupervisorId(h.store.getThread(workerA.id)), root.id);
+    assert.equal(sup.supervisorOf(workerA.id)?.id, root.id);
+    assert.equal(sup.isMutedChild(workerA.id), true, 'root fallback keeps the child muted');
+    await assert.rejects(
+      () => sup.say(handoffB.id, { target: workerA.id, text: '不许趁机抢单' }),
+      /其他会话督办/,
+      'archived A must not transfer ownership to parallel B',
+    );
+
+    const rootRow = sup.related(root.id).threads.find((item) => item.id === workerA.id)!;
+    assert.equal(rootRow.canSupervise, true);
+    assert.equal(rootRow.supervisedBy, root.id);
+
+    sup.watch(root.id, { mode: 'on' });
+    const status = sup.watch(root.id, { mode: 'status' });
+    assert.equal(status.counts.total, 1, 'root summary counts the fallen handoff worker');
+
+    h.manager.notice(workerA.id, '归档后仍由根督办');
+    assert.equal(await sup.checkWatch(root.id, 'event'), true, 'root checkWatch handles the worker');
+  } finally {
+    await h.close();
+  }
+});
+
+test('auto-fork and direct forks from pure workers preserve the real supervisor instead of the old worker', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: '续跑完成' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const root = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '话题根' });
+    const handoffA = await h.manager.createThread({
+      agent: 'fake', cwd: h.dir, title: 'handoff A',
+      forkedFrom: root.id, forkGroup: root.id, forkKind: 'handoff',
+    });
+    const rootWorker = await h.manager.forkThread(root.id, {
+      grouped: true, lightweight: true, forkKind: 'fork', supervised: true,
+    });
+    const rootNext = await h.manager.executeAutoFork(rootWorker.id, { agent: 'fake' });
+    assert.equal(rootNext.supervisedBy, root.id);
+    assert.equal(h.store.getThread(rootWorker.id)?.supervised, false);
+    assert.equal(h.manager.topicSupervision.isActiveSupervisor(rootWorker.id), false);
+
+    const aWorker = await h.manager.forkThread(handoffA.id, {
+      grouped: true, lightweight: true, forkKind: 'fork', supervised: true,
+    });
+    const aNext = await h.manager.executeAutoFork(aWorker.id, { agent: 'fake' });
+    assert.equal(aNext.supervisedBy, handoffA.id);
+    assert.equal(h.store.getThread(aWorker.id)?.supervised, false);
+    assert.equal(h.manager.topicSupervision.isActiveSupervisor(aWorker.id), false);
+
+    const directSource = await h.manager.forkThread(handoffA.id, {
+      grouped: true, lightweight: true, forkKind: 'fork', supervised: true,
+    });
+    const directChild = await h.manager.forkThread(directSource.id, {
+      grouped: true, lightweight: true, forkKind: 'fork', supervised: true,
+    });
+    assert.equal(directChild.supervisedBy, handoffA.id, 'direct worker fork must not capture its source worker id');
+    assert.equal(h.manager.topicSupervision.isActiveSupervisor(directSource.id), false);
+  } finally {
+    await h.close();
+  }
+});
+
+test('an idle finished read-only reviewer does not permanently lock its owner as an active supervisor', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: '未发现阻断问题' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const root = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '话题根' });
+    const handoffA = await h.manager.createThread({
+      agent: 'fake', cwd: h.dir, title: 'handoff A',
+      forkedFrom: root.id, forkGroup: root.id, forkKind: 'handoff',
+    });
+    const target = await h.manager.forkThread(handoffA.id, {
+      grouped: true, lightweight: true, forkKind: 'fork', firstMessage: '实现任务',
+    });
+    await waitFor(() => h.store.listEventsOfType(target.id, 'turn.done').length > 0);
+    await waitFor(() => h.manager.getThread(target.id)?.status !== 'running' && !h.manager.activeTurnId(target.id));
+    const sup = h.manager.topicSupervision;
+    await sup.accept(handoffA.id, { target: target.id });
+
+    const review = await sup.startReview(handoffA.id, { target: target.id, agent: 'fake' });
+    const reviewerId = String(review.reviewerThreadId);
+    await waitFor(() => h.manager.getThread(reviewerId)?.status !== 'running', 8000);
+    sup.disableWatch(handoffA.id, false);
+
+    assert.equal(h.store.getThread(reviewerId)?.status, 'idle');
+    assert.equal(sup.isActiveSupervisor(handoffA.id), false);
+  } finally {
+    await h.close();
+  }
+});
+
+test('accept records the acting owner and cross-topic forkGroup moves recompute supervisedBy', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  try {
+    const rootA = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '话题 A' });
+    const rootB = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '话题 B' });
+    const handoffA = await h.manager.createThread({
+      agent: 'fake', cwd: h.dir, title: 'A 的 handoff',
+      forkedFrom: rootA.id, forkGroup: rootA.id, forkKind: 'handoff',
+    });
+    const unclaimed = await h.manager.createThread({
+      agent: 'fake', cwd: h.dir, title: '待根验收',
+      forkedFrom: handoffA.id, forkGroup: rootA.id, forkKind: 'fork',
+    });
+    const sup = h.manager.topicSupervision;
+    await sup.accept(rootA.id, { target: unclaimed.id });
+    assert.equal(h.store.getThread(unclaimed.id)?.supervisedBy, rootA.id, 'accept must attribute the actor, not forkedFrom');
+
+    const moving = await h.manager.createThread({
+      agent: 'fake', cwd: h.dir, title: '跨话题移动',
+      forkedFrom: handoffA.id, forkGroup: rootA.id, forkKind: 'fork', supervised: true, supervisedBy: handoffA.id,
+    });
+    const moved = await h.req('PATCH', `/api/threads/${moving.id}`, { forkGroup: rootB.id });
+    assert.equal(moved.status, 200);
+    assert.equal((await moved.json()).supervisedBy, rootB.id, 'moving to topic B recomputes an ineligible old owner');
+
+    const leadChild = await h.manager.createThread({
+      agent: 'fake', cwd: h.dir, title: 'lead 续跑子分支',
+      forkGroup: rootA.id, forkKind: 'handoff', supervised: true, supervisedBy: rootA.id,
+    });
+    h.store.reparentForkGroup(rootA.id, rootB.id);
+    assert.equal(h.store.getThread(leadChild.id)?.forkGroup, rootB.id);
+    assert.equal(h.store.getThread(leadChild.id)?.supervisedBy, rootB.id);
+  } finally {
+    await h.close();
   }
 });
 

@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { Api, Thread } from '../src/api';
 import {
   combineSupervisionCounts,
+  effectiveSupervisorId,
   groupSupervisionItems,
   isDuplicateErrorEcho,
   patrolTurnMeta,
@@ -240,6 +241,36 @@ test('topicFamilyBuckets isolates parallel handoff workers by supervisedBy and f
   assert.deepEqual(root.done.map((t) => t.id), ['legacy-root']);
   assert.deepEqual(root.working.map((t) => t.id), ['worker-gone']);
   assert.equal(root.total, 2, 'root does not absorb active handoff workers; archived owner falls back to root');
+});
+
+test('effectiveSupervisorId covers explicit, archived-owner fallback, legacy forkedFrom and root', () => {
+  const main = makeThread('main');
+  const handoffA = makeThread('handoff-a', { forkGroup: 'main', forkedFrom: 'main', forkKind: 'handoff' });
+  const handoffB = makeThread('handoff-b', { forkGroup: 'main', forkedFrom: 'main', forkKind: 'handoff' });
+  const archivedA = makeThread('archived-a', { forkGroup: 'main', archivedAt: '2026-12-04T12:00:00.000Z' });
+  const explicit = makeThread('explicit', {
+    forkGroup: 'main', supervised: true, supervisedBy: 'handoff-a', forkedFrom: 'main',
+  });
+  const archivedOwner = makeThread('archived-owner-child', {
+    forkGroup: 'main', supervised: true, supervisedBy: 'archived-a',
+  });
+  const missingOwner = makeThread('missing-owner-child', {
+    forkGroup: 'main', supervised: true, supervisedBy: 'deleted-handoff',
+  });
+  const legacyFromA = makeThread('legacy-parent', {
+    forkGroup: 'main', supervised: true, supervisedBy: null, forkedFrom: 'handoff-a',
+  });
+  const legacyRoot = makeThread('legacy-root', {
+    forkGroup: 'main', supervised: true, supervisedBy: null, forkedFrom: null,
+  });
+  const all = [main, handoffA, handoffB, archivedA, explicit, archivedOwner, missingOwner, legacyFromA, legacyRoot];
+
+  assert.equal(effectiveSupervisorId(explicit, all), 'handoff-a');
+  assert.equal(effectiveSupervisorId(archivedOwner, all), 'main', 'archived handoff falls back to root');
+  assert.equal(effectiveSupervisorId(missingOwner, all), 'main', 'deleted handoff falls back to root');
+  assert.equal(effectiveSupervisorId(legacyFromA, all), 'handoff-a');
+  assert.equal(effectiveSupervisorId(legacyRoot, all), 'main');
+  assert.equal(effectiveSupervisorId(handoffB, all), null, 'unsupervised handoff has no resolved owner');
 });
 
 test('patrolTurnMeta classifies non-silent supervision wake turns and ignores silent or human turns', () => {

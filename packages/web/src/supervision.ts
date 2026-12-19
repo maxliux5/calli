@@ -556,6 +556,46 @@ export function canRequestRelatedDrift(thread: RelatedCheckableThread | null | u
   return canRequestRelatedCheck(thread);
 }
 
+type OwnershipThread = Pick<Thread, 'id' | 'forkGroup' | 'forkedFrom' | 'supervised' | 'supervisedBy' | 'forkKind' | 'archivedAt'>;
+
+function sameTopicOwner(owner: OwnershipThread, groupId: string): boolean {
+  return owner.forkGroup === groupId || (!owner.forkGroup && owner.id === groupId);
+}
+
+function eligibleTopicOwner(owner: OwnershipThread | undefined, groupId: string): owner is OwnershipThread {
+  return Boolean(
+    owner
+    && !owner.archivedAt
+    && sameTopicOwner(owner, groupId)
+    && !(owner.forkGroup && owner.forkGroup !== owner.id && (owner.supervised || owner.forkKind === 'ask')),
+  );
+}
+
+function effectiveSupervisorIdWithMap(thread: OwnershipThread, byId: Map<string, Thread>): string | null {
+  if (!thread.supervised || !thread.forkGroup || thread.forkGroup === thread.id) return null;
+  const groupId = thread.forkGroup;
+  const rootId = groupId;
+  if (thread.supervisedBy) {
+    const owner = byId.get(thread.supervisedBy);
+    if (!owner || owner.archivedAt) {
+      return eligibleTopicOwner(byId.get(rootId), groupId) ? rootId : null;
+    }
+    return eligibleTopicOwner(owner, groupId) ? thread.supervisedBy : null;
+  }
+  if (eligibleTopicOwner(thread.forkedFrom ? byId.get(thread.forkedFrom) : undefined, groupId)) {
+    return thread.forkedFrom!;
+  }
+  return eligibleTopicOwner(byId.get(rootId), groupId) ? rootId : null;
+}
+
+/**
+ * Resolves the conversation that owns a supervised branch using the same rules as the daemon:
+ * explicit owner, root fallback for an archived/deleted owner, then legacy forkedFrom/root.
+ */
+export function effectiveSupervisorId(thread: OwnershipThread, threads: Thread[]): string | null {
+  return effectiveSupervisorIdWithMap(thread, new Map(threads.map((t) => [t.id, t])));
+}
+
 /**
  * Synchronously derives the supervising conversation's local non-archived supervised child branches
  * from the already-loaded thread list (zero extra requests, zero layout jump).
@@ -569,31 +609,12 @@ export function topicFamilyBuckets(selected: Thread | undefined, threads: Thread
     return { total: 0, needsYou: [], working: [], done: [] };
   }
   const groupId = selected.forkGroup || selected.id;
-  const selectedIsRoot = !selected.forkGroup || selected.forkGroup === selected.id;
   const byId = new Map(threads.map((t) => [t.id, t]));
-  const sameTopic = (t: Thread) => t.forkGroup === groupId || (!t.forkGroup && t.id === groupId);
-  const canBeLegacyOwner = (t: Thread | undefined): t is Thread => Boolean(
-    t
-    && !t.archivedAt
-    && sameTopic(t)
-    && !(t.forkGroup && t.forkGroup !== t.id && (t.supervised || t.forkKind === 'ask')),
-  );
-  const belongsToSelected = (t: Thread): boolean => {
-    if (t.supervisedBy) {
-      if (t.supervisedBy === selected.id) return true;
-      // An archived or deleted handoff owner leaves its branches visible on the topic root.
-      const owner = byId.get(t.supervisedBy);
-      return selectedIsRoot && (!owner || Boolean(owner.archivedAt));
-    }
-    // Legacy rows predate supervisedBy: a valid direct fork source owns the branch, otherwise
-    // the topic root does. Parallel handoffs must not inherit each other's workers.
-    const parent = t.forkedFrom ? byId.get(t.forkedFrom) : undefined;
-    if (canBeLegacyOwner(parent)) return parent.id === selected.id;
-    return selectedIsRoot;
-  };
   const related = threads.filter((t) => {
     if (t.id === selected.id || t.archivedAt) return false;
-    return t.forkGroup === groupId && t.supervised === true && belongsToSelected(t);
+    return t.forkGroup === groupId
+      && t.supervised === true
+      && effectiveSupervisorIdWithMap(t, byId) === selected.id;
   });
 
   const needsYou: Thread[] = [];
