@@ -132,42 +132,43 @@ test('silentSupervisionTurn folds completed silent background turns and keeps ac
   assert.equal(humanTurn, null);
 });
 
+const makeThread = (id: string, patch: Partial<Thread> = {}): Thread => ({
+  id,
+  agent: 'pi',
+  cwd: '/tmp/repo',
+  title: id,
+  agentSessionId: null,
+  status: 'idle',
+  pinned: false,
+  permissionMode: 'ask',
+  model: null,
+  effort: null,
+  archivedAt: null,
+  sectionId: null,
+  forkedFrom: null,
+  forkGroup: null,
+  supervised: false,
+  scratch: false,
+  projectGone: false,
+  worktree: null,
+  resumeCommand: null,
+  cwdReal: '/tmp/repo',
+  waiting: false,
+  waitingReason: null,
+  queued: [],
+  terminalActivity: false,
+  runningSince: null,
+  writing: null,
+  createdAt: '2026-12-04T10:00:00.000Z',
+  updatedAt: '2026-12-04T10:00:00.000Z',
+  preview: '',
+  unread: false,
+  doneAt: null,
+  report: null,
+  ...patch,
+} as Thread);
+
 test('topicFamilyBuckets shows only supervised child branches on the topic root and stays empty on child branches or manual forks', () => {
-  const makeThread = (id: string, patch: Partial<Thread> = {}): Thread => ({
-    id,
-    agent: 'pi',
-    cwd: '/tmp/repo',
-    title: id,
-    agentSessionId: null,
-    status: 'idle',
-    pinned: false,
-    permissionMode: 'ask',
-    model: null,
-    effort: null,
-    archivedAt: null,
-    sectionId: null,
-    forkedFrom: null,
-    forkGroup: null,
-    supervised: false,
-    scratch: false,
-    projectGone: false,
-    worktree: null,
-    resumeCommand: null,
-    cwdReal: '/tmp/repo',
-    waiting: false,
-    waitingReason: null,
-    queued: [],
-    terminalActivity: false,
-    runningSince: null,
-    writing: null,
-    createdAt: '2026-12-04T10:00:00.000Z',
-    updatedAt: '2026-12-04T10:00:00.000Z',
-    preview: '',
-    unread: false,
-    doneAt: null,
-    report: null,
-    ...patch,
-  } as Thread);
 
   const main = makeThread('main');
   const waitingBranch = makeThread('b-wait', { forkGroup: 'main', supervised: true, waiting: true, waitingReason: 'question' });
@@ -195,10 +196,50 @@ test('topicFamilyBuckets shows only supervised child branches on the topic root 
   assert.deepEqual(childBuckets.done, []);
   assert.equal(topicFamilyBuckets(manualAsk, all).total, 0);
 
-  // User-initiated manual forks/handoffs (supervised=false, forkKind!='ask') can still supervise the topic's workers.
+  // Legacy branches without supervisedBy/forkedFrom belong to the root, never to a parallel handoff.
   const handoffBuckets = topicFamilyBuckets(manualFork, all);
-  assert.equal(handoffBuckets.total, 5);
-  assert.deepEqual(handoffBuckets.needsYou.map((t) => t.id), ['b-wait', 'b-err']);
+  assert.equal(handoffBuckets.total, 0);
+});
+
+test('topicFamilyBuckets isolates parallel handoff workers by supervisedBy and falls back for legacy rows', () => {
+  const main = makeThread('main');
+  const handoffA = makeThread('handoff-a', { forkGroup: 'main', forkedFrom: 'main', forkKind: 'handoff' });
+  const handoffB = makeThread('handoff-b', { forkGroup: 'main', forkedFrom: 'main', forkKind: 'handoff' });
+  const workerA1 = makeThread('worker-a1', {
+    forkGroup: 'main', forkedFrom: 'handoff-a', supervised: true, supervisedBy: 'handoff-a',
+    waiting: true, waitingReason: 'question',
+  });
+  const workerA2 = makeThread('worker-a2', {
+    forkGroup: 'main', forkedFrom: 'handoff-a', supervised: true, supervisedBy: 'handoff-a', status: 'running',
+  });
+  const workerB1 = makeThread('worker-b1', {
+    // Takeover workers can fork from the superseded branch while ownership belongs to handoff B.
+    forkGroup: 'main', forkedFrom: 'main', supervised: true, supervisedBy: 'handoff-b', status: 'error',
+  });
+  const legacyFromA = makeThread('legacy-a', {
+    forkGroup: 'main', forkedFrom: 'handoff-a', supervised: true, supervisedBy: null,
+  });
+  const legacyRoot = makeThread('legacy-root', {
+    forkGroup: 'main', forkedFrom: null, supervised: true, supervisedBy: null, doneAt: '2026-12-04T11:00:00.000Z',
+  });
+  const archivedOwner = makeThread('archived-owner', { forkGroup: 'main', archivedAt: '2026-12-04T12:00:00.000Z' });
+  const workerGone = makeThread('worker-gone', {
+    forkGroup: 'main', supervised: true, supervisedBy: 'archived-owner',
+  });
+  const all = [main, handoffA, handoffB, workerA1, workerA2, workerB1, legacyFromA, legacyRoot, archivedOwner, workerGone];
+
+  const a = topicFamilyBuckets(handoffA, all);
+  assert.deepEqual([...a.needsYou, ...a.working].map((t) => t.id).sort(), ['legacy-a', 'worker-a1', 'worker-a2']);
+  assert.equal(a.total, 3, 'handoff A sees only its own workers, including a legacy direct fork');
+
+  const b = topicFamilyBuckets(handoffB, all);
+  assert.deepEqual(b.needsYou.map((t) => t.id), ['worker-b1']);
+  assert.equal(b.total, 1, 'explicit supervisedBy wins over forkedFrom');
+
+  const root = topicFamilyBuckets(main, all);
+  assert.deepEqual(root.done.map((t) => t.id), ['legacy-root']);
+  assert.deepEqual(root.working.map((t) => t.id), ['worker-gone']);
+  assert.equal(root.total, 2, 'root does not absorb active handoff workers; archived owner falls back to root');
 });
 
 test('patrolTurnMeta classifies non-silent supervision wake turns and ignores silent or human turns', () => {

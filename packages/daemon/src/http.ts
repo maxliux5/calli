@@ -1628,6 +1628,7 @@ export function createHttpServer(deps: HttpDeps): Server {
             forkKind: body.forkKind,
             forkTag: body.forkTag,
             supervised: body.supervised,
+            supervisedBy: body.supervisedBy,
           }),
         );
       }

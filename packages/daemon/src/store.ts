@@ -77,6 +77,8 @@ export interface ThreadRecord {
   forkTag?: string | null;
   /** True when this child branch is actively supervised by its topic root (dispatched or explicitly adopted). */
   supervised?: boolean;
+  /** The conversation that owns this supervised branch. Null for legacy rows, resolved via forkedFrom/forkGroup. */
+  supervisedBy?: string | null;
   /** Read-only legacy handover metadata kept for older DB rows before migration. */
   handover?: { sourceId: string; title?: string; agent?: string; detached?: boolean } | null;
   /** Set when the thread runs in a git worktree the hub made for it, or shares one with the thread it was forked from. */
@@ -480,6 +482,7 @@ interface ThreadRow {
   fork_kind: string | null;
   fork_tag: string | null;
   supervised: number;
+  supervised_by: string | null;
   handover: string | null;
   handback: string | null;
   worktree: string | null;
@@ -526,6 +529,7 @@ const toThread = (r: ThreadRow): ThreadRecord => ({
   forkKind: (r.fork_kind === 'fork' || r.fork_kind === 'handoff' || r.fork_kind === 'ask') ? r.fork_kind : null,
   forkTag: r.fork_tag ?? null,
   supervised: r.supervised === 1,
+  supervisedBy: r.supervised_by ?? null,
   handover: r.handover ? JSON.parse(r.handover) : null,
   worktree: r.worktree ? (JSON.parse(r.worktree) as ThreadWorktree) : null,
   unread: r.unread === 1,
@@ -778,6 +782,7 @@ export class Store {
     if (!cols.some((c) => c.name === 'fork_kind')) this.db.exec('ALTER TABLE threads ADD COLUMN fork_kind TEXT');
     if (!cols.some((c) => c.name === 'fork_tag')) this.db.exec('ALTER TABLE threads ADD COLUMN fork_tag TEXT');
     if (!cols.some((c) => c.name === 'supervised')) this.db.exec('ALTER TABLE threads ADD COLUMN supervised INTEGER NOT NULL DEFAULT 0');
+    if (!cols.some((c) => c.name === 'supervised_by')) this.db.exec('ALTER TABLE threads ADD COLUMN supervised_by TEXT');
     // Migration: the git worktree a forked thread stands in, as JSON.
     if (!cols.some((c) => c.name === 'worktree')) this.db.exec('ALTER TABLE threads ADD COLUMN worktree TEXT');
     // Migration: unread marker.
@@ -1571,6 +1576,7 @@ export class Store {
       forkKind?: ForkKind | null;
       forkTag?: string | null;
       supervised?: boolean;
+      supervisedBy?: string | null;
       worktree?: ThreadWorktree | null;
       sectionId?: string | null;
       schedule?: { id: string; name: string } | null;
@@ -1580,7 +1586,7 @@ export class Store {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        'INSERT INTO threads (id, agent, cwd, title, status, pinned, permission_mode, model, effort, forked_from, fork_group, fork_kind, fork_tag, supervised, worktree, section_id, created_at, updated_at, handover, schedule, research_trigger, work_mode, speed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO threads (id, agent, cwd, title, status, pinned, permission_mode, model, effort, forked_from, fork_group, fork_kind, fork_tag, supervised, supervised_by, worktree, section_id, created_at, updated_at, handover, schedule, research_trigger, work_mode, speed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
         t.id,
@@ -1597,6 +1603,7 @@ export class Store {
         t.forkKind ?? null,
         t.forkTag ?? null,
         t.supervised ? 1 : 0,
+        t.supervised ? (t.supervisedBy ?? null) : null,
         t.worktree ? JSON.stringify(t.worktree) : null,
         t.sectionId ?? null,
         now,
@@ -1752,6 +1759,7 @@ export class Store {
         | 'forkKind'
         | 'forkTag'
         | 'supervised'
+        | 'supervisedBy'
         | 'worktree'
       >
     >,
@@ -1763,10 +1771,16 @@ export class Store {
   ): void {
     const current = this.getThread(id);
     if (!current) return;
-    const next = { ...current, ...patch, updatedAt: opts.touch ? new Date().toISOString() : current.updatedAt };
+    const next = {
+      ...current,
+      ...patch,
+      // Releasing a branch from supervision always drops its ownership link.
+      ...(patch.supervised === false ? { supervisedBy: null } : {}),
+      updatedAt: opts.touch ? new Date().toISOString() : current.updatedAt,
+    };
     this.db
       .prepare(
-        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ?, supervised = ?, worktree = ? WHERE id = ?',
+        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ?, supervised = ?, supervised_by = ?, worktree = ? WHERE id = ?',
       )
       .run(
         next.title,
@@ -1790,6 +1804,7 @@ export class Store {
         next.forkKind ?? null,
         next.forkTag ?? null,
         next.supervised ? 1 : 0,
+        next.supervised ? (next.supervisedBy ?? null) : null,
         next.worktree ? JSON.stringify(next.worktree) : null,
         id,
       );

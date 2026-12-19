@@ -365,6 +365,8 @@ export interface TopicSupervisionBranch {
   title: string;
   tag: string | null;
   supervised?: boolean;
+  /** Resolved conversation owning this branch, when the daemon provides it. */
+  supervisedBy?: string | null;
   doneWhen?: string | null;
   status: 'running' | 'idle';
   done: boolean;
@@ -470,6 +472,8 @@ export interface Thread {
   forkTag?: string | null;
   /** True when this child branch is actively supervised by its topic root. */
   supervised?: boolean;
+  /** Explicit owning conversation for a supervised child; null on legacy rows. */
+  supervisedBy?: string | null;
   handover?: { sourceId: string; title: string; agent: string; mode?: 'continue' | 'branch'; automatic?: boolean; detached?: boolean; method?: 'resume' | 'summary'; sourceMoved?: boolean; sourceSeq?: number; /** Turns the source took on its own after the handover. */ followups?: number } | null;
   /**
    * The git worktree the thread runs in, when a fork was given one. `of` is the directory it would
@@ -2318,6 +2322,8 @@ export class Api {
       forkTag?: string | null;
       /** Explicitly enroll or release a child branch from topic main-chat supervision. */
       supervised?: boolean;
+      /** Explicit owner when enrolling a branch; defaults to forkedFrom or the topic root. */
+      supervisedBy?: string | null;
     },
   ): Promise<Thread> {
     return this.request('PATCH', `/api/threads/${threadId}`, updates);

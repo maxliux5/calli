@@ -1034,6 +1034,8 @@ export class ThreadManager {
       forkTag?: string | null;
       /** Mark the forked child as actively supervised by the topic root (dispatched sub-task). */
       supervised?: boolean;
+      /** Explicit owning conversation for a supervised child (takeover differs from the fork source). */
+      supervisedBy?: string;
       /** Independent review opening turn: omit project lessons, source anchors and directory hints. */
       review?: boolean;
       /** Marks the opening turn as swarm-dispatched so only the swarm scheduler retries its 429s. */
@@ -1206,6 +1208,7 @@ export class ThreadManager {
       ? (opts.forkKind ?? (lightweight ? 'handoff' : 'fork'))
       : (opts.forkKind ?? null);
     const supervised = Boolean(opts.supervised === true && forkGroup);
+    const supervisedBy = supervised ? (opts.supervisedBy ?? thread.id) : null;
     const explicitMessage = typeof opts.firstMessage === 'string' ? opts.firstMessage.trim() : '';
     const hasExplicitInput = Boolean(explicitMessage || explicitImages.length);
     const continueFromSource = opts.continueFromSource === true;
@@ -1246,6 +1249,7 @@ export class ThreadManager {
           forkKind,
           forkTag,
           supervised,
+          supervisedBy,
           worktree,
         });
         this.store.updateThread(copyId, { ...(forkedSessionId ? { agentSessionId: forkedSessionId } : {}), sectionId: thread.sectionId }, { touch: true });
@@ -1257,7 +1261,7 @@ export class ThreadManager {
       throw err;
     }
     // The last event of the copy: what comes before it was copied, what comes after is its own.
-    this.emitThreadEvent(copyId, null, 'thread.updated', { forkedFrom: thread.id, ...(forkGroup ? { forkGroup } : {}), ...(forkKind ? { forkKind } : {}), ...(forkTag ? { forkTag } : {}), ...(supervised ? { supervised: true } : {}), ...(added ? { worktree: { branch: added.tree.branch } } : {}) });
+    this.emitThreadEvent(copyId, null, 'thread.updated', { forkedFrom: thread.id, ...(forkGroup ? { forkGroup } : {}), ...(forkKind ? { forkKind } : {}), ...(forkTag ? { forkTag } : {}), ...(supervised ? { supervised: true, supervisedBy } : {}), ...(added ? { worktree: { branch: added.tree.branch } } : {}) });
     if (continueFromSource || claimCollaboration) {
       this.quotaResume.drop(id);
       this.personal.inherit(id, copyId);
@@ -2852,6 +2856,8 @@ export class ThreadManager {
       forkTag?: string | null;
       /** Explicitly enroll or release a child branch from topic main-chat supervision. */
       supervised?: boolean;
+      /** Explicit owner for enrollment; omitted keeps a valid existing owner or resolves the default. */
+      supervisedBy?: string | null;
     },
   ): Promise<ThreadView> {
     const thread = this.getThread(id);
@@ -2898,8 +2904,32 @@ export class ThreadManager {
       if (updates.supervised && (!effectiveGroup || effectiveGroup === id)) {
         throw new HttpError(400, 'only a child branch inside a topic can be marked supervised');
       }
+      if (updates.supervised && thread.supervised !== true && this.topicSupervision.isActiveSupervisor(id)) {
+        throw new HttpError(409, '该分支正在独立督办自己的子任务，不能将其作为子分支干预或纳入督办');
+      }
       patch.supervised = updates.supervised;
-      if (!updates.supervised) this.topicSupervision.clearThreadFallbackTimers(id);
+      if (!updates.supervised) {
+        patch.supervisedBy = null;
+        this.topicSupervision.clearThreadFallbackTimers(id);
+      } else {
+        const candidate = { ...thread, ...patch } as ThreadRecord;
+        const requestedOwner = typeof updates.supervisedBy === 'string' && updates.supervisedBy.trim()
+          ? updates.supervisedBy.trim()
+          : null;
+        if (requestedOwner) {
+          if (!this.topicSupervision.isEligibleSupervisor(candidate, requestedOwner)) {
+            throw new HttpError(400, 'supervisedBy must be an active non-worker conversation in the same topic');
+          }
+          patch.supervisedBy = requestedOwner;
+        } else {
+          const currentOwnerValid = thread.supervisedBy
+            && this.topicSupervision.effectiveSupervisorId(thread) === thread.supervisedBy
+            && patch.forkGroup === undefined;
+          if (!currentOwnerValid) {
+            patch.supervisedBy = this.topicSupervision.defaultSupervisorId(candidate);
+          }
+        }
+      }
     }
     if (patch.forkGroup === null) this.topicSupervision.clearThreadFallbackTimers(id);
     if (updates.forkKind !== undefined) {
@@ -3583,6 +3613,7 @@ export class ThreadManager {
     forkKind?: ForkKind | null;
     forkTag?: string | null;
     supervised?: boolean;
+    supervisedBy?: string | null;
   }, inheritedWorktree?: ThreadWorktree | null, handover?: ThreadRecord['handover']): Promise<ThreadView> {
     const adapter = this.adapters.get(input.agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${input.agent}`);
@@ -3675,6 +3706,7 @@ export class ThreadManager {
         forkKind: resolvedForkKind,
         forkTag: input.forkTag ?? null,
         supervised: Boolean(input.supervised === true && resolvedForkGroup),
+        supervisedBy: input.supervised === true && resolvedForkGroup ? (input.supervisedBy ?? null) : null,
         schedule: input.schedule ?? null,
         researchTrigger,
         ...(input.sectionId ? { sectionId: input.sectionId } : {}),
