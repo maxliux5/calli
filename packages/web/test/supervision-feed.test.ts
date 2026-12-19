@@ -443,7 +443,7 @@ function dockThread(id: string, patch: Partial<Thread> = {}): Thread {
   } as Thread;
 }
 
-test('bottom watch control is one compact capsule segment, with a short label only without branches', () => {
+test('bottom watch control is an independent compact icon pill, with a short label only without branches', () => {
   const main = dockThread('main', {
     supervision: { active: true, mode: 'loop', goal: '跟进一个很长的目标', nextAt: null, attempts: 1, maxAttempts: 8, intervalMinutes: 30 },
   });
@@ -453,9 +453,10 @@ test('bottom watch control is one compact capsule segment, with a short label on
   }));
 
   const icon = render([main, dockThread('child', { supervised: true })]);
-  assert.match(icon, /tsup-dock-pills tsup-dock-capsule/);
+  assert.match(icon, /class="tsup-dock-pills"/);
+  assert.doesNotMatch(icon, /tsup-dock-capsule/);
+  assert.doesNotMatch(icon, /tsup-dock-sep/);
   assert.match(icon, /tsup-dock-watch-bar is-icon/);
-  assert.match(icon, /tsup-dock-sep/);
   assert.doesNotMatch(icon, /tsup-dock-watch-row/);
   assert.doesNotMatch(icon, /tsup-dock-watch-text/);
   assert.match(icon, /aria-label="持续督办：查看目标或停止"/);
@@ -463,12 +464,13 @@ test('bottom watch control is one compact capsule segment, with a short label on
   const label = render([main]);
   assert.match(label, /tsup-dock-watch-bar is-label/);
   assert.match(label, /持续督办/);
+  assert.doesNotMatch(label, /tsup-dock-capsule/);
   assert.doesNotMatch(label, /tsup-dock-sep/);
 
   const onlyNeeds = dockThread('needs-only', { supervised: true, waiting: true, waitingReason: 'question' });
   const suppressed = render([main, onlyNeeds], true);
   assert.match(suppressed, /tsup-dock-watch-bar is-label/);
-  assert.doesNotMatch(suppressed, /tsup-dock-sep/, 'no orphan separator when the entire bucket row is suppressed');
+  assert.doesNotMatch(suppressed, /tsup-dock-sep/);
   assert.doesNotMatch(suppressed, /class="tsup-dock-pill(?:\s|")/, 'no status segment when the entire bucket row is suppressed');
 });
 
@@ -571,11 +573,26 @@ test('P1-1: a visible answer suppresses duplicate user-finish summary and proces
   assert.equal(withoutAnswer.summary, '验收已完成');
 });
 
-test('P1-2/P1-3: process contrast and mobile watch/separator CSS remain explicit', () => {
+test('P1-2/P1-3: process contrast and compact left-aligned mobile dock CSS remain explicit', () => {
   const css = readFileSync(new URL('../src/components/supervision-feed.css', import.meta.url), 'utf8');
   const processRule = css.match(/\.tsup-process-toggle\s*\{([^}]*)\}/)?.[1] ?? '';
   assert.match(processRule, /color:\s*var\(--muted\)/);
+  assert.doesNotMatch(css, /tsup-dock-capsule|tsup-dock-sep/);
+
+  const pillsRule = css.match(/\.tsup-dock-pills\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(pillsRule, /gap:\s*7px/);
+  assert.match(pillsRule, /overflow-x:\s*auto/);
+  assert.doesNotMatch(pillsRule, /width:\s*fit-content|margin:\s*0 auto|border:|background:|padding:/);
+
+  const pillRule = css.match(/\.tsup-dock-pill\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(pillRule, /flex:\s*none/);
+  assert.match(pillRule, /white-space:\s*nowrap/);
+
   const mobile = css.slice(css.indexOf('@media (max-width: 640px)'));
-  assert.match(mobile, /\.tsup-dock-capsule:has\(\.tsup-dock-watch-bar\.is-label\)\s*\{[^}]*width:\s*fit-content/s);
-  assert.match(mobile, /\.tsup-dock-sep\s*\{\s*display:\s*block;/);
+  assert.match(mobile, /\.tsup-dock-watch-bar,\s*\.tsup-dock-pill\s*\{[^}]*min-height:\s*32px[^}]*min-width:\s*32px/s);
+  for (const rule of mobile.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+    const [, selector, body] = rule;
+    if (!selector.includes('tsup-dock')) continue;
+    assert.doesNotMatch(body, /width:\s*100%|flex:\s*1(?:\s|;|$)/, `${selector.trim()} must not stretch dock controls on mobile`);
+  }
 });

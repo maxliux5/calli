@@ -156,7 +156,109 @@ function seedSupervisionScenario(dbPath, mainId, branchRunId, branchDoneId) {
   db.close();
 }
 
-test('direction A: direct answers, merged background process, compact capsule, live approval, and desktop/mobile themes', async () => {
+async function assertCompactDock(page, { mobile = false } = {}) {
+  const dock = page.locator('.tsup-dock');
+  const pills = dock.locator('.tsup-dock-pills');
+  await pills.waitFor();
+  for (const selector of ['.tsup-dock-capsule', '.tsup-dock-sep', '.tsup-dock-watch-row', '.tsup-dock-watch-text']) {
+    assert.equal(await dock.locator(selector).count(), 0, `${selector} must not render in the compact dock`);
+  }
+
+  const geom = await pills.evaluate((row) => {
+    const dockEl = row.closest('.tsup-dock');
+    const dockStyle = getComputedStyle(dockEl);
+    const dockRect = dockEl.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    const buttons = [...row.querySelectorAll('button.tsup-dock-pill, button.tsup-dock-watch-bar')]
+      .filter((button) => button.getBoundingClientRect().height > 0)
+      .map((button) => {
+        const rect = button.getBoundingClientRect();
+        let naturalWidth = rect.width;
+        if (button.classList.contains('tsup-dock-pill')) {
+          const previousWidth = button.style.width;
+          button.style.width = 'max-content';
+          naturalWidth = button.getBoundingClientRect().width;
+          button.style.width = previousWidth;
+        }
+        return {
+          label: button.textContent.trim(),
+          pill: button.classList.contains('tsup-dock-pill'),
+          watch: button.classList.contains('tsup-dock-watch-bar'),
+          width: rect.width,
+          naturalWidth,
+          height: rect.height,
+          left: rect.left,
+          right: rect.right,
+        };
+      });
+    return {
+      dockContentLeft: dockRect.left + Number.parseFloat(dockStyle.paddingLeft),
+      rowLeft: rowRect.left,
+      rowHeight: rowRect.height,
+      clientWidth: row.clientWidth,
+      scrollWidth: row.scrollWidth,
+      wrap: getComputedStyle(row).flexWrap,
+      gap: getComputedStyle(row).gap,
+      paddingLeft: getComputedStyle(row).paddingLeft,
+      borderTopWidth: getComputedStyle(row).borderTopWidth,
+      backgroundColor: getComputedStyle(row).backgroundColor,
+      buttons,
+    };
+  });
+
+  assert.ok(Math.abs(geom.rowLeft - geom.dockContentLeft) <= 1,
+    `dock pills should be left aligned: row ${geom.rowLeft}, content ${geom.dockContentLeft}`);
+  assert.equal(geom.wrap, 'nowrap', 'dock pills must stay on one line');
+  assert.equal(geom.gap, '7px', 'independent pills keep a 7px gap');
+  assert.equal(geom.paddingLeft, '0px', 'the dock row has no outer capsule padding');
+  assert.equal(geom.borderTopWidth, '0px', 'the dock row has no outer capsule border');
+  assert.equal(geom.backgroundColor, 'rgba(0, 0, 0, 0)', 'the dock row has no outer capsule background');
+  assert.ok(geom.rowHeight <= 44, `dock row should stay compact: ${geom.rowHeight}px`);
+  assert.ok(geom.scrollWidth <= geom.clientWidth + 1,
+    `dock row must not overflow: ${geom.scrollWidth}/${geom.clientWidth}`);
+  assert.ok(geom.buttons.length >= 2, 'watch and bucket controls should render');
+  assert.equal(geom.buttons[0].watch, true, 'the compact watch icon must be the first pill in the same row');
+
+  for (const button of geom.buttons) {
+    assert.ok(button.height <= 44, `${button.label} is too tall: ${button.height}px`);
+    if (mobile) {
+      assert.ok(button.height >= 32 && button.width >= 32,
+        `${button.label} is below the 32px touch target: ${Math.round(button.width)}x${Math.round(button.height)}`);
+    }
+    if (button.pill) {
+      assert.ok(button.width <= button.naturalWidth + 1,
+        `${button.label} is stretched: ${button.width}px vs natural ${button.naturalWidth}px`);
+    }
+  }
+  for (let index = 1; index < geom.buttons.length; index++) {
+    const gap = geom.buttons[index].left - geom.buttons[index - 1].right;
+    assert.ok(gap >= 5 && gap <= 10,
+      `${geom.buttons[index].label} should follow the natural 7px pill gap, got ${gap}px`);
+  }
+}
+
+async function assertDarkDockColors(page) {
+  await page.mouse.move(1, 1);
+  const colors = await page.locator('.tsup-dock').evaluate((dock) => {
+    const read = (selector) => {
+      const el = dock.querySelector(selector);
+      if (!el) return null;
+      const style = getComputedStyle(el);
+      return { background: style.backgroundColor, color: style.color };
+    };
+    return {
+      watch: read('.tsup-dock-watch-bar'),
+      progress: read('.tsup-dock-pill.is-progress'),
+      needs: read('.tsup-dock-pill.is-needs.attention'),
+    };
+  });
+  assert.deepEqual(colors.watch, { background: 'rgba(52, 211, 153, 0.16)', color: 'rgb(94, 234, 212)' });
+  assert.equal(colors.progress.background, 'rgb(42, 41, 50)');
+  assert.equal(colors.needs.background, 'rgba(43, 127, 255, 0.18)');
+  assert.equal(colors.needs.color, 'rgb(108, 178, 255)');
+}
+
+test('direction A: direct answers, merged background process, compact independent pills, live approval, and desktop/mobile themes', async () => {
   const postJson = async (path, body) => {
     const res = await api(daemon, path, { method: 'POST', body: JSON.stringify(body) });
     const data = await res.json();
@@ -251,7 +353,7 @@ test('direction A: direct answers, merged background process, compact capsule, l
   await backgroundToggle.click();
   assert.equal(await backgroundToggle.getAttribute('aria-expanded'), 'false');
 
-  // 5. The watch goal is one icon segment inside the single status capsule.
+  // 5. The watch goal is one independent icon pill in the left-aligned compact row.
   const dock = page.locator('.tsup-dock');
   await dock.waitFor();
   await dock.locator('.tsup-dock-watch-bar.is-icon').waitFor();
@@ -260,6 +362,7 @@ test('direction A: direct answers, merged background process, compact capsule, l
   await dock.locator('.tsup-dock-pill', { hasText: '要你处理 1' }).waitFor();
   await dock.locator('.tsup-dock-pill', { hasText: '进行中 1' }).waitFor();
   await dock.locator('.tsup-dock-pill', { hasText: '已完成 1' }).waitFor();
+  await assertCompactDock(page);
 
   // 6. Desktop '+' menu exposes "督办" (invoke-only: pre-fills supervision prompt & focuses composer).
   await page.locator('.composer-add').click();
@@ -343,6 +446,7 @@ test('direction A: direct answers, merged background process, compact capsule, l
     return out;
   });
   assert.deepEqual(smallSupTargets, [], `supervision mobile controls below 32px: ${smallSupTargets.join(', ')}`);
+  await assertCompactDock(mpage, { mobile: true });
   await mpage.screenshot({ path: join(shotsDir, 'compact-flow-mobile-light.png') });
 
   await mpage.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
@@ -654,29 +758,20 @@ test('full-width report, single-turn process disclosure, table containment, and 
       const dock = page.locator('.tsup-dock');
       await dock.locator('.tsup-dock-watch-bar.is-icon').waitFor();
       assert.equal(await dock.locator('.tsup-dock-watch-row').count(), 0);
-      const dockGeom = await dock.locator('.tsup-dock-capsule').evaluate((el) => {
-        const rect = el.getBoundingClientRect();
-        return {
-          height: rect.height,
-          clientWidth: el.clientWidth,
-          scrollWidth: el.scrollWidth,
-          wrap: getComputedStyle(el).flexWrap,
-          dockBottom: el.closest('.tsup-dock').getBoundingClientRect().bottom,
-          composerTop: document.querySelector('.composer-box')?.getBoundingClientRect().top ?? Number.POSITIVE_INFINITY,
-        };
-      });
-      assert.equal(dockGeom.wrap, 'nowrap');
-      assert.ok(dockGeom.height <= 44, `dock should stay one compact line: ${dockGeom.height}px`);
+      await assertCompactDock(page, { mobile });
+      const dockGeom = await dock.locator('.tsup-dock-pills').evaluate((el) => ({
+        dockBottom: el.closest('.tsup-dock').getBoundingClientRect().bottom,
+        composerTop: document.querySelector('.composer-box')?.getBoundingClientRect().top ?? Number.POSITIVE_INFINITY,
+      }));
       assert.ok(dockGeom.dockBottom <= dockGeom.composerTop + 1, 'dock must remain above the composer without covering it');
-      assert.ok(dockGeom.scrollWidth <= dockGeom.clientWidth + 1,
-        `dock segments must not overflow: ${dockGeom.scrollWidth}/${dockGeom.clientWidth}`);
       await answer.evaluate((el) => el.scrollIntoView({ block: 'center' }));
       await page.waitForTimeout(120);
       await page.screenshot({ path: join(outDir, `${name}-light.png`) });
 
-      // Dark theme keeps the same full-width report and single-row capsule.
+      // Dark theme keeps the same full-width report and single row of independent pills.
       await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
       await page.waitForTimeout(160);
+      await assertDarkDockColors(page);
       const dark = await measure();
       assert.equal(dark.pageOverflow, false);
       assert.ok(Math.abs(dark.answerWidth - direct.answerWidth) <= 1);

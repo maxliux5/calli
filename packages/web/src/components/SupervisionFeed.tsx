@@ -966,7 +966,8 @@ function NeedsYouPopover({
 
 /**
  * Compact topic-status dock above the composer. Watch, pending decisions, running branches and
- * newly finished branches share one capsule; full goal and decision details stay in popovers.
+ * newly finished branches share one compact row of independent pills; full goal and decision
+ * details stay in popovers.
  */
 export function TopicSupervisionDock({
   api,
@@ -1064,9 +1065,8 @@ export function TopicSupervisionDock({
 
   return (
     <div className="tsup-dock" role="region" aria-label={t('supervise.dockLabel')}>
-      <div className="tsup-dock-pills tsup-dock-capsule">
+      <div className="tsup-dock-pills">
         {watchControl}
-        {watch && showBuckets && <span className="tsup-dock-sep" aria-hidden="true" />}
 
         {showBuckets && (
           <>

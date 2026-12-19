@@ -728,30 +728,25 @@ button.tsup-dispatch-hit {
   padding: 3px 2px;
 }
 
-/* ---------- 6. Bottom Dock: one compact status capsule ---------- */
+/* ---------- 6. Bottom Dock: LoopX Mist Blue frameless pills & popover ---------- */
 
 .tsup-dock {
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: 6px;
   width: 100%;
   max-width: calc(var(--content-w) + 32px);
   margin: 0 auto;
-  padding: 6px 16px 7px;
+  padding: 8px 16px 8px;
   background: linear-gradient(transparent, color-mix(in srgb, var(--bg) 92%, transparent) 34%, var(--bg));
 }
 
 .tsup-dock-pills {
   display: flex;
   align-items: center;
-  gap: 2px;
-  width: fit-content;
+  gap: 7px;
   max-width: 100%;
-  margin: 0 auto;
-  padding: 3px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--surface-2);
+  overflow-x: auto;
   scrollbar-width: none;
 }
 
@@ -771,16 +766,19 @@ button.tsup-dispatch-hit {
   justify-content: center;
   gap: 5px;
   min-width: 30px;
-  min-height: 28px;
-  padding: 3px 8px;
+  min-height: 30px;
+  padding: 4px 10px;
   border: 0;
   border-radius: var(--radius-pill);
-  background: transparent;
-  color: var(--positive);
-  font-size: 0.75rem;
+  background: rgba(22, 163, 74, 0.1);
+  color: #15803d;
+  font-size: 0.78rem;
+  font-weight: 550;
   line-height: 1.3;
   white-space: nowrap;
   cursor: pointer;
+  flex: none;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
 .tsup-dock-watch-bar.is-icon {
@@ -790,36 +788,26 @@ button.tsup-dispatch-hit {
 
 .tsup-dock-watch-bar:hover,
 .tsup-dock-watch-bar[aria-expanded='true'] {
-  background: var(--hover);
-  color: var(--text);
+  background: rgba(22, 163, 74, 0.18);
+  color: #15803d;
 }
 
 .tsup-dock-watch-bar > svg {
   flex: none;
 }
 
-.tsup-dock-sep {
-  width: 1px;
-  height: 14px;
-  margin: 0 2px;
-  background: var(--border-strong);
-  flex: none;
-}
-
 .tsup-dock-pill {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-height: 28px;
-  padding: 3px 9px;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 12px;
   border: 0;
   border-radius: var(--radius-pill);
-  background: transparent;
+  background: #f1f2f4;
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: 0.78rem;
   font-weight: 550;
-  line-height: 1.3;
   white-space: nowrap;
   cursor: pointer;
   flex: none;
@@ -833,32 +821,39 @@ button.tsup-dispatch-hit {
 }
 
 .tsup-dock-pill:hover {
-  background: var(--hover);
+  background: var(--active);
   color: var(--text);
 }
 
+/* Mist Blue pill when attention is needed (LoopX Screenshot style). */
 .tsup-dock-pill.is-needs.attention {
-  background: color-mix(in srgb, var(--link) 12%, transparent);
-  color: var(--link);
+  background: #e8f3ff;
+  color: #1677ff;
 }
 
 .tsup-dock-pill.is-needs.attention:hover {
-  background: color-mix(in srgb, var(--link) 18%, transparent);
+  background: #d8ebff;
+  color: #1677ff;
 }
 
-.tsup-dock-pill[aria-expanded='true'],
-.tsup-dock-pill.is-needs.attention[aria-expanded='true'] {
-  background: var(--text);
-  color: var(--bg);
+.tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+.tsup-dock-pill.is-progress[aria-expanded='true'] {
+  background: #1677ff;
+  color: var(--on-color);
 }
 
-.tsup-dock-pill[aria-expanded='true'] .tsup-dock-dot.running {
-  background: currentColor;
+.tsup-dock-pill.is-progress[aria-expanded='true'] .tsup-dock-dot.running {
+  background: var(--on-color);
+}
+
+.tsup-dock-pill.is-done[aria-expanded='true'] {
+  background: var(--active);
+  color: var(--text);
 }
 
 .tsup-dock-pill.is-done.is-unseen {
-  background: color-mix(in srgb, var(--positive) 11%, transparent);
-  color: var(--positive);
+  background: rgba(22, 163, 74, 0.1);
+  color: #15803d;
 }
 
 .tsup-dock-dot {
@@ -1188,41 +1183,71 @@ button.tsup-dispatch-hit {
 }
 
 :root[data-theme='dark'] .tsup-sup-chip,
-[data-theme='dark'] .tsup-sup-chip {
+[data-theme='dark'] .tsup-sup-chip,
+:root[data-theme='dark'] .tsup-dock-pill.is-done.is-unseen,
+[data-theme='dark'] .tsup-dock-pill.is-done.is-unseen {
   background: rgba(52, 211, 153, 0.16);
   color: #5eead4;
+}
+
+:root[data-theme='dark'] .tsup-dock-watch-bar,
+[data-theme='dark'] .tsup-dock-watch-bar {
+  background: rgba(52, 211, 153, 0.16);
+  color: #5eead4;
+}
+
+:root[data-theme='dark'] .tsup-dock-watch-bar:hover,
+[data-theme='dark'] .tsup-dock-watch-bar:hover,
+:root[data-theme='dark'] .tsup-dock-watch-bar[aria-expanded='true'],
+[data-theme='dark'] .tsup-dock-watch-bar[aria-expanded='true'] {
+  background: rgba(52, 211, 153, 0.24);
+  color: #5eead4;
+}
+
+:root[data-theme='dark'] .tsup-dock-pill,
+[data-theme='dark'] .tsup-dock-pill {
+  background: #2a2932;
+}
+
+:root[data-theme='dark'] .tsup-dock-pill.is-needs.attention,
+[data-theme='dark'] .tsup-dock-pill.is-needs.attention {
+  background: rgba(43, 127, 255, 0.18);
+  color: #6cb2ff;
+}
+
+:root[data-theme='dark'] .tsup-dock-pill.is-needs.attention:hover,
+[data-theme='dark'] .tsup-dock-pill.is-needs.attention:hover {
+  background: rgba(43, 127, 255, 0.26);
+}
+
+:root[data-theme='dark'] .tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+[data-theme='dark'] .tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+:root[data-theme='dark'] .tsup-dock-pill.is-progress[aria-expanded='true'],
+[data-theme='dark'] .tsup-dock-pill.is-progress[aria-expanded='true'] {
+  background: #2b7fff;
+  color: var(--on-color);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .tsup-status-dot.is-running { background: #7ea6f8; }
   :root:not([data-theme='light']) .tsup-dispatch-status.is-running { color: #7ea6f8; }
-  :root:not([data-theme='light']) .tsup-sup-chip { background: rgba(52, 211, 153, 0.16); color: #5eead4; }
+  :root:not([data-theme='light']) .tsup-sup-chip,
+  :root:not([data-theme='light']) .tsup-dock-pill.is-done.is-unseen { background: rgba(52, 211, 153, 0.16); color: #5eead4; }
+  :root:not([data-theme='light']) .tsup-dock-watch-bar { background: rgba(52, 211, 153, 0.16); color: #5eead4; }
+  :root:not([data-theme='light']) .tsup-dock-watch-bar:hover,
+  :root:not([data-theme='light']) .tsup-dock-watch-bar[aria-expanded='true'] { background: rgba(52, 211, 153, 0.24); color: #5eead4; }
+  :root:not([data-theme='light']) .tsup-dock-pill { background: #2a2932; }
+  :root:not([data-theme='light']) .tsup-dock-pill.is-needs.attention { background: rgba(43, 127, 255, 0.18); color: #6cb2ff; }
+  :root:not([data-theme='light']) .tsup-dock-pill.is-needs.attention:hover { background: rgba(43, 127, 255, 0.26); }
+  :root:not([data-theme='light']) .tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+  :root:not([data-theme='light']) .tsup-dock-pill.is-progress[aria-expanded='true'] { background: #2b7fff; color: var(--on-color); }
 }
 
-/* ---------- Mobile: one quiet row and >= 32px touch targets ---------- */
+/* ---------- Mobile: compact left-aligned pills and >= 32px touch targets ---------- */
 
 @media (max-width: 640px) {
   .tsup-dock {
-    padding: 4px 10px 6px;
-  }
-  .tsup-dock-capsule {
-    width: 100%;
-    gap: 0;
-  }
-  .tsup-dock-capsule:has(.tsup-dock-watch-bar.is-label) {
-    width: fit-content;
-  }
-  .tsup-dock-pills > .pop {
-    flex: 1 1 0;
-  }
-  .tsup-dock-pills > .pop:has(.tsup-dock-watch-bar.is-label) {
-    flex: 0 0 auto;
-  }
-  .tsup-dock-pills > .pop:has(.tsup-dock-watch-bar.is-icon) {
-    flex: 0 0 32px;
-  }
-  .tsup-dock-sep {
-    display: block;
+    padding: 6px 12px 6px;
   }
   .tsup-dock-watch-bar,
   .tsup-dock-pill {
@@ -1231,12 +1256,6 @@ button.tsup-dispatch-hit {
   }
   .tsup-dock-watch-bar.is-icon {
     width: 32px;
-  }
-  .tsup-dock-pill {
-    width: 100%;
-    gap: 4px;
-    padding: 4px 6px;
-    font-size: 0.72rem;
   }
   .tsup-turn-head {
     gap: 4px;
