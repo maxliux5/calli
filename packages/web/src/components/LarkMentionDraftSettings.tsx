@@ -132,18 +132,18 @@ export function LarkMentionDraftSettings({ api }: { api: Api }) {
         <span>{t('lark.mentionDrafts.permission')}</span>
         <Popover label={t('lark.mentionDrafts.permission')} placement="below" panelClassName="personal-models lark-mention-draft-permission-panel" triggerClassName="context-btn"
           trigger={<>{t(`lark.mentionDrafts.permission.${permissionMode}`)}<IconChevron size={13} open /></>}>
-          {close => MENTION_PERMISSION_MODES.map(mode => <button key={mode} className="pop-item" role="menuitemradio"
+          {close => MENTION_PERMISSION_MODES.map(mode => <button key={mode} type="button" className="pop-item" role="menuitemradio"
             aria-checked={permissionMode === mode}
             onClick={() => {
               close();
               const patch = mentionPermissionChange(view, mode);
               if (patch) void update(patch);
             }}>
-            <span className="pop-item-check">{permissionMode === mode && <IconCheck size={14} />}</span>
             <span className="pop-item-text">
               <span className="pop-item-label">{t(`lark.mentionDrafts.permission.${mode}`)}</span>
               <small className="pop-item-hint">{t(`lark.mentionDrafts.permission.${mode}Hint`)}</small>
             </span>
+            <span className="pop-item-check">{permissionMode === mode && <IconCheck size={14} />}</span>
           </button>)}
         </Popover>
       </div>

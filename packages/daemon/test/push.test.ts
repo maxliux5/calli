@@ -139,6 +139,7 @@ test('auto-resolved readonly gate approvals never join waits or send a Feishu ap
     });
     await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal(h.sent().length, 0);
+    assert.equal((h.push as any).resolvedIds.size, 0, 'a gate resolution without a card does not consume resolution-id history');
 
     h.emit('approval.request', { approvalId: 'needs-human', title: 'python3 -c inline' });
     await wait(() => h.sent().length === 1);

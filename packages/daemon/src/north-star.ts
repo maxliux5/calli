@@ -172,6 +172,7 @@ interface RequestRow {
   input_id: string | null;
   input_kind: string | null;
   auto_type: string | null;
+  auto_resolved: number | null;
   ended: number;
 }
 
@@ -451,6 +452,7 @@ export function readNorthStar(store: Store, options: NorthStarOptions = {}): Nor
       json_extract(e.data, '$.inputId') AS input_id,
       json_extract(e.data, '$.kind') AS input_kind,
       json_type(e.data, '$.auto') AS auto_type,
+      json_extract(e.data, '$.autoResolved') AS auto_resolved,
       EXISTS (
         SELECT 1 FROM events t
         WHERE t.thread_id = e.thread_id AND t.turn_id = e.turn_id
@@ -493,7 +495,7 @@ export function readNorthStar(store: Store, options: NorthStarOptions = {}): Nor
     const key = requestKey(row);
     const resolution = id ? resolved.get(key) : undefined;
     const handled = resolution?.answered_by === 'supervisor' || Boolean(id && actionAnswers.has(id));
-    const automatic = row.auto_type === 'object';
+    const automatic = row.auto_type === 'object' || row.auto_resolved === 1 || resolution?.answered_by === 'readonly_gate';
     const inWindow = at >= startMs;
 
     if (inWindow && !automatic) {

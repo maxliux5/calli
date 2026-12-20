@@ -10,8 +10,17 @@ import type { MentionDraftPermissionMode } from '../src/channels/lark-mention-dr
 
 const ALL = ['ask', 'auto_edit', 'full_access'];
 
-function options(modes: string[] | undefined, mode: MentionDraftPermissionMode, workModes?: string[]): MentionThreadOptions {
-  return mentionResearchThreadOptions({ ...(modes !== undefined ? { permissionModes: modes } : {}), ...(workModes ? { workModes } : {}) }, mode);
+function options(
+  modes: string[] | undefined,
+  mode: MentionDraftPermissionMode,
+  workModes?: string[],
+  approvals?: boolean,
+): MentionThreadOptions {
+  return mentionResearchThreadOptions({
+    ...(modes !== undefined ? { permissionModes: modes } : {}),
+    ...(workModes ? { workModes } : {}),
+    ...(approvals !== undefined ? { approvals } : {}),
+  }, mode);
 }
 
 test('mention permission matrix never upgrades and follows the specified downgrade order', () => {
@@ -30,9 +39,16 @@ test('mention permission matrix never upgrades and follows the specified downgra
   assert.throws(() => options(['auto_edit', 'full_access'], 'readonly_auto'), /research_permission_unavailable/);
   assert.throws(() => options(['auto_edit', 'full_access'], 'ask'), /research_permission_unavailable/);
 
-  assert.deepEqual(options([], 'auto_edit'), {}, 'an agent that advertises no modes keeps its own default');
+  assert.deepEqual(options([], 'auto_edit'), {}, 'an explicitly advertised empty list keeps the agent own default when approvals exist');
+  assert.deepEqual(options([], 'auto_edit', undefined, true), {});
   assert.deepEqual(options([], 'full_access'), {});
-  assert.deepEqual(options(undefined, 'auto_edit'), {});
+  assert.deepEqual(options(undefined, 'full_access'), {});
+  assert.throws(() => options(undefined, 'auto_edit'), /research_permission_unavailable/, 'unknown capabilities never inherit a possibly full-access global default');
+  assert.throws(() => options(undefined, 'auto_edit', ['plan'], false), /research_permission_unavailable/);
+  assert.deepEqual(options([], 'auto_edit', ['plan'], false), { workMode: 'plan' },
+    'pi has no approvals: plan is the only non-writable fallback');
+  assert.throws(() => options([], 'auto_edit', ['execute'], false), /research_permission_unavailable/);
+  assert.throws(() => options([], 'auto_edit', undefined, false), /research_permission_unavailable/);
   assert.throws(() => options([], 'readonly_auto'), /research_permission_unavailable/);
   assert.throws(() => options([], 'ask'), /research_permission_unavailable/);
 
@@ -59,7 +75,7 @@ function mentionContext(): LarkResearchContext {
 function coordinatorSetup(input: {
   mode?: MentionDraftPermissionMode;
   omitSettings?: boolean;
-  capabilities?: { permissionModes?: string[]; workModes?: string[] };
+  capabilities?: { approvals?: boolean; permissionModes?: string[]; workModes?: string[] };
   hosts?: unknown;
   targetHost?: string;
 } = {}) {
@@ -126,7 +142,7 @@ test('local mention research stores readonlyAuto inside researchTrigger and keep
   }
 });
 
-function remoteHosts(capabilities: { permissionModes?: string[] } = { permissionModes: ALL }) {
+function remoteHosts(capabilities: { approvals?: boolean; permissionModes?: string[]; workModes?: string[] } = { permissionModes: ALL }) {
   const calls: Array<{ method: string; path: string; body: any }> = [];
   const hosts = {
     list: () => [{ id: 'devbox', label: 'Devbox', status: 'online' as const }],
@@ -167,4 +183,17 @@ test('remote mention research sends the same permission mapping and nested reado
       assert.equal(turn.body.proactive, true);
     } finally { h.coordinator.dispose(); }
   }
+});
+
+test('remote pi auto_edit falls back to plan mode instead of an approval-free execute default', async () => {
+  const remote = remoteHosts({ approvals: false, permissionModes: [], workModes: ['execute', 'plan'] });
+  const h = coordinatorSetup({ mode: 'auto_edit', hosts: remote.hosts, targetHost: 'devbox' });
+  try {
+    await h.coordinator.start(mentionContext());
+    const create = remote.calls.find(call => call.method === 'POST' && call.path === '/api/threads');
+    assert.ok(create);
+    assert.equal(create.body.permissionMode, undefined);
+    assert.equal(create.body.workMode, 'plan');
+    assert.equal(create.body.researchTrigger.readonlyAuto, undefined);
+  } finally { h.coordinator.dispose(); }
 });

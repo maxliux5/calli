@@ -37,7 +37,10 @@ const UNCERTAIN = shell('python3 -c "import datetime; print(datetime.datetime.no
 const WRITE = shell('rm -rf generated-output');
 const SENSITIVE = shell('cat .env');
 
-async function fixture(t: TestContext, input: { researchTrigger?: ResearchTrigger | null } = {}) {
+async function fixture(t: TestContext, input: {
+  researchTrigger?: ResearchTrigger | null;
+  setPermissionMode?: AgentSession['setPermissionMode'];
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-mention-gate-'));
   const store = new Store(dir);
   const prompts: Array<{ hooks: TurnHooks; result: ReturnType<typeof deferred<TurnResult>> }> = [];
@@ -54,6 +57,7 @@ async function fixture(t: TestContext, input: { researchTrigger?: ResearchTrigge
       const session: AgentSession = {
         agentSessionId: 'controlled-session',
         setSessionHooks: () => {},
+        ...(input.setPermissionMode ? { setPermissionMode: input.setPermissionMode } : {}),
         prompt: async (_input, hooks) => { prompts.push({ hooks, result }); return result.promise; },
         cancel: async () => { result.resolve({ stopReason: 'cancelled' }); },
         close: async () => { result.resolve({ stopReason: 'cancelled' }); },
@@ -173,6 +177,32 @@ test('explicit permission changes clear readonlyAuto and switching back to ask d
   const id = f.manager.pendingApprovals(f.thread.id)[0]!.approvalId;
   f.manager.resolveApproval(id, { optionId: 'allow-once' });
   await pending;
+  turn.result.resolve({ stopReason: 'end_turn' });
+});
+
+test('a hanging live permission switch disarms the gate before the adapter acknowledges it', async t => {
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const f = await fixture(t, {
+    setPermissionMode: async () => { entered.resolve(undefined); await release.promise; },
+  });
+  const turn = await f.start(true);
+  const updating = f.manager.updateThread(f.thread.id, { permissionMode: 'full_access' });
+  await entered.promise;
+
+  const disarmed = f.store.getThread(f.thread.id)!.researchTrigger!;
+  assert.equal(disarmed.readonlyAuto, undefined, 'the flag is persisted before awaiting setPermissionMode');
+  assert.equal(disarmed.phrase, '请查一下');
+
+  const pending = turn.hooks.requestApproval(READ_ONLY);
+  await f.waitFor(() => f.manager.pendingApprovals(f.thread.id).length === 1);
+  const id = f.manager.pendingApprovals(f.thread.id)[0]!.approvalId;
+  f.manager.resolveApproval(id, { optionId: 'allow-once' });
+  await pending;
+
+  release.resolve(undefined);
+  await updating;
+  assert.equal(f.store.getThread(f.thread.id)!.permissionMode, 'full_access');
   turn.result.resolve({ stopReason: 'end_turn' });
 });
 

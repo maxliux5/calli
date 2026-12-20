@@ -124,6 +124,37 @@ test('counts only requests and pushes that reach the person, with repeat and pen
   }
 });
 
+test('readonly gate approvals are automatic and never counted as human interruptions', () => {
+  const f = fixture();
+  try {
+    addThread(f.store, 'main');
+    addEvent(f.store, 'main', 't1', 'approval.request', {
+      approvalId: 'gate-request-flag', title: 'git status', autoResolved: true,
+    }, at(0, 10));
+    addEvent(f.store, 'main', 't1', 'approval.resolved', {
+      approvalId: 'gate-request-flag', decision: { optionId: 'allow-once' }, answeredBy: { kind: 'readonly_gate' },
+    }, at(0, 10, 1));
+    addEvent(f.store, 'main', 't1', 'approval.request', {
+      approvalId: 'gate-request-answer', title: 'rm -rf out',
+    }, at(0, 10, 2));
+    addEvent(f.store, 'main', 't1', 'approval.resolved', {
+      approvalId: 'gate-request-answer', decision: { optionId: 'reject-once' }, answeredBy: { kind: 'readonly_gate' },
+    }, at(0, 10, 3));
+    addEvent(f.store, 'main', 't1', 'approval.request', {
+      approvalId: 'human-request', title: 'python3 -c inline',
+    }, at(0, 10, 4));
+
+    const report = readNorthStar(f.store, { now: NOW_MS, mainThreadId: 'main', push: pushHistory() });
+    assert.equal(report.interruptions.approvals, 1, 'only the uncertain human request counts');
+    assert.equal(report.interruptions.questions, 0);
+    assert.equal(report.interruptions.total, 1);
+    assert.equal(report.interruptions.pendingApprovals.count, 1, 'the uncertain request still waits');
+    assert.ok((report.interruptions.pendingApprovals.oldestWaitSec ?? 0) > 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test('availability splits by scope and agent, classifies failures and keeps an empty rate null', () => {
   const f = fixture();
   const empty = fixture();

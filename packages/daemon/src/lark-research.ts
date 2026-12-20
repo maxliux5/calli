@@ -85,9 +85,9 @@ type RemoteJob = Job & {
 type RemoteAgent = {
   id: string;
   available?: boolean;
-  capabilities?: { images?: boolean; permissionModes?: readonly string[]; workModes?: readonly string[] };
+  capabilities?: { images?: boolean; approvals?: boolean; permissionModes?: readonly string[]; workModes?: readonly string[] };
 };
-type PermissionCapability = { permissionModes?: readonly string[]; workModes?: readonly string[] };
+type PermissionCapability = { approvals?: boolean; permissionModes?: readonly string[]; workModes?: readonly string[] };
 export type MentionThreadOptions = {
   permissionMode?: 'ask' | 'auto_edit' | 'full_access';
   workMode?: 'plan';
@@ -116,7 +116,14 @@ export function mentionResearchThreadOptions(
       return ask();
     case 'auto_edit':
       if (modes.includes('auto_edit')) return { permissionMode: 'auto_edit' };
-      if (modes.length === 0) return {};
+      // Unknown capabilities must not fall through to the thread's global default, which may be
+      // full access. Only an explicitly advertised empty list can use the agent's own default.
+      if (agent.permissionModes === undefined) throw new Error('research_permission_unavailable');
+      if (modes.length === 0) {
+        if (agent.approvals !== false) return {};
+        if (agent.workModes?.includes('plan')) return { workMode: 'plan' };
+        throw new Error('research_permission_unavailable');
+      }
       if (modes.includes('ask')) return { permissionMode: 'ask' };
       throw new Error('research_permission_unavailable');
     case 'full_access':

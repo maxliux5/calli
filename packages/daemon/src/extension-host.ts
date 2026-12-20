@@ -577,7 +577,7 @@ export class ExtensionHost {
       case 'input.request': {
         // A request that arrives already answered (full access approves a plan itself) waits for
         // nobody, so no attention is raised for it — the thread just goes on.
-        if (!ev.data.auto) {
+        if (!ev.data.auto && ev.data.autoResolved !== true) {
           const wait = this.waitOf(ev);
           if (wait) this.publish('attention.raised', { wait }, ev.seq);
         }
@@ -587,7 +587,9 @@ export class ExtensionHost {
       case 'approval.resolved':
       case 'input.resolved': {
         const wait = this.waitOf(ev);
-        if (wait) this.publish('attention.resolved', { wait, how: resolution(ev) }, ev.seq);
+        const answeredBy = ev.data.answeredBy as { kind?: string } | undefined;
+        const readonlyGate = ev.type === 'approval.resolved' && answeredBy?.kind === 'readonly_gate';
+        if (wait && !readonlyGate) this.publish('attention.resolved', { wait, how: resolution(ev) }, ev.seq);
         if (wait && wait.kind !== 'approval') this.inputKinds.delete(wait.id);
         this.announce(ev.threadId, ev.seq);
         return;

@@ -1573,7 +1573,11 @@ export class PushService {
       this.waits.get(threadId)?.delete(resolvedId);
       this.manager.personal.supervision.clearFallbackTimer(resolvedId);
       this.manager.topicSupervision.clearFallbackTimer(resolvedId);
-      if (resolvedId) void this.onInteractionResolved(resolvedId, ev);
+      const answeredBy = ev.data.answeredBy as { kind?: string } | undefined;
+      const gateWithoutCard = ev.type === 'approval.resolved'
+        && answeredBy?.kind === 'readonly_gate' && !this.openCards.has(resolvedId);
+      // Gate events have no Feishu card. Recording their ids would only evict real resolutions.
+      if (resolvedId && !gateWithoutCard) void this.onInteractionResolved(resolvedId, ev);
       return;
     }
 

@@ -3028,6 +3028,9 @@ export class ThreadManager {
       if (thread.researchTrigger?.readonlyAuto === true) {
         const { readonlyAuto: _readonlyAuto, ...researchTrigger } = thread.researchTrigger;
         patch.researchTrigger = researchTrigger;
+        // Disarm before awaiting the adapter: an approval arriving while the session switches
+        // modes must not read the stale flag and auto-resolve after the person took control.
+        this.store.updateThread(id, { researchTrigger });
       }
       // A live session switches now; otherwise the next session starts with the new level.
       const session = this.sessions.get(id);
