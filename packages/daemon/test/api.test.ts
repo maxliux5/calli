@@ -1091,6 +1091,10 @@ test('import: Codex reads just the chosen session and rechecks its directory and
 
 test('import: sessions the agent already has are listed, and only those in allowed directories', async () => {
   const outside = mkdtempSync(join(tmpdir(), 'calli-test-outside-'));
+  const worktree = join(workdir, '.worktrees', 'ci-fix');
+  const evalRun = join(workdir, 'kuka-eval', 'runs', '20261209', 'q2_debug', 'workspace');
+  mkdirSync(worktree, { recursive: true });
+  mkdirSync(evalRun, { recursive: true });
   try {
     writeFileSync(
       process.env.FAKE_ACP_SESSIONS_FILE!,
@@ -1100,6 +1104,8 @@ test('import: sessions the agent already has are listed, and only those in allow
         { sessionId: 'hist-elsewhere', cwd: outside, title: 'Not ours', updatedAt: '2026-03-03T10:00:00.000Z' },
         { sessionId: 'hist-gone', cwd: join(workdir, 'deleted-since'), title: 'Directory removed', updatedAt: null },
         { sessionId: 'hist-c', cwd: workdir, title: '', updatedAt: null },
+        { sessionId: 'hist-worktree-noise', cwd: worktree, title: 'CI worktree', updatedAt: '2026-03-06T10:00:00.000Z' },
+        { sessionId: 'hist-eval-noise', cwd: evalRun, title: 'Evaluation worker', updatedAt: '2026-03-07T10:00:00.000Z' },
       ]),
     );
     const res = await api('/api/agents/claude/sessions');
@@ -3673,4 +3679,28 @@ test('outputs diff references read each call through history detail using the ca
     assert.deepEqual(body.content, [{ type: 'diff', path: edit.path, oldText: edit.oldText, newText: edit.newText }]);
     assert.equal(body.output, undefined);
   }
+});
+
+test('import: noise stays out of the list until explicitly imported, then its thread keeps it visible', async () => {
+  const tree = join(workdir, '.worktrees', 'explicit-import');
+  mkdirSync(tree, { recursive: true });
+  writeFileSync(process.env.FAKE_ACP_SESSIONS_FILE!, JSON.stringify([
+    { sessionId: 'hist-noise-explicit', cwd: tree, title: 'Automated branch', updatedAt: '2026-03-08T10:00:00.000Z' },
+    { sessionId: 'hist-normal-explicit', cwd: workdir, title: 'Normal project', updatedAt: '2026-03-09T10:00:00.000Z' },
+  ]));
+
+  const before = await (await api('/api/agents/claude/sessions')).json() as Array<{ id: string; threadId: string | null }>;
+  assert.deepEqual(before.map((s) => s.id), ['hist-normal-explicit']);
+
+  // Naming the session explicitly still imports it; the filter only cleans the lists.
+  const imported = await api('/api/threads/import', {
+    method: 'POST',
+    body: JSON.stringify({ agent: 'claude', sessionId: 'hist-noise-explicit' }),
+  });
+  assert.equal(imported.status, 201);
+  const thread = await imported.json() as { id: string };
+
+  const after = await (await api('/api/agents/claude/sessions')).json() as Array<{ id: string; threadId: string | null }>;
+  const row = after.find((s) => s.id === 'hist-noise-explicit');
+  assert.equal(row?.threadId, thread.id, 'an imported noise session is allowed back with its thread id');
 });

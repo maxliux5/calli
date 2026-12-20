@@ -73,7 +73,7 @@ import { aggregateThreadStats, statsOfTrace, type ThreadStats, type TurnStatsRow
 import { askedText } from './util.js';
 import { MessageEdits } from './message-edits.js';
 import { addWorktree, classifyWorkCategory, inferWorkCategory, firstWorkSlug, isPlaceholderBranch, pickAvailableBranch, removeWorktree, renameWorktreeBranch as renameGitWorktreeBranch, countChanges, findCheckout, initRepository, samePath, worktreeDirectoryLeaf, worktreeLeftovers, worktreeRepoMain, WORK_CATEGORIES, type Checkout, type Worktree, type WorkCategory } from './worktrees.js';
-import { isProbeSession } from './local-sessions.js';
+import { isNoiseExternalSession } from './local-sessions.js';
 import {
   AutoCompactGovernor,
   decideCompaction,
@@ -937,7 +937,9 @@ export class ThreadManager {
     const allowed = new Map<string, boolean>();
     const workdirs = this.workdirs;
     return sessions
-      .filter((s) => !isProbeSession(s.title))
+      // An imported conversation stays visible even under an automatically generated directory;
+      // only sessions nobody has brought in yet are noise.
+      .filter((s) => !isNoiseExternalSession(s, workdirs) || !!this.store.findThreadByAgentSession(agent, s.id))
       // A session whose directory has since been removed cannot be continued, so it is not offered.
       .filter((s) => {
         if (!allowed.has(s.cwd)) allowed.set(s.cwd, !!s.cwd && isWithinWorkdirs(s.cwd, workdirs) && isDirectory(s.cwd));
@@ -961,7 +963,10 @@ export class ThreadManager {
     if (!adapter.capabilities.history) throw new HttpError(400, `${agent} has no session history to import`);
     const summary = adapter.getSession
       ? await adapter.getSession(sessionId)
-      : (await this.listAgentSessions(agent)).find((s) => s.id === sessionId);
+      : adapter.listSessions
+        // An explicit import names the session; the noise filter belongs to the lists, not here.
+        ? (await adapter.listSessions()).find((s) => s.id === sessionId)
+        : (await this.listAgentSessions(agent)).find((s) => s.id === sessionId);
     if (!summary || summary.id !== sessionId || !summary.cwd || !isWithinWorkdirs(summary.cwd, this.workdirs) || !isDirectory(summary.cwd)) {
       throw new HttpError(404, 'session not found, or it is outside the allowed workdirs');
     }

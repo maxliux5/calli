@@ -2758,6 +2758,8 @@ export const zh = {
   'sidebar.failed': '出错了',
   'sidebar.snoozedNote': (time: string) => `稍后 ${time} 回来`,
   'sidebar.externalHint': '这台机器上已有的会话，点一下接进来继续',
+  'sidebar.externalSearchHeading': '本机会话',
+  'sidebar.externalSearchFailed': '本机会话搜索失败。',
   'sidebar.externalImporting': '接入中…',
   'sidebar.externalFailed': (title: string) => `接入「${title}」失败`,
   'sidebar.moreExternal': '显示更多本机会话',

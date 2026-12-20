@@ -14,7 +14,7 @@ const read = (path: string) => readFileSync(join(src, path), 'utf8');
 const lines = (text: string) => text.split('\n').length;
 
 const BUDGET = {
-  'App.tsx': 3800,
+  'App.tsx': 3736,
   'styles.css': 15495,
 };
 

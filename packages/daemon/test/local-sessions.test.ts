@@ -8,7 +8,7 @@ import type { Server } from 'node:http';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
 import { createHttpServer } from '../src/http.js';
-import { LocalSessions } from '../src/local-sessions.js';
+import { LocalSessions, isNoiseExternalSession } from '../src/local-sessions.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const TOKEN = 'test-token-0123456789';
@@ -60,6 +60,84 @@ function givenSessions(): void {
     { sessionId: 's-nodate', cwd: workdir, title: 'No date', updatedAt: null },
   ]));
 }
+
+test('noise filter removes automation and temp directories by path segment, not by loose prefix', () => {
+  const noisy = [
+    '/home/u/loopx/.worktrees/ci-fix-1',
+    '/home/u/loopx/.worktrees',
+    '/home/u/loopx/.git/worktrees/ci-fix-1',
+    '/data/workdir/kuka-eval/runs/20261209-121620/q2_debug/workspace',
+    '/data/evals/runs/run-1/workspace',
+    '/data/benchmarks/runs/run-2',
+    '/data/benchmark/runs/run-3/workspace',
+    '/tmp/calli-scratch/project',
+    join(tmpdir(), 'calli-unconfigured-temp', 'workspace'),
+    'C:\\work\\repo\\.worktrees\\ci-fix',
+  ];
+  for (const cwd of noisy) {
+    assert.equal(isNoiseExternalSession({ cwd, title: 'automated' }), true, cwd);
+  }
+  assert.equal(isNoiseExternalSession({ cwd: '/home/u/repo', title: ' /usage ' }), true);
+
+  const ordinary = [
+    '/home/u/project/workspace',
+    '/home/u/kuka-eval',
+    '/home/u/kuka-eval/runs-archive/run-1',
+    '/home/u/.worktrees-other/project',
+    '/home/u/repo/.github/workflows',
+  ];
+  for (const cwd of ordinary) {
+    assert.equal(isNoiseExternalSession({ cwd, title: 'real work' }), false, cwd);
+  }
+
+  // The tests and temporary demo hubs explicitly own a mkdtemp workdir. That root and its
+  // ordinary children stay, while generated worktree/eval directories below it are still noise.
+  assert.equal(isNoiseExternalSession({ cwd: workdir, title: 'real work' }, [workdir]), false);
+  assert.equal(isNoiseExternalSession({ cwd: join(workdir, 'app'), title: 'real work' }, [workdir]), false);
+  assert.equal(isNoiseExternalSession({ cwd: join(workdir, '.worktrees', 'ci'), title: 'real work' }, [workdir]), true);
+  assert.equal(isNoiseExternalSession({ cwd: join(workdir, 'kuka-eval', 'runs', 'r1', 'workspace'), title: 'real work' }, [workdir]), true);
+  // A broad root such as "/" does not make every /tmp path an explicitly chosen temp workdir.
+  assert.equal(isNoiseExternalSession({ cwd: '/tmp/calli-scratch/project', title: 'real work' }, ['/']), true);
+});
+
+test('the scan leaves generated worktree and evaluation-run sessions out of the cache', async () => {
+  const clean = join(workdir, 'clean');
+  const tree = join(workdir, '.worktrees', 'ci-fix');
+  const evalRun = join(workdir, 'kuka-eval', 'runs', '20261209', 'q2_debug', 'workspace');
+  for (const dir of [clean, tree, evalRun]) mkdirSync(dir, { recursive: true });
+  imported = new Map<string, string>();
+  writeFileSync(sessionsFile, JSON.stringify([
+    { sessionId: 's-clean', cwd: clean, title: 'Human project', updatedAt: '2026-04-01T10:00:00.000Z' },
+    { sessionId: 's-tree', cwd: tree, title: 'CI branch', updatedAt: '2026-04-02T10:00:00.000Z' },
+    { sessionId: 's-eval', cwd: evalRun, title: 'Evaluation worker', updatedAt: '2026-04-03T10:00:00.000Z' },
+  ]));
+  await scanner.scan();
+  assert.deepEqual(scanner.page(100, null).sessions.map((s) => s.sessionId), ['s-clean']);
+});
+
+test('page query requires every term in the title or cwd and still paginates by cursor', async () => {
+  mkdirSync(join(workdir, 'app'), { recursive: true });
+  imported = new Map<string, string>();
+  writeFileSync(sessionsFile, JSON.stringify([
+    { sessionId: 'q-one', cwd: workdir, title: 'needle alpha', updatedAt: '2026-04-01T10:00:00.000Z' },
+    { sessionId: 'q-two', cwd: join(workdir, 'app'), title: 'needle beta', updatedAt: '2026-04-02T10:00:00.000Z' },
+    { sessionId: 'q-other', cwd: workdir, title: 'unrelated', updatedAt: '2026-04-03T10:00:00.000Z' },
+  ]));
+  await scanner.scan();
+
+  assert.deepEqual(scanner.page(100, null, ' NEEDLE ').sessions.map((s) => s.sessionId), ['q-two', 'q-one']);
+  assert.deepEqual(scanner.page(100, null, 'needle app').sessions.map((s) => s.sessionId), ['q-two'], 'terms may be split across title and cwd');
+  assert.deepEqual(scanner.page(100, null, 'NEEDLE ALPHA').sessions.map((s) => s.sessionId), ['q-one']);
+  assert.deepEqual(scanner.page(100, null, 'needle missing').sessions, []);
+  assert.deepEqual(scanner.page(100, null, '   '), scanner.page(100, null), 'blank query keeps the old behavior');
+
+  const first = scanner.page(1, null, 'needle');
+  assert.deepEqual(first.sessions.map((s) => s.sessionId), ['q-two']);
+  assert.ok(first.nextCursor);
+  const second = scanner.page(1, first.nextCursor, 'needle');
+  assert.deepEqual(second.sessions.map((s) => s.sessionId), ['q-one']);
+  assert.equal(second.nextCursor, null);
+});
 
 test('the scan lists this machine\'s sessions: newest first, only in existing allowed directories', async () => {
   givenSessions();
@@ -186,8 +264,9 @@ test('a failing agent keeps its last list; the rest of the scan is unaffected', 
   assert.equal(scanner.page(100, null).sessions.length, 4);
 });
 
-test('GET /api/local-sessions serves a page and keeps the scan fresh', async () => {
+test('GET /api/local-sessions serves a page, filters by q, and keeps the scan fresh', async () => {
   givenSessions();
+  await scanner.scan();
   const server = createHttpServer({ manager: fakeManager(), token: TOKEN, webDir: null, version: 'test', localSessions: scanner });
   await listen(server);
   const root = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -202,6 +281,10 @@ test('GET /api/local-sessions serves a page and keeps the scan fresh', async () 
     const rest = await next.json() as { sessions: Array<{ sessionId: string }>; nextCursor: string | null };
     assert.equal(rest.sessions.length, 2);
     assert.equal(rest.nextCursor, null);
+    const found = await fetch(root + `/api/local-sessions?q=${encodeURIComponent('newer app')}`, { headers: auth });
+    assert.equal(found.status, 200);
+    const filtered = await found.json() as { sessions: Array<{ sessionId: string }> };
+    assert.deepEqual(filtered.sessions.map((s) => s.sessionId), ['s-new']);
   } finally {
     server.close();
   }

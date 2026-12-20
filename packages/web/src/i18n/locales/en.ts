@@ -2759,6 +2759,8 @@ export const en: Messages = {
   'sidebar.failed': 'Failed',
   'sidebar.snoozedNote': (time: string) => `Back at ${time}`,
   'sidebar.externalHint': 'A conversation this machine already has; click to bring it in and continue',
+  'sidebar.externalSearchHeading': 'Local sessions',
+  'sidebar.externalSearchFailed': 'Could not search local conversations.',
   'sidebar.externalImporting': 'Bringing in…',
   'sidebar.externalFailed': (title: string) => `Could not bring in “${title}”`,
   'sidebar.moreExternal': 'Show more local conversations',

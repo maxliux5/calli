@@ -2755,6 +2755,8 @@ export const ja: Messages = {
   'sidebar.failed': 'エラー',
   'sidebar.snoozedNote': (time: string) => `${time} に再通知`,
   'sidebar.externalHint': 'このマシンにある会話。クリックで取り込んで続けます',
+  'sidebar.externalSearchHeading': 'ローカルの会話',
+  'sidebar.externalSearchFailed': 'ローカルの会話を検索できませんでした。',
   'sidebar.externalImporting': '取り込み中…',
   'sidebar.externalFailed': (title: string) => `「${title}」を取り込めませんでした`,
   'sidebar.moreExternal': 'ローカルの会話をさらに表示',

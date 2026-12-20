@@ -2418,10 +2418,11 @@ export class Api {
   }
 
   /** This machine's agent sessions that are not threads here, newest first, one page at a time. */
-  localSessions(cursor?: string | null, limit = 60): Promise<LocalSessionPage> {
-    const query = new URLSearchParams({ limit: String(limit) });
-    if (cursor) query.set('cursor', cursor);
-    return this.request('GET', `/api/local-sessions?${query}`);
+  localSessions(cursor?: string | null, limit = 60, query?: string | null): Promise<LocalSessionPage> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (cursor) params.set('cursor', cursor);
+    if (query?.trim()) params.set('q', query.trim());
+    return this.request('GET', `/api/local-sessions?${params}`);
   }
 
   /** This machine's tokens by minute, model and launcher, read off the agents' transcripts. */

@@ -1172,7 +1172,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'GET' && path === '/api/local-sessions') {
       if (!localSessions) throw new HttpError(404, 'this daemon does not list local sessions');
       localSessions.ensureFresh();
-      return sendJson(res, 200, localSessions.page(url.searchParams.get('limit'), url.searchParams.get('cursor')));
+      return sendJson(res, 200, localSessions.page(url.searchParams.get('limit'), url.searchParams.get('cursor'), url.searchParams.get('q')));
     }
 
     // GET /api/machine-usage?hours=1|24|168&model=&launcher=: this machine's tokens by minute,

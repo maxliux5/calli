@@ -1,10 +1,73 @@
 import { randomBytes } from 'node:crypto';
-import { appendFile, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, open, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { ForkPoint } from './types.js';
 
 /** What Claude writes into its session as a user message when the user stops it. */
 const INTERRUPT_NOTE = /^\[Request interrupted by user( for tool use)?\]$/;
+
+const DIALOGUE_TAIL = 64 * 1024;
+const DIALOGUE_TAIL_EXTENDED = 256 * 1024;
+
+/**
+ * The timestamp of the last real user/assistant record. Claude appends metadata records without
+ * timestamps (`cost-state`, `last-prompt`, `mode`, …), and those writes update the file's mtime;
+ * the mtime therefore says when a background bookkeeping write happened, not when anybody last
+ * talked to the agent. Damaged lines and sidechain entries are skipped.
+ */
+export function claudeLastDialogueTimestamp(jsonlText: string): string | null {
+  const lines = jsonlText.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue; // a torn line at the edge of the read, or a partially written record
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const record = entry as { type?: unknown; timestamp?: unknown; isSidechain?: unknown };
+    if (record.isSidechain === true) continue;
+    if (record.type !== 'user' && record.type !== 'assistant') continue;
+    if (typeof record.timestamp !== 'string' || !Number.isFinite(Date.parse(record.timestamp))) continue;
+    return record.timestamp;
+  }
+  return null;
+}
+
+async function readTail(handle: FileHandle, size: number, length: number): Promise<string> {
+  const start = Math.max(0, size - length);
+  const buffer = Buffer.alloc(size - start);
+  let read = 0;
+  while (read < buffer.length) {
+    const result = await handle.read(buffer, read, buffer.length - read, start + read);
+    if (result.bytesRead === 0) break;
+    read += result.bytesRead;
+  }
+  return buffer.subarray(0, read).toString('utf8');
+}
+
+/**
+ * Reads only the tail of a transcript: 64 KiB first, then 256 KiB when a long run of metadata
+ * records pushed the last dialogue beyond it. A large log is never read in full, and any I/O
+ * problem leaves the caller with the agent's original timestamp.
+ */
+export async function readClaudeLastDialogueTimestamp(sessionPath: string): Promise<string | null> {
+  let handle: FileHandle | null = null;
+  try {
+    handle = await open(sessionPath, 'r');
+    const { size } = await handle.stat();
+    const first = await readTail(handle, size, DIALOGUE_TAIL);
+    const found = claudeLastDialogueTimestamp(first);
+    if (found || size <= DIALOGUE_TAIL) return found;
+    return claudeLastDialogueTimestamp(await readTail(handle, size, DIALOGUE_TAIL_EXTENDED));
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
 
 interface Entry {
   type?: string;

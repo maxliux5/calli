@@ -1,4 +1,5 @@
 import { stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import type { AgentAdapter, AgentSessionSummary } from './adapters/types.js';
 import { isWithinWorkdirs } from './workdirs.js';
 
@@ -41,6 +42,46 @@ export interface LocalSessionsDeps {
  */
 export function isProbeSession(title: string): boolean {
   return title.trim() === '/usage';
+}
+
+const EVAL_RUN_DIR = /(?:^|\/)(?:eval|evals|benchmarks?|[^/]+-eval)\/runs\/[^/]+(?:\/|$)/i;
+
+function slashPath(path: string): string {
+  return path.replace(/\\/g, '/');
+}
+
+/** A path inside `dir`, compared by whole segments rather than as a string prefix. */
+function withinPath(path: string, dir: string): boolean {
+  const target = slashPath(path).replace(/\/+$/, '');
+  const root = slashPath(dir).replace(/\/+$/, '');
+  if (!root) return target.startsWith('/');
+  return target === root || target.startsWith(`${root}/`);
+}
+
+/** Scratch roots that say nothing about the projects a person chose to work in. */
+function isSystemTempPath(path: string): boolean {
+  const roots = [tmpdir(), '/tmp', '/private/tmp', '/var/folders', '/private/var/folders'];
+  return roots.some((root) => withinPath(path, root));
+}
+
+/**
+ * Sessions made by automation rather than by a person opening a CLI: worktree and git internals,
+ * batch evaluation run directories, and throwaway temp directories. A temp directory the hub
+ * itself was explicitly asked to use as a workdir is not noise: tests and temporary demos run
+ * there. `workdirs` are the configured roots that contain the session; without them every system
+ * temp path is treated as noise.
+ */
+export function isNoiseExternalSession(session: { cwd: string; title: string }, workdirs?: readonly string[]): boolean {
+  if (isProbeSession(session.title)) return true;
+  const cwd = slashPath(session.cwd);
+  const segments = cwd.split('/');
+  if (segments.includes('.worktrees') || segments.includes('.git')) return true;
+  if (EVAL_RUN_DIR.test(cwd)) return true;
+  if (isSystemTempPath(cwd)) {
+    const explicitTempRoot = workdirs?.some((dir) => withinPath(cwd, dir) && isSystemTempPath(dir));
+    if (!explicitTempRoot) return true;
+  }
+  return false;
 }
 
 /** A request kicks a scan when the last one is older than this. Asking an agent costs a process,
@@ -130,7 +171,7 @@ export class LocalSessions {
         try {
           sessions = [];
           for (const s of await list()) {
-            if (!isProbeSession(s.title) && (await ok(s.cwd))) sessions.push({ agent: id, sessionId: s.id, cwd: s.cwd, title: s.title, updatedAt: s.updatedAt });
+            if (!isNoiseExternalSession(s, workdirs) && (await ok(s.cwd))) sessions.push({ agent: id, sessionId: s.id, cwd: s.cwd, title: s.title, updatedAt: s.updatedAt });
           }
           sessions.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
           sessions.length = Math.min(sessions.length, MAX_PER_AGENT);
@@ -147,17 +188,26 @@ export class LocalSessions {
    * A page of sessions that are not threads here, newest first. `cursor` is the previous page's
    * `nextCursor`: `<updatedAt>|<agent>/<sessionId>` of its last row (dated rows first; ones
    * without a date come last, with an empty date part). Sessions sharing a timestamp are told
-   * apart by their id, so a page boundary never repeats or skips one.
+   * apart by their id, so a page boundary never repeats or skips one. With `queryRaw`, every
+   * whitespace-separated term must occur in the title or directory, case-insensitively.
    */
-  page(limitRaw: unknown, cursorRaw: unknown): LocalSessionPage {
+  page(limitRaw: unknown, cursorRaw: unknown, queryRaw?: unknown): LocalSessionPage {
     const limit = Number.isFinite(Number(limitRaw)) ? Math.min(Math.max(Number(limitRaw), 1), 500) : 100;
     const cursor = typeof cursorRaw === 'string' && cursorRaw ? cursorRaw : null;
+    const terms = typeof queryRaw === 'string' ? queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
     const owners = this.deps.importedSessions();
     const all: ExternalSession[] = [];
     let scannedAt: string | null = null;
     for (const { at, sessions } of this.cache.values()) {
       if (scannedAt === null || at > Date.parse(scannedAt)) scannedAt = new Date(at).toISOString();
-      for (const session of sessions) if (!owners.has(session.sessionId)) all.push(session);
+      for (const session of sessions) {
+        if (owners.has(session.sessionId)) continue;
+        if (terms.length) {
+          const haystack = `${session.title}\0${session.cwd}`.toLowerCase();
+          if (!terms.every((term) => haystack.includes(term))) continue;
+        }
+        all.push(session);
+      }
     }
     const key = (s: ExternalSession) => `${s.updatedAt ?? ''}|${s.agent}/${s.sessionId}`;
     all.sort((a, b) => key(b).localeCompare(key(a)));

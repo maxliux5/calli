@@ -1,12 +1,12 @@
 import brandIcon from '../assets/calli.svg';
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type TouchEvent } from 'react';
-import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
+import type { ExternalSession, HostInfo, LocalSessionPage, SearchHit, Section, Thread } from '../api';
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, focusChildThreads, focusThreadTree, focusVisibleThreads, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, partitionWorkspaceStrip, projectDir, researchRowTitle, resolveWorkspaceRows, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, sliceResearchGroup, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadNeedsFocus, withExternalSessions, type ForkSubchatItem, type HostSource, type ResearchGroup, type SidebarRow, type WorkspaceFilterItem } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, compareBranches, externalThreadRow, focusChildThreads, focusThreadTree, focusVisibleThreads, forkGroupsByRoot, isHotFork, isHotTeamMember, locateThreadInSidebar, markTerms, navOverflow, partitionWorkspaceStrip, projectDir, researchRowTitle, resolveWorkspaceRows, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, sliceResearchGroup, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadNeedsFocus, type ForkSubchatItem, type HostSource, type ResearchGroup, type SidebarRow, type WorkspaceFilterItem } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
@@ -113,19 +113,10 @@ interface Props {
   onSearch?: (query: string) => Promise<SearchHit[]>;
   /** Opens the thread a found turn is in, at that turn. */
   onOpenHit?: (hit: SearchHit) => void;
-  /** This machine's agent sessions that are not threads yet; they mix into the list by time. */
-  external?: ExternalSession[];
-  /** `off`: this machine does not list them (an older daemon, or the demo). */
-  externalState?: 'off' | 'loading' | 'ready' | 'failed';
-  /** Opens one of them: import it and continue it as a thread. */
-  onImportExternal?: (session: ExternalSession) => void;
-  /** `agent:sessionId` of the session being imported; its row says so. */
-  importingExternal?: string | null;
-  /** Something went wrong reading the list or importing one: shown once, with a way to try again. */
-  externalError?: { message: string; retry?: () => void } | null;
-  /** More external sessions are known but not shown; the call brings the next page. */
-  moreExternal?: boolean;
-  onLoadMoreExternal?: () => void;
+  /** Searches this machine's agent sessions that are not threads yet; absent in demo and merged view. */
+  onSearchExternal?: (query: string, cursor?: string | null) => Promise<LocalSessionPage>;
+  /** Opens one of them: import it and continue it as a thread. Rejects to show the failure in place. */
+  onImportExternal?: (session: ExternalSession) => Promise<void> | void;
   /** Composer draft keys that currently hold unsent content, for the quiet grey draft dot. */
   draftKeys?: ReadonlySet<string>;
   /** A line over the list, such as the demo's way to connect. */
@@ -204,13 +195,8 @@ export function Sidebar({
   onOpenElsewhere,
   onSearch,
   onOpenHit,
-  external = [],
-  externalState = 'off',
+  onSearchExternal,
   onImportExternal,
-  importingExternal = null,
-  externalError = null,
-  moreExternal = false,
-  onLoadMoreExternal,
   draftKeys,
 }: Props) {
   const [search, setSearch] = useState('');
@@ -226,6 +212,42 @@ export function Sidebar({
     return () => { stale = true; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
+  // Unimported agent sessions are searched only on demand, never mixed into the default list.
+  // The scope goes into the result identity so a machine/merged-view switch cannot show stale rows.
+  const mergedView = merged !== null;
+  const externalScope = `${hostId ?? ''}\0${mergedView ? 'all' : 'one'}`;
+  const [externalResults, setExternalResults] = useState<{ for: string; scope: string; sessions: ExternalSession[]; cursor: string | null } | null>(null);
+  const [externalStatus, setExternalStatus] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
+  const [externalMore, setExternalMore] = useState<'idle' | 'loading' | 'failed'>('idle');
+  const [externalAttempt, setExternalAttempt] = useState(0);
+  const [externalImporting, setExternalImporting] = useState<string | null>(null);
+  const [externalImportError, setExternalImportError] = useState<ExternalSession | null>(null);
+  const externalSeq = useRef(0);
+  const searchExternalRef = useRef(onSearchExternal);
+  searchExternalRef.current = onSearchExternal;
+  const canSearchExternal = Boolean(onSearchExternal);
+  useEffect(() => {
+    const seq = ++externalSeq.current;
+    setExternalResults(null);
+    setExternalMore('idle');
+    setExternalImporting(null);
+    setExternalImportError(null);
+    if (!canSearchExternal || mergedView || query.length < 1) { setExternalStatus('idle'); return; }
+    let stale = false;
+    setExternalStatus('loading');
+    const timer = setTimeout(() => {
+      searchExternalRef.current?.(query, null).then((page) => {
+        if (stale || seq !== externalSeq.current) return;
+        setExternalResults({ for: query, scope: externalScope, sessions: page.sessions, cursor: page.nextCursor });
+        setExternalStatus('ready');
+      }).catch(() => {
+        if (!stale && seq === externalSeq.current) setExternalStatus('failed');
+      });
+    }, 220);
+    return () => { stale = true; clearTimeout(timer); };
+    // The callback identity changes with App renders; the ref above always calls the latest one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, externalScope, mergedView, externalAttempt, canSearchExternal]);
   // A team is open on its own while a member works or waits, or is the one on screen; a click overrides that.
   const [teamOpen, setTeamOpen] = useState<Map<string, boolean>>(new Map());
   // Research trigger groups: an explicit click overrides the default "peek only hot rows" state.
@@ -392,14 +414,14 @@ export function Sidebar({
     }
     return next;
   })();
-  const allWithExternal = merged ? threads : withExternalSessions(threads, external);
-  const withExternal = merged ? focusedThreads : withExternalSessions(focusedThreads, focusing ? [] : external);
+  // Every default view is Calli's own threads. Unimported local sessions appear only as their
+  // own search group below the list, so automation directories cannot flood the first screen.
   // Extract distinct project workspaces for single-row quick filtering with a "+N" overflow menu.
   // This list always starts from the full set: focus filters rows inside the picked project, never
   // removes the project itself and silently jumps back to All.
   const workspaces: WorkspaceFilterItem[] = (() => {
     const map = new Map<string, WorkspaceFilterItem>();
-    for (const thread of allWithExternal) {
+    for (const thread of threads) {
       if (thread.doneAt || thread.scratch || thread.archivedAt) continue;
       const dir = projectDir(thread);
       const key = dir.real;
@@ -415,7 +437,7 @@ export function Sidebar({
     }
     return [...map.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
   })();
-  const workspaceView = resolveWorkspaceRows(allWithExternal, withExternal, workspace, search);
+  const workspaceView = resolveWorkspaceRows(threads, focusedThreads, workspace, search);
   const activeWorkspace = workspaceView.active;
   const wsStripRef = useRef<HTMLDivElement>(null);
   const wsMeasureRef = useRef<HTMLDivElement>(null);
@@ -463,11 +485,17 @@ export function Sidebar({
     gap: 2,
     fallbackSlots: compact ? 3 : 2,
   });
-  const visibleExternal = workspaceView.rows;
-  const model = buildSidebar(visibleExternal, sections, search, selectedId, { forks: allForks, members: allMembers });
+  const visibleThreads = workspaceView.rows;
+  const model = buildSidebar(visibleThreads, sections, search, selectedId, { forks: allForks, members: allMembers });
   const focusedMerged = focusing && merged ? merged.map((source) => ({ ...source, threads: focusThreadTree(source.threads, focusNow) })) : merged;
   const mergedModel = focusedMerged ? buildMerged(focusedMerged, search, new Date(), selectedId, merged ?? undefined) : null;
-  const activity = byActivity && !mergedModel ? buildActivity(visibleExternal, search, new Date(), selectedId, { forks, members }, () => '', { forks: allForks, members: allMembers }) : null;
+  const activity = byActivity && !mergedModel ? buildActivity(visibleThreads, search, new Date(), selectedId, { forks, members }, () => '', { forks: allForks, members: allMembers }) : null;
+  const externalActive = canSearchExternal && !mergedView && query.length >= 1;
+  const externalForQuery = externalResults?.for === query && externalResults.scope === externalScope ? externalResults : null;
+  const externalSessions = externalForQuery?.sessions ?? [];
+  // No match is silence: the group appears only with rows, while loading, or with a failure to retry.
+  const showExternalSearch = externalActive
+    && (externalStatus === 'loading' || externalStatus === 'failed' || externalSessions.length > 0);
   // Out of their project groups, rows say where they are and what was asked last.
   const flat = byActivity || Boolean(mergedModel);
   // The machine on screen being down hides its list, unless every machine is listed.
@@ -475,12 +503,12 @@ export function Sidebar({
   const wanted = sidebarAttentionCount(threads, selectedId, { members: allMembers, forks: allForks });
   const mergedForksByHost = focusedMerged ? new Map(focusedMerged.map((s) => [s.hostId, forkGroupsByRoot(s.threads)])) : null;
   const mergedMembersByHost = focusedMerged ? new Map(focusedMerged.map((s) => [s.hostId, teamMembersByRoot(s.threads)])) : null;
-  const focusHasRows = mergedModel ? (merged ?? []).some((source) => source.threads.length > 0) : allWithExternal.length > 0;
+  const focusHasRows = mergedModel ? (merged ?? []).some((source) => source.threads.length > 0) : threads.length > 0;
   const focusEmpty = focusing
     && focusHasRows
     && !loading
     && !(merged ?? []).some((source) => source.state === 'loading')
-    && (mergedModel ? mergedModel.groups.length === 0 : visibleExternal.length === 0);
+    && (mergedModel ? mergedModel.groups.length === 0 : visibleThreads.length === 0);
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
 
@@ -720,22 +748,63 @@ export function Sidebar({
     );
   };
 
+  const loadMoreExternal = () => {
+    const current = externalResults;
+    const search = searchExternalRef.current;
+    if (!current?.cursor || !search || externalMore === 'loading') return;
+    const seq = externalSeq.current;
+    setExternalMore('loading');
+    search(current.for, current.cursor).then((page) => {
+      if (seq !== externalSeq.current) return;
+      setExternalResults((prev) => {
+        if (!prev || prev.for !== current.for || prev.scope !== current.scope) return prev;
+        const seen = new Set(prev.sessions.map((s) => `${s.agent}:${s.sessionId}`));
+        const added = page.sessions.filter((s) => !seen.has(`${s.agent}:${s.sessionId}`));
+        return { ...prev, sessions: [...prev.sessions, ...added], cursor: page.nextCursor };
+      });
+      setExternalMore('idle');
+    }).catch(() => {
+      if (seq === externalSeq.current) setExternalMore('failed');
+    });
+  };
+
+  const importExternalSession = async (session: ExternalSession) => {
+    if (!onImportExternal || externalImporting !== null) return;
+    const key = `${session.agent}:${session.sessionId}`;
+    const seq = externalSeq.current;
+    setExternalImporting(key);
+    setExternalImportError(null);
+    try {
+      await onImportExternal(session);
+      if (seq === externalSeq.current) {
+        setExternalResults((prev) => prev ? {
+          ...prev,
+          sessions: prev.sessions.filter((s) => `${s.agent}:${s.sessionId}` !== key),
+        } : prev);
+      }
+    } catch {
+      if (seq === externalSeq.current) setExternalImportError(session);
+    } finally {
+      // A query/scope switch already cleared the busy state; do not clear a newer import's row.
+      if (seq === externalSeq.current) setExternalImporting(null);
+    }
+  };
+
   /**
-   * A conversation an agent on this machine already has, sitting among the threads by its time.
-   * Quieter than a thread (nothing is running): reading it is free, opening it imports it, which
-   * takes a moment and can fail — both said on the row, in place.
+   * A conversation found through local-session search. It looks quieter than a thread: opening
+   * it imports it, which takes a moment and can fail — both said in place.
    */
   const externalRow = (thread: Thread) => {
     const session = thread.external!;
     const key = `${session.agent}:${session.sessionId}`;
-    const busy = importingExternal === key;
+    const busy = externalImporting === key;
     const agent = agentById.get(session.agent);
     return (
       <div key={thread.id} className="thread-row external">
         <button
           className="thread-item"
-          disabled={importingExternal !== null}
-          onClick={() => onImportExternal?.(session)}
+          disabled={externalImporting !== null || !onImportExternal}
+          onClick={() => void importExternalSession(session)}
           title={t('sidebar.externalHint')}
         >
           <span className="thread-text">
@@ -1418,26 +1487,49 @@ export function Sidebar({
         )}
         {!down && groups}
         {!down && doneSearchFold}
-        {/* Reading the machine's sessions, or importing one, went wrong: said here, where the rows
-            are, with a way to try again. Cleared by the next attempt. */}
-        {!down && !mergedModel && externalError && (
-          <p className="group-empty external-error" role="alert">
-            {externalError.message}
-            {externalError.retry && (
-              <>
-                {' '}
-                <button type="button" className="text-btn" onClick={externalError.retry}>
+        {/* Local conversations are a search result, like full-text hits, not part of the default list. */}
+        {!down && !mergedModel && showExternalSearch && (
+          <section className="search-hits external-search" aria-label={t('sidebar.externalSearchHeading')}>
+            <div className="search-hits-head">{t('sidebar.externalSearchHeading')}</div>
+            {externalStatus === 'loading' && externalSessions.length === 0 && (
+              <p className="group-empty" role="status">{t('sidebar.searching')}</p>
+            )}
+            {externalStatus === 'failed' && (
+              <p className="group-empty external-error" role="alert">
+                {t('sidebar.externalSearchFailed')}{' '}
+                <button type="button" className="text-btn" onClick={() => setExternalAttempt((n) => n + 1)}>
                   {t('common.retry')}
                 </button>
-              </>
+              </p>
             )}
-          </p>
-        )}
-        {/* The machine may hold far more sessions than this: shown a page at a time, more on ask. */}
-        {!down && !mergedModel && moreExternal && onLoadMoreExternal && !search.trim() && (
-          <button type="button" className="sidebar-more-sessions" onClick={onLoadMoreExternal}>
-            {t('sidebar.moreExternal')}
-          </button>
+            {externalSessions.map((session) => externalRow(externalThreadRow(session)))}
+            {externalImportError && (
+              <p className="group-empty external-error" role="alert">
+                {t('sidebar.externalFailed', externalImportError.title || externalImportError.cwd)}{' '}
+                <button type="button" className="text-btn" onClick={() => void importExternalSession(externalImportError)}>
+                  {t('common.retry')}
+                </button>
+              </p>
+            )}
+            {externalMore === 'failed' && (
+              <p className="group-empty external-error" role="alert">
+                {t('sidebar.externalSearchFailed')}{' '}
+                <button type="button" className="text-btn" onClick={loadMoreExternal}>
+                  {t('common.retry')}
+                </button>
+              </p>
+            )}
+            {externalForQuery?.cursor && (
+              <button
+                type="button"
+                className="sidebar-more-sessions"
+                onClick={loadMoreExternal}
+                disabled={externalMore === 'loading'}
+              >
+                {externalMore === 'loading' ? t('sidebar.searching') : t('sidebar.moreExternal')}
+              </button>
+            )}
+          </section>
         )}
         {!down && onSearch && query.length >= SEARCH_MIN && (
           <section className="search-hits" aria-label={t('sidebar.inConversations')}>

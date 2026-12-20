@@ -7,7 +7,7 @@ import { readTraexModelStatus } from './traex.js';
 import { ferryModelKey, readFerryQueueObservations } from './ferry.js';
 import type { UsageSample } from '../telemetry.js';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -16,10 +16,10 @@ import { CLAUDE_ICON } from './icons.js';
 import { titlePlan } from './plans.js';
 import type { JsonRpcPeer } from './jsonrpc.js';
 import { installJsonMcpServer, jsonMcpServers, removeJsonMcpServer } from '../mcp-format.js';
-import { claudeForkPoints, writeClaudeTitle } from './claude-history.js';
+import { claudeForkPoints, readClaudeLastDialogueTimestamp, writeClaudeTitle } from './claude-history.js';
 import { configDirectory, findSessionFile, quoteArg } from './session-location.js';
 import { claudeSystemPromptLine, scanJsonl } from './system-prompt.js';
-import type { DiscoveredAccount, ForkPoint, McpServerInfo, ModelOption, PermissionMode, PlanQuota, QuotaWindow, SkillDir, SlashCommand, StartOptions, SystemPrompt } from './types.js';
+import type { DiscoveredAccount, ForkPoint, McpServerInfo, ModelOption, PermissionMode, PlanQuota, QuotaWindow, SkillDir, SlashCommand, StartOptions, SystemPrompt, AgentSessionSummary } from './types.js';
 
 /**
  * Claude Code, through the ACP bridge this repo ships with (`@agentclientprotocol/claude-agent-acp`).
@@ -480,6 +480,46 @@ export class ClaudeAcpAdapter extends AcpAdapter {
     });
     const plan = await planning;
     return { windows: parseClaudeUsage(stdout), ...(plan ? { plan } : {}), checkedAt: new Date().toISOString() };
+  }
+
+  /**
+   * The ACP session list uses each transcript file's mtime, which background metadata writes can
+   * refresh long after the last dialogue. Replace it with the timestamp of the last real
+   * user/assistant record. The project directories are scanned once for the whole list, and only
+   * matching transcripts' bounded tails are read.
+   */
+  override async listSessions(): Promise<AgentSessionSummary[]> {
+    const sessions = await super.listSessions();
+    if (sessions.length === 0) return sessions;
+    const projects = join(configDirectory(this.env, 'CLAUDE_CONFIG_DIR', ['.claude'], process.cwd()), 'projects');
+    const transcripts = new Map<string, string>();
+    const entries = await readdir(projects, { withFileTypes: true }).catch(() => null);
+    if (!entries) return sessions; // no transcript tree yet: the agent's own times are all we have
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const dir = join(projects, entry.name);
+      const files = await readdir(dir, { withFileTypes: true }).catch(() => null);
+      if (!files) continue;
+      for (const file of files) {
+        if (file.isFile() && file.name.endsWith('.jsonl')) {
+          const id = file.name.slice(0, -'.jsonl'.length);
+          if (!transcripts.has(id)) transcripts.set(id, join(dir, file.name));
+        }
+      }
+    }
+
+    const pending = sessions.filter((s) => transcripts.has(s.id));
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const session = pending[next++];
+        if (!session) return;
+        const at = await readClaudeLastDialogueTimestamp(transcripts.get(session.id)!);
+        if (at) session.updatedAt = at;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(8, pending.length) }, () => worker()));
+    return sessions.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
   }
 
   /**

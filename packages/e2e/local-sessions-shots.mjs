@@ -1,5 +1,5 @@
-// Screenshots of local sessions mixed into the thread list (desktop 1440 and phone 390, light and
-// dark): rows present, one importing, the "show more" row. Run after `npm run build`:
+// Screenshots of local sessions kept out of the default thread list and found through sidebar
+// search (desktop 1440 and phone 390, light and dark). Run after `npm run build`:
 //   node packages/e2e/local-sessions-shots.mjs [outdir]
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,7 +28,7 @@ const daemon = await startDaemon(
     { id: 'pi', adapter: 'pi', command: ['fake-pi'] },
   ] },
 );
-// A thread of our own, so the list mixes both kinds under one project.
+// A thread of our own, so the default list has a normal row next to no external rows.
 await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir, title: '冒烟测试' }) });
 
 // The first page read can land before the daemon's first scan finished; wait until the list
@@ -47,13 +47,11 @@ try {
     ['phone-light', { width: 390, height: 844 }, 'light'],
     ['phone-dark', { width: 390, height: 844 }, 'dark'],
   ]) {
-    const page = await browser.newPage({ viewport, colorScheme: scheme });
+    const page = await browser.newPage({ viewport, colorScheme: scheme, isMobile: viewport.width < 800, hasTouch: viewport.width < 800 });
     page.on('console', (m) => { if (m.type() === 'error') console.log('[console]', m.text().slice(0, 300)); });
     page.on('response', (r) => { if (r.url().includes('local-sessions')) console.log('[net]', r.status()); });
     await openUi(page, daemon);
     console.log('ui open', name);
-    // The sidebar's own list, with the machine's sessions mixed in by time.
-    await page.locator('.thread-row.external').first().waitFor({ state: 'attached', timeout: 20_000 });
     if (viewport.width < 800) {
       // A phone keeps the list as a page of its own behind the menu button; give the connect
       // transition a moment so the click lands on the settled page.
@@ -62,14 +60,17 @@ try {
       await page.locator('.drawer-open').waitFor({ timeout: 5000 });
       await page.waitForTimeout(500);
     }
+    await page.locator('.thread-row:not(.external)').first().waitFor({ timeout: 20_000 });
+    await page.waitForTimeout(400);
+    if (await page.locator('.thread-row.external').count()) throw new Error(`${name}: external rows mixed into the default list`);
     await page.screenshot({ path: join(out, `list-${name}.png`) });
 
-    if (name === 'desktop-light') {
-      // Clicking an external row imports it; the row says so while that runs, and the thread opens.
-      await page.locator('.thread-row.external').first().locator('.thread-item').click();
-      await page.locator('.thread-row.external').first().waitFor({ timeout: 20_000 });
-      await page.screenshot({ path: join(out, `imported-${name}.png`) });
-    }
+    // Local sessions are fetched only for the active search, in their own group.
+    await page.locator('.sidebar-top button[aria-label*="搜索"], .sidebar-top button[aria-label*="Search"], .sidebar-top button[aria-label*="検索"]').first().click();
+    await page.locator('.sidebar-search').fill('终端');
+    await page.locator('.external-search .thread-row.external').first().waitFor({ timeout: 20_000 });
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: join(out, `search-${name}.png`) });
     await page.close();
   }
   console.log(`shots in ${out}`);
