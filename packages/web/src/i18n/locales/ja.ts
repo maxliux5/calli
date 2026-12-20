@@ -2017,6 +2017,10 @@ export const ja: Messages = {
   'chart.show': (name: string) => `${name} を表示`,
   'chart.table': '数値の表を見る',
   'chart.period': '期間',
+  'table.viewMode': '表の表示',
+  'table.viewCard': 'カード',
+  'table.viewTable': '表',
+  'table.summary': (cols: number, rows: number) => `${cols} 列 · ${rows} 行`,
 
   // More shared words
   'common.loading': '読み込み中…',

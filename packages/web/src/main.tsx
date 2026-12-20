@@ -18,6 +18,7 @@ import './desktop-chrome.css';
 import './content-width.css';
 import 'katex/dist/katex.min.css';
 import './markdown-html.css';
+import './components/markdown-table.css';
 import './components/sent-images.css';
 import './components/image-quote.css';
 import './components/supervision-feed.css';

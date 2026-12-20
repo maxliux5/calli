@@ -86,6 +86,7 @@ import {
   SupervisionTurnHeader,
   SupervisionWatchLine,
 } from './SupervisionFeed';
+import { MarkdownTable } from './MarkdownTable';
 import { t } from '../i18n';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
@@ -1401,15 +1402,6 @@ function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
   if (text === null || !/[/.]/.test(text)) return <code {...props}>{children}</code>;
   // 'src/pages/Products.tsx' → ['src/', 'pages/', 'Products', '.tsx'], joined with break chances.
   return <code {...props}>{withBreaks(text, /(?<=\/)|(?=\.)/)}</code>;
-}
-
-/** Wraps Markdown tables so they get a rounded hairline frame and scroll cleanly on narrow screens. */
-function MarkdownTable({ node: _node, ...props }: ComponentProps<'table'> & { node?: unknown }) {
-  return (
-    <div className="md-table-wrap">
-      <table {...props} />
-    </div>
-  );
 }
 
 const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode, table: MarkdownTable };

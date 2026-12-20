@@ -597,11 +597,6 @@ button.tsup-dispatch-hit {
   max-width: 100%;
 }
 
-/* Four-column reports keep readable columns on a phone and scroll inside their frame. */
-.tsup-supervision-answer .md-table-wrap:has(table th:nth-child(4)) table {
-  min-width: 600px;
-}
-
 /* ---------- 5. Collapsed instruction card & quiet marks ---------- */
 
 .tsup-say {

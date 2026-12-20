@@ -11,6 +11,7 @@ import type { ConfirmProps, PopoverOptionProps, PopoverProps, WebHostUi } from '
 import type { AgentInfo } from '../api';
 import { createPortal } from 'react-dom';
 import { Dialog } from '../components/Dialog';
+import { MarkdownTable } from '../components/MarkdownTable';
 import { Popover } from '../components/Popover';
 import {
   AgentMark as Mark,
@@ -127,7 +128,7 @@ function EmptyState({ text }: { text: string }) {
 
 function Markdown({ text }: { text: string }) {
   return <div className="md"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml
-    components={{ a: ({ children }) => <span>{children}</span>, img: ({ alt }) => <span>{alt}</span> }}
+    components={{ a: ({ children }) => <span>{children}</span>, img: ({ alt }) => <span>{alt}</span>, table: MarkdownTable }}
   >{text}</ReactMarkdown></div>;
 }
 

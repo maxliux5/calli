@@ -46,6 +46,13 @@ const SWIPE_PX = 56;
 /** How far it may wander up or down meanwhile; further than this and it is a scroll. */
 const SWIPE_DRIFT_PX = 40;
 
+/** A rightward finger inside a table already scrolled away from its left edge is panning that
+ * table, not opening the thread drawer. At scrollLeft 0 the left-edge gesture still belongs to the app. */
+export function isInScrolledHorizontalContainer(el: Element | null): boolean {
+  const scroller = el?.closest('.md-table-wrap');
+  return Boolean(scroller && scroller.scrollLeft > 0);
+}
+
 /**
  * Swipes that move the phone's thread list: in from the left edge opens it, leftwards closes it.
  * Only on the conversation and the list themselves, never on a sheet or dialog lying over them.
@@ -59,6 +66,7 @@ export function useListSwipe(enabled: boolean, open: boolean, setOpen: (open: bo
       const t = e.touches[0];
       const el = e.target instanceof Element ? e.target : null;
       if (e.touches.length !== 1 || !el?.closest('.main, .sidebar') || el.closest('.settings-page, .overview-details-page, .pop-panel, .pop-scrim, .command-menu, .lightbox')) return;
+      if (!open && isInScrolledHorizontalContainer(el)) return;
       if (open || t.clientX <= EDGE_PX) start = { x: t.clientX, y: t.clientY };
     };
     const onMove = (e: globalThis.TouchEvent) => {

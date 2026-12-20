@@ -2019,6 +2019,10 @@ export const en: Messages = {
   'chart.show': (name: string) => `Show ${name}`,
   'chart.table': 'View data table',
   'chart.period': 'Period',
+  'table.viewMode': 'Table view',
+  'table.viewCard': 'Cards',
+  'table.viewTable': 'Table',
+  'table.summary': (cols: number, rows: number) => `${cols} ${cols === 1 ? 'col' : 'cols'} · ${rows} ${rows === 1 ? 'row' : 'rows'}`,
 
   // More shared words
   'common.loading': 'Loading…',

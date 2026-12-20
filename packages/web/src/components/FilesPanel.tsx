@@ -15,6 +15,7 @@ import { enlargeMermaidDiagram, renderMermaidDiagram } from '../mermaid';
 import { conflictHash, readBodyDraft, relativePicture, stageLabel, writeBodyDraft } from '../writing';
 import { Dialog } from './Dialog';
 import { Lightbox } from './Lightbox';
+import { MarkdownTable } from './MarkdownTable';
 import { Popover } from './Popover';
 import { IconChevron, IconClose, IconCopy, IconDownload, IconFile, IconFolder, IconFolders, IconMore, IconSearch, IconSidebar, IconWrap } from './icons';
 import { t } from '../i18n';
@@ -575,6 +576,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       if (props && /\blanguage-mermaid\b/.test(props.className ?? '')) return <MermaidDiagram code={String(props.children ?? '').replace(/\n$/, '')} />;
       return <pre>{children}</pre>;
     },
+    table: MarkdownTable,
   }), [api, threadId, openFile, filePath, article, articleTitle]);
 
   const filter = (

@@ -2020,6 +2020,10 @@ export const zh = {
   'chart.show': (name: string) => `显示${name}`,
   'chart.table': '查看数值表',
   'chart.period': '时段',
+  'table.viewMode': '表格显示方式',
+  'table.viewCard': '卡片',
+  'table.viewTable': '表格',
+  'table.summary': (cols: number, rows: number) => `${cols} 列 · ${rows} 行`,
 
   // More shared words
   'common.loading': '正在加载…',
