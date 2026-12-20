@@ -91,10 +91,11 @@
   padding: 2px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--surface-2);
+  background: var(--sidebar);
 }
 
 .md-table-views button {
+  min-width: 38px;
   min-height: 32px;
   padding: 4px 10px;
   border: 0;
@@ -108,9 +109,14 @@
   line-height: 1.2;
 }
 
-.md-table-views button[aria-pressed='true'] {
-  background: var(--bg);
+.md-table-views button:hover {
   color: var(--text);
+}
+
+.md-table-views button[aria-pressed='true'] {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
   box-shadow: var(--shadow-card);
 }
 
@@ -141,13 +147,13 @@
 .md-table-scroll-shell::before {
   left: 1px;
   border-radius: var(--radius) 0 0 var(--radius);
-  background: linear-gradient(90deg, var(--bg), transparent);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--text) 8%, transparent), transparent);
 }
 
 .md-table-scroll-shell::after {
   right: 1px;
   border-radius: 0 var(--radius) var(--radius) 0;
-  background: linear-gradient(270deg, var(--bg), transparent);
+  background: linear-gradient(270deg, color-mix(in srgb, var(--text) 8%, transparent), transparent);
 }
 
 .md-table-scroll-shell.can-scroll-left::before,
@@ -214,6 +220,7 @@
   min-width: 0 !important;
   padding: 0;
   border: 0;
+  text-align: left !important;
   font-size: 14px;
   line-height: 1.55;
   overflow-wrap: break-word;
@@ -224,7 +231,7 @@
   margin-top: 10px;
 }
 
-.md-table-frame.is-card .md-table-wrap td::before {
+.md-table-frame.is-card .md-table-wrap td[data-label]:not([data-label=''])::before {
   content: attr(data-label);
   display: block;
   margin-bottom: 3px;

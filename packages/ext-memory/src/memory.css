@@ -41,7 +41,6 @@
 .memory-modified { font-size: 11px; color: var(--muted); margin: 0 0 30px; }
 .memory-document .md { font-size: 14px; line-height: 1.85; }
 .memory-document .md pre { max-width: 100%; overflow-x: auto; }
-.memory-document .md table { display: block; overflow-x: auto; max-width: 100%; }
 .memory-original { font-family: var(--mono); font-size: 12px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
 .memory-detail-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: var(--faint); text-align: center; padding: 30px; font-size: 13px; }
 .memory-page button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

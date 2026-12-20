@@ -1,6 +1,7 @@
 import {
   Children,
   cloneElement,
+  Fragment,
   isValidElement,
   useEffect,
   useMemo,
@@ -29,7 +30,8 @@ type TableSectionProps = { children?: ReactNode };
 interface TableShape {
   headers: string[];
   rows: string[][];
-  hasSpans: boolean;
+  /** Merged cells, multiple header rows, footers, body headers and empty labels cannot card safely. */
+  complex: boolean;
 }
 
 function reactText(node: ReactNode): string {
@@ -37,8 +39,12 @@ function reactText(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(reactText).join('');
   if (isValidElement(node)) {
+    const props = node.props as { children?: ReactNode; 'aria-hidden'?: boolean | string };
+    // KaTeX keeps the TeX source in annotation and a second visual layer in aria-hidden. Neither
+    // belongs in a column label or a content-weight estimate.
+    if (node.type === 'annotation' || props['aria-hidden'] === true || props['aria-hidden'] === 'true') return '';
     if (node.type === 'br') return ' ';
-    return reactText((node.props as { children?: ReactNode }).children);
+    return reactText(props.children);
   }
   return '';
 }
@@ -59,17 +65,20 @@ function readTableShape(children: ReactNode): TableShape {
   const bodyRows: Array<ReactElement<TableRowProps>> = [];
   const looseRows: Array<ReactElement<TableRowProps>> = [];
   let hasSpans = false;
+  let hasTfoot = false;
+  let bodyHasHeaderCell = false;
 
   const inspectSpans = (row: ReactElement<TableRowProps>) => {
     for (const cell of cellsOf(row)) {
       if (spanCount(cell.props.colSpan) > 1 || spanCount(cell.props.rowSpan) > 1) hasSpans = true;
     }
   };
-  const collectRows = (node: ReactNode, target: Array<ReactElement<TableRowProps>>) => {
+  const collectRows = (node: ReactNode, target: Array<ReactElement<TableRowProps>>, body = false) => {
     Children.forEach(node, (child) => {
       if (!isValidElement(child) || child.type !== 'tr') return;
       const row = child as ReactElement<TableRowProps>;
       inspectSpans(row);
+      if (body && cellsOf(row).some((cell) => cell.type === 'th')) bodyHasHeaderCell = true;
       target.push(row);
     });
   };
@@ -77,7 +86,8 @@ function readTableShape(children: ReactNode): TableShape {
   Children.forEach(children, (child) => {
     if (!isValidElement(child)) return;
     if (child.type === 'thead') collectRows((child.props as TableSectionProps).children, headerRows);
-    else if (child.type === 'tbody') collectRows((child.props as TableSectionProps).children, bodyRows);
+    else if (child.type === 'tbody') collectRows((child.props as TableSectionProps).children, bodyRows, true);
+    else if (child.type === 'tfoot') hasTfoot = true;
     else if (child.type === 'tr') {
       const row = child as ReactElement<TableRowProps>;
       inspectSpans(row);
@@ -86,10 +96,15 @@ function readTableShape(children: ReactNode): TableShape {
   });
 
   const headers = headerRows[0]
-    ? cellsOf(headerRows[0]).map((cell) => reactText(cell.props.children))
+    ? cellsOf(headerRows[0]).map((cell) => reactText(cell.props.children).replace(/\s+/gu, ' ').trim())
     : [];
   const rows = [...bodyRows, ...looseRows].map((row) => cellsOf(row).map((cell) => reactText(cell.props.children)));
-  return { headers, rows, hasSpans };
+  const allHeadersEmpty = headers.every((header) => header === '');
+  return {
+    headers,
+    rows,
+    complex: hasSpans || hasTfoot || headerRows.length !== 1 || bodyHasHeaderCell || allHeadersEmpty,
+  };
 }
 
 /** Empty native formatting is blank; an unfamiliar component may render an image or control. */
@@ -99,8 +114,9 @@ function cellHasContent(node: ReactNode): boolean {
   if (typeof node === 'number') return true;
   if (Array.isArray(node)) return node.some(cellHasContent);
   if (!isValidElement(node)) return false;
-  if (node.type === 'img' || node.type === 'svg') return true;
-  if (typeof node.type === 'function') return true;
+  if (node.type === 'img' || node.type === 'svg' || node.type === 'input') return true;
+  // memo/forwardRef values are objects rather than functions, and may render a checkbox or image.
+  if (typeof node.type !== 'string' && node.type !== Fragment) return true;
   if (node.type === 'br') return false;
   return cellHasContent((node.props as { children?: ReactNode }).children);
 }
@@ -126,7 +142,8 @@ function decorateRow(
       }
     }
     if (child.type === 'td' && !headerRow) {
-      nextProps['data-label'] = headers[index] ?? '';
+      const label = headers[index] ?? '';
+      if (label) nextProps['data-label'] = label;
       if (!cellHasContent(cell.props.children)) nextProps['data-empty'] = '1';
     }
     return Object.keys(nextProps).length > 0 ? cloneElement(cell, nextProps) : cell;
@@ -169,11 +186,16 @@ export function MarkdownTable({ node: _node, ...props }: React.ComponentProps<'t
 
   const shape = useMemo(() => readTableShape(children), [children]);
   const metrics = useMemo(
-    () => analyzeTableMetrics(shape.headers, shape.rows, shape.hasSpans),
+    () => analyzeTableMetrics(shape.headers, shape.rows, shape.complex),
     [shape],
   );
-  const isCard = narrow && (userMode === 'card' || (userMode === null && metrics.defaultCardOnMobile));
+  const decoratedChildren = useMemo(
+    () => decorateTableChildren(children, shape.headers, metrics.colMinWidthsPx),
+    [children, shape.headers, metrics.colMinWidthsPx],
+  );
   const showMobileBar = narrow && metrics.showMobileToggle;
+  // A table that becomes complex while streaming must not stay card-only after its switch bar disappears.
+  const isCard = showMobileBar && (userMode === 'card' || (userMode === null && metrics.defaultCardOnMobile));
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -199,7 +221,7 @@ export function MarkdownTable({ node: _node, ...props }: React.ComponentProps<'t
       observer?.disconnect();
       el.removeEventListener('scroll', update);
     };
-  }, [isCard, shape, metrics.tableMinWidthPx]);
+  }, [isCard, metrics.colCount, metrics.rowCount, metrics.tableMinWidthPx]);
 
   const tableStyle: CSSProperties | undefined = !isCard && metrics.tableMinWidthPx !== null
     ? { ...style, minWidth: style?.minWidth ?? metrics.tableMinWidthPx }
@@ -237,7 +259,7 @@ export function MarkdownTable({ node: _node, ...props }: React.ComponentProps<'t
       <div className={shellClass}>
         <div className="md-table-wrap" ref={wrapRef}>
           <table {...tableProps} style={tableStyle}>
-            {decorateTableChildren(children, shape.headers, metrics.colMinWidthsPx)}
+            {decoratedChildren}
           </table>
         </div>
       </div>

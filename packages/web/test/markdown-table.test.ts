@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createElement } from 'react';
+import { createElement, forwardRef, memo } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { analyzeTableMetrics, tableTextWeight } from '../src/markdown-table.js';
 import { MarkdownTable } from '../src/components/MarkdownTable.js';
@@ -21,6 +21,7 @@ test('table text weight collapses whitespace and counts CJK and full-width chara
   assert.equal(tableTextWeight('   '), 0);
   assert.equal(tableTextWeight('中文，Workbench pos=2038'), 24);
   assert.equal(tableTextWeight('あ 한 Ａ'), 8);
+  assert.equal(tableTextWeight('😀'), 2, 'emoji count as wide pictographs');
 });
 
 test('column widths use header and longest body weights, with floors and caps', () => {
@@ -93,7 +94,43 @@ test('dense multi-column tables default to cards on phones through either densit
   );
   assert.equal(longFour.defaultCardOnMobile, true);
   assert.equal(longFour.showMobileToggle, true);
-  assert.equal(longFour.tableMinWidthPx, 868);
+  assert.deepEqual(longFour.colMinWidthsPx, [180, 180, 180, 180]);
+  assert.equal(longFour.tableMinWidthPx, 720, 'four columns shrink to the desktop budget');
+});
+
+test('four long columns fit 720px while five genuinely wide columns keep scrolling', () => {
+  const four = metricsFor(
+    ['A', 'B', 'C', 'D'],
+    [['x'.repeat(120), 'x'.repeat(120), 'x'.repeat(120), 'x'.repeat(120)]],
+  );
+  assert.deepEqual(four.colMinWidthsPx, [180, 180, 180, 180]);
+  assert.equal(four.colMinWidthsPx.reduce((sum, width) => sum + width, 0), 720);
+  assert.equal(four.tableMinWidthPx, 720);
+
+  const withShortColumn = metricsFor(
+    ['A', 'B', 'C', 'D'],
+    [['x'.repeat(120), 'x'.repeat(120), 'x'.repeat(120), 'x']],
+  );
+  assert.equal(withShortColumn.colMinWidthsPx[3], 56, 'a short column stays at its own floor');
+  assert.ok(withShortColumn.colMinWidthsPx.reduce((sum, width) => sum + width, 0) <= 720);
+
+  const five = metricsFor(
+    ['A', 'B', 'C', 'D', 'E'],
+    [Array(5).fill('x'.repeat(120))],
+  );
+  assert.deepEqual(five.colMinWidthsPx, [240, 240, 240, 240, 240]);
+  assert.equal(five.tableMinWidthPx, 1200);
+});
+
+test('cell widths are monotonic across the 12/13 weight boundary', () => {
+  const widths: number[] = [];
+  for (let weight = 0; weight <= 80; weight++) {
+    widths.push(analyzeTableMetrics([''], [['x'.repeat(weight)]], false).colMinWidthsPx[0]);
+  }
+  assert.equal(widths[12], 112);
+  for (let i = 1; i < widths.length; i++) {
+    assert.ok(widths[i] >= widths[i - 1], `width shrank from weight ${i - 1} to ${i}: ${widths[i - 1]} → ${widths[i]}`);
+  }
 });
 
 test('merged cells and empty tables downgrade the card and toggle behavior', () => {
@@ -138,13 +175,155 @@ test('shared renderer labels body cells, marks only blank cells, and preserves i
   assert.match(html, /<img src="shot\.png"/);
   assert.match(html, /<code>pos=2038<\/code>/);
   assert.match(html, /<table style="min-width:520px"/);
-  assert.match(html, /<th style="min-width:73px">选项<\/th>/, 'header and longest body cell are both considered');
-  assert.match(html, /<th style="min-width:58px">说明<\/th>/);
+  assert.match(html, /<th style="min-width:70px">选项<\/th>/, 'header and longest body cell are both considered');
+  assert.match(html, /<th style="min-width:56px">说明<\/th>/);
 });
 
 test('an author-provided th minWidth wins over the computed floor', () => {
   const html = renderTable({ headerStyle: { minWidth: 200 } });
   assert.match(html, /<th style="min-width:200px"/);
+});
+
+/** Makes useIsNarrow() return true during server rendering, where effects do not run. */
+function renderAsNarrow(run: () => string): string {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const matchMedia = (query: string) => ({
+    matches: query.includes('max-width: 640px'),
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent() { return false; },
+  });
+  Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: { matchMedia } });
+  try {
+    return run();
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+}
+
+interface StructureOptions {
+  headerRows?: number;
+  tfoot?: boolean;
+  bodyTh?: boolean;
+  headers?: string[];
+}
+
+function renderLongStructure(options: StructureOptions = {}) {
+  const headers = options.headers ?? ['A', 'B', 'C'];
+  const headerRowCount = options.headerRows ?? 1;
+  const headerRows = Array.from({ length: headerRowCount }, (_, row) => (
+    createElement('tr', { key: `head-${row}` }, headers.map((header, index) => (
+      createElement('th', { key: `${row}-${index}` }, header)
+    )))
+  ));
+  const bodyRow = createElement('tr', null, headers.map((_, index) => (
+    options.bodyTh && index === 0
+      ? createElement('th', { key: index }, '长'.repeat(50))
+      : createElement('td', { key: index }, '长'.repeat(50))
+  )));
+  const children = [
+    createElement('thead', { key: 'thead' }, headerRows),
+    createElement('tbody', { key: 'tbody' }, bodyRow),
+  ];
+  if (options.tfoot) {
+    children.push(createElement('tfoot', { key: 'tfoot' }, createElement('tr', null, (
+      headers.map((_, index) => createElement('td', { key: index }, '合计'))
+    ))));
+  }
+  return renderAsNarrow(() => renderToStaticMarkup(createElement(MarkdownTable, null, ...children)));
+}
+
+test('dense ordinary tables render as cards on a narrow screen', () => {
+  const html = renderLongStructure();
+  assert.match(html, /data-table-view="card"/);
+  assert.match(html, /class="md-table-bar"/);
+  assert.match(html, /<button[^>]*aria-pressed="true"[^>]*>卡片<\/button>/);
+});
+
+test('complex structures stay table-only without a switch bar', () => {
+  const scenarios: Array<[string, StructureOptions]> = [
+    ['a footer', { tfoot: true }],
+    ['multiple header rows', { headerRows: 2 }],
+    ['no header row', { headerRows: 0 }],
+    ['a body header cell', { bodyTh: true }],
+    ['all-empty headers', { headers: ['', '  ', ''] }],
+  ];
+  for (const [name, options] of scenarios) {
+    const html = renderLongStructure(options);
+    assert.match(html, /data-table-view="table"/, name);
+    assert.doesNotMatch(html, /class="md-table-bar"/, `${name}: no switch bar`);
+  }
+});
+
+test('empty individual headers do not produce data-label attributes', () => {
+  const html = renderToStaticMarkup(createElement(
+    MarkdownTable,
+    null,
+    createElement('thead', null, createElement('tr', null,
+      createElement('th', null, '选项'),
+      createElement('th', null, '   '),
+      createElement('th', null, '备注'),
+    )),
+    createElement('tbody', null, createElement('tr', null,
+      createElement('td', null, 'A'),
+      createElement('td', null, 'B'),
+      createElement('td', null, 'C'),
+    )),
+  ));
+  assert.match(html, /data-label="选项"/);
+  assert.match(html, /data-label="备注"/);
+  assert.doesNotMatch(html, /data-label=""/);
+});
+
+test('KaTeX source annotations and aria-hidden visual layers do not duplicate header text', () => {
+  const mathHeader = createElement('span', { className: 'katex' },
+    createElement('span', { className: 'katex-mathml' },
+      createElement('span', null, 'P99'),
+      createElement('annotation', { encoding: 'application/x-tex' }, 'P_{99}')),
+    createElement('span', { className: 'katex-html', 'aria-hidden': true }, 'P99'),
+    createElement('span', { 'aria-hidden': 'true' }, 'hidden duplicate'),
+  );
+  const html = renderToStaticMarkup(createElement(
+    MarkdownTable,
+    null,
+    createElement('thead', null, createElement('tr', null,
+      createElement('th', null, mathHeader),
+      createElement('th', null, '说明'),
+    )),
+    createElement('tbody', null, createElement('tr', null,
+      createElement('td', null, '值'),
+      createElement('td', null, 'x'),
+    )),
+  ));
+  assert.match(html, /data-label="P99"/);
+  assert.doesNotMatch(html, /data-label="P99P_\{99\}P99"/);
+  assert.equal(html.match(/data-label="P99"/g)?.length, 1);
+});
+
+test('checkboxes and memo/forwardRef content are not marked empty', () => {
+  const MemoEmpty = memo(function MemoEmpty() { return null; });
+  const ForwardEmpty = forwardRef<HTMLSpanElement>(function ForwardEmpty(_props, _ref) { return null; });
+  const html = renderToStaticMarkup(createElement(
+    MarkdownTable,
+    null,
+    createElement('thead', null, createElement('tr', null,
+      createElement('th', null, 'A'),
+      createElement('th', null, 'B'),
+      createElement('th', null, 'C'),
+    )),
+    createElement('tbody', null, createElement('tr', null,
+      createElement('td', null, createElement('input', { type: 'checkbox' })),
+      createElement('td', null, createElement(MemoEmpty)),
+      createElement('td', null, createElement(ForwardEmpty)),
+    )),
+  ));
+  const cells = html.match(/<td\b[^>]*>/g) ?? [];
+  assert.equal(cells.length, 3);
+  for (const cell of cells) assert.doesNotMatch(cell, /data-empty="1"/, cell);
 });
 
 test('all four GFM markdown entry points use the shared table renderer', () => {
@@ -166,8 +345,19 @@ test('all four GFM markdown entry points use the shared table renderer', () => {
   assert.match(css, /\.md-table-wrap th,[\s\S]*?\.md-table-wrap td/);
   assert.match(css, /overflow-wrap:\s*break-word/);
   assert.match(css, /word-break:\s*normal/);
+  assert.match(css, /text-align:\s*left\s*!important/, 'GFM numeric alignment must not misalign card fields');
+  assert.match(css, /td\[data-label\]:not\(\[data-label=''\]\)::before/);
+  assert.match(css, /color-mix\(in srgb, var\(--text\) 8%, transparent\)/);
+  assert.match(css, /min-width:\s*38px/);
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b|rgba?\(/, 'new table CSS uses variables, not raw colours');
   assert.doesNotMatch(read('components/supervision-feed.css'), /nth-child\(4\)[\s\S]*?min-width:\s*600px/);
+
+  const memoryCss = readFileSync(join(src, '..', '..', 'ext-memory', 'src', 'memory.css'), 'utf8');
+  assert.doesNotMatch(memoryCss, /\.memory-document \.md table/, 'lazy memory styles must not override the shared table display/scroll contract');
+
+  const extensionUi = read('extensions/ui.tsx');
+  assert.match(extensionUi, /const EXTENSION_REMARK_PLUGINS/);
+  assert.match(extensionUi, /const EXTENSION_MARKDOWN_COMPONENTS/);
 });
 
 test('a touch inside a horizontally scrolled table suppresses only the closed-drawer edge gesture', () => {

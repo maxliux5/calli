@@ -4,7 +4,7 @@ import { WorkSummary } from './work';
  * styles.css variables), so an extension looks like the rest of the interface without shipping
  * any styling of its own.
  */
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useEffect, useState, type ComponentProps } from 'react';
 import type { ConfirmProps, PopoverOptionProps, PopoverProps, WebHostUi } from '@calli/extension-api/web';
@@ -126,9 +126,16 @@ function EmptyState({ text }: { text: string }) {
   );
 }
 
+const EXTENSION_REMARK_PLUGINS = [remarkGfm];
+const EXTENSION_MARKDOWN_COMPONENTS: Components = {
+  a: ({ children }) => <span>{children}</span>,
+  img: ({ alt }) => <span>{alt}</span>,
+  table: MarkdownTable,
+};
+
 function Markdown({ text }: { text: string }) {
-  return <div className="md"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml
-    components={{ a: ({ children }) => <span>{children}</span>, img: ({ alt }) => <span>{alt}</span>, table: MarkdownTable }}
+  return <div className="md"><ReactMarkdown remarkPlugins={EXTENSION_REMARK_PLUGINS} skipHtml
+    components={EXTENSION_MARKDOWN_COMPONENTS}
   >{text}</ReactMarkdown></div>;
 }
 

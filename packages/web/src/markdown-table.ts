@@ -21,7 +21,7 @@ export interface TableMetrics {
   showMobileToggle: boolean;
 }
 
-const WIDE_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}　-〿！-｠￠-￦]/u;
+const WIDE_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}　-〿！-｠￠-￦]/u;
 
 /**
  * Collapse whitespace to single spaces, then count CJK and full-width characters as two and all
@@ -35,11 +35,11 @@ export function tableTextWeight(text: string): number {
 }
 
 function headerWidthPx(weight: number): number {
-  return Math.min(144, Math.max(56, Math.ceil(weight * 7.5) + 28));
+  return Math.min(144, Math.max(56, Math.ceil(weight * 7) + 28));
 }
 
 function cellWidthPx(weight: number): number {
-  if (weight <= 12) return Math.max(56, Math.ceil(weight * 7.5) + 28);
+  if (weight <= 12) return Math.max(56, Math.ceil(weight * 7) + 28);
   if (weight <= 60) {
     // 12 → 112 and 60 → 170, linearly between the two anchors.
     return 112 + ((weight - 12) / (60 - 12)) * (170 - 112);
@@ -48,9 +48,59 @@ function cellWidthPx(weight: number): number {
   return Math.min(240, 170 + ((weight - 60) / (120 - 60)) * (240 - 170));
 }
 
+/**
+ * Four columns must fit a normal desktop reading measure even when every cell wants the 240px
+ * ceiling. Shrink proportionally, but never below min(original, 110px); columns already at their
+ * floor are held while the remaining budget is redistributed across the others.
+ */
+function fitDesktopWidths(widths: number[]): number[] {
+  const total = widths.reduce((sum, width) => sum + width, 0);
+  if (widths.length > 4 || total <= 720) return widths;
+
+  const floors = widths.map((width) => Math.min(width, 110));
+  const result = [...widths];
+  let active = widths.map((_, index) => index);
+  let fixedSum = 0;
+
+  while (active.length > 0) {
+    const activeTotal = active.reduce((sum, index) => sum + widths[index], 0);
+    const ratio = activeTotal > 0 ? (720 - fixedSum) / activeTotal : 1;
+    const locked = active.filter((index) => widths[index] * ratio < floors[index]);
+    if (locked.length === 0) {
+      for (const index of active) result[index] = widths[index] * ratio;
+      break;
+    }
+    const lockedSet = new Set(locked);
+    for (const index of locked) {
+      result[index] = floors[index];
+      fixedSum += floors[index];
+    }
+    active = active.filter((index) => !lockedSet.has(index));
+  }
+
+  const rounded = result.map((width) => Math.round(width));
+  let roundedTotal = rounded.reduce((sum, width) => sum + width, 0);
+  // Rounding four columns can add a pixel or two. Take it back from the widest column that still
+  // has room above its floor, preserving the <=720 guarantee.
+  while (roundedTotal > 720) {
+    let candidate = -1;
+    for (let index = 0; index < rounded.length; index++) {
+      if (rounded[index] <= floors[index]) continue;
+      if (candidate < 0 || rounded[index] > rounded[candidate]) candidate = index;
+    }
+    if (candidate < 0) break;
+    rounded[candidate]--;
+    roundedTotal--;
+  }
+  return rounded;
+}
+
 export function analyzeTableMetrics(headers: string[], rows: string[][], hasSpans: boolean): TableMetrics {
   const rowCount = rows.length;
-  const colCount = Math.max(headers.length, ...rows.map((row) => row.length), 0);
+  let colCount = headers.length;
+  for (const row of rows) {
+    if (row.length > colCount) colCount = row.length;
+  }
   const colMaxWeights = Array<number>(colCount).fill(0);
   let totalRowWeight = 0;
   let maxCellWeight = 0;
@@ -66,11 +116,11 @@ export function analyzeTableMetrics(headers: string[], rows: string[][], hasSpan
     totalRowWeight += rowWeight;
   }
 
-  const colMinWidthsPx = Array.from({ length: colCount }, (_, col) => {
+  const colMinWidthsPx = fitDesktopWidths(Array.from({ length: colCount }, (_, col) => {
     const headerPx = headerWidthPx(tableTextWeight(headers[col] ?? ''));
     const cellPx = cellWidthPx(colMaxWeights[col]);
     return Math.round(Math.max(headerPx, cellPx));
-  });
+  }));
   const widthSum = colMinWidthsPx.reduce((sum, width) => sum + width, 0);
 
   let tableMinWidthPx: number | null = null;
