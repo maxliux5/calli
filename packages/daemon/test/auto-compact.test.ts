@@ -414,9 +414,9 @@ test('context and compaction-latch lookups use their covering and lifecycle inde
     const stateQueries = capture(() => store.lastAutoCompactState('t'));
     assert.equal(stateQueries.length, 1);
     assertPlan(stateQueries[0]!, 'idx_events_turn_lifecycle');
-    const manualQueries = capture(() => store.lastManualCompactStartSeq('t'));
+    const manualQueries = capture(() => store.lastManualCompactStartSeq('t', 10));
     assert.equal(manualQueries.length, 1);
-    assertPlan(manualQueries[0]!, 'idx_events_turn_lifecycle');
+    assertPlan(manualQueries[0]!, 'idx_events_turn_starts');
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -441,7 +441,7 @@ async function harness(options: {
   /** Usage emitted by `/compact` itself before success/failure/timeout. */
   compactUsed?: number;
   /** Usage emitted after each ordinary turn; null keeps the previous observation sequence. */
-  ordinaryUsed?: number | null;
+  ordinaryUsed?: number | null | (() => number | null);
 } = {}): Promise<Harness> {
   const dataDir = mkdtempSync(join(tmpdir(), 'calli-auto-compact-manager-'));
   const workdir = mkdtempSync(join(tmpdir(), 'calli-auto-compact-work-'));
@@ -485,8 +485,9 @@ async function harness(options: {
         return { stopReason: 'end_turn' };
       }
       hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
-      if (options.ordinaryUsed !== null) {
-        hooks.emit({ type: 'usage.updated', data: { used: options.ordinaryUsed ?? 310_000, size: 1_000_000 } });
+      const configuredUsed = typeof options.ordinaryUsed === 'function' ? options.ordinaryUsed() : options.ordinaryUsed;
+      if (configuredUsed !== null) {
+        hooks.emit({ type: 'usage.updated', data: { used: configuredUsed ?? 310_000, size: 1_000_000 } });
       }
       return { stopReason: 'end_turn' };
     },
@@ -792,6 +793,87 @@ test('silent completed compaction is verified by newer usage and opens the loop 
 
     await runHumanTurn(h, id, 'blocked');
     assert.equal(compactPromptCount(h), 2);
+  } finally {
+    await h.close();
+  }
+});
+
+test('successful pending verification stays settled after restart', { timeout: 25_000 }, async () => {
+  const clock = Date.now();
+  let ordinaryUsed: number | null = 100_000;
+  const h = await harness({ compact: 'silent', now: () => clock, ordinaryUsed: () => ordinaryUsed });
+  const id = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const autoDoneCount = () => h.store.listEventsOfType(id, 'turn.done').filter(e => e.data.autoCompact === true).length;
+  try {
+    seedThread(h.store, id, 400_000, h.workdir);
+    h.manager.personal.router.adopt(id);
+
+    await runHumanTurn(h, id, 'one');
+    assert.equal(autoDoneCount(), 1);
+    await runHumanTurn(h, id, 'verify-success');
+    let state = h.manager.autoCompact.status(id);
+    assert.equal(state.pendingVerify, null);
+    assert.equal(state.ineffectiveStreak, 0);
+    assert.ok(state.eventSeq != null);
+    const settled = h.store.lastAutoCompactState(id);
+    assert.equal(settled?.pendingVerify, null);
+    assert.ok((settled?.attemptedSeq ?? 0) > (settled?.beforeSeq ?? 0));
+
+    ordinaryUsed = 400_000;
+    await runHumanTurn(h, id, 'rises-again');
+    assert.equal(autoDoneCount(), 1, 'the turn that produces 400k starts below the threshold');
+
+    await h.restart();
+    h.manager.personal.router.adopt(id);
+    await runHumanTurn(h, id, 'after-restart');
+    assert.equal(autoDoneCount(), 2, 'restored state has no stale pendingVerify and allows a real new high reading');
+  } finally {
+    await h.close();
+  }
+});
+
+test('failed pending verification persists cooldown and durable circuit without replay', { timeout: 25_000 }, async () => {
+  let clock = Date.now();
+  let ordinaryUsed: number | null = 400_000;
+  const h = await harness({ compact: 'silent', now: () => clock, ordinaryUsed: () => ordinaryUsed });
+  const id = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const autoDoneCount = () => h.store.listEventsOfType(id, 'turn.done').filter(e => e.data.autoCompact === true).length;
+  try {
+    seedThread(h.store, id, 400_000, h.workdir);
+    h.manager.personal.router.adopt(id);
+
+    await runHumanTurn(h, id, 'one');
+    await runHumanTurn(h, id, 'verify-failure');
+    const first = h.manager.autoCompact.status(id);
+    const firstCooldown = clock + COMPACTION_FAILURE_COOLDOWN_MS;
+    assert.equal(first.ineffectiveStreak, 1);
+    assert.equal(first.cooldownUntil, firstCooldown);
+    assert.equal(first.pendingVerify, null);
+
+    clock += 60_000;
+    await h.restart();
+    h.manager.personal.router.adopt(id);
+    await runHumanTurn(h, id, 'restart-inside-cooldown');
+    let state = h.manager.autoCompact.status(id);
+    assert.equal(state.cooldownUntil, firstCooldown, 'replaying the old pendingVerify must not extend cooldown');
+    assert.equal(state.ineffectiveStreak, 1);
+    assert.equal(autoDoneCount(), 1);
+
+    clock = firstCooldown;
+    await runHumanTurn(h, id, 'second-attempt');
+    assert.equal(autoDoneCount(), 2);
+    ordinaryUsed = null;
+    await runHumanTurn(h, id, 'second-verification-opens-circuit');
+    state = h.manager.autoCompact.status(id);
+    assert.equal(state.ineffectiveStreak, 2);
+    assert.equal(state.circuitOpen, true);
+
+    h.store.appendEvent(id, null, 'usage.updated', { used: null, size: 1_000_000 });
+    await h.restart();
+    h.manager.personal.router.adopt(id);
+    await runHumanTurn(h, id, 'restart-with-unknown-usage');
+    assert.equal(autoDoneCount(), 2);
+    assert.equal(h.manager.autoCompact.status(id).circuitOpen, true, 'unknown/low usage cannot clear a restored circuit');
   } finally {
     await h.close();
   }

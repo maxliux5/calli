@@ -4394,7 +4394,7 @@ export class ThreadManager {
         }
         this.emitThreadEvent(threadId, turnId, 'turn.started', {
           text: promptText,
-          ...(/^\/compact(?:\s|$)/.test(originalText) ? { manualCompact: true } : {}),
+          ...(humanOrigin && /^\/compact(?:\s|$)/.test(originalText) ? { manualCompact: true } : {}),
           ...(input.channel ? { channel: input.channel } : {}),
           ...(origin ? { origin } : {}),
           ...(attachedContext ? { attachedContext } : {}),
@@ -4829,9 +4829,9 @@ export class ThreadManager {
     this.autoCompact.restoreFromStore(thread.id, () => {
       const persisted = this.store.lastAutoCompactState(thread.id);
       if (!persisted) return null;
-      const manualStart = this.store.lastManualCompactStartSeq(thread.id);
+      const manualStart = this.store.lastManualCompactStartSeq(thread.id, persisted.eventSeq);
       // A person compacted after this automatic snapshot: that explicit reset wins.
-      if (manualStart != null && manualStart > persisted.eventSeq) return null;
+      if (manualStart != null) return null;
       return persisted;
     });
     let state = this.autoCompact.status(thread.id);
@@ -4840,6 +4840,9 @@ export class ThreadManager {
     const context = this.store.lastContextObservation(thread.id);
     if (state.pendingVerify && context) {
       state = this.autoCompact.verifyPending(thread.id, context, now);
+      if (state.pendingVerify === null && state.eventSeq != null) {
+        this.store.updateAutoCompactState(thread.id, state.eventSeq, state);
+      }
       if (state.circuitOpen) return null;
     }
     if (state.cooldownUntil != null && now < state.cooldownUntil) return null;
@@ -4943,7 +4946,7 @@ export class ThreadManager {
     };
     const state = this.autoCompact.recordResult(thread.id, result, generation);
     const supersededByManual = state.generation !== generation;
-    this.emitThreadEvent(thread.id, turnId, 'turn.done', {
+    const doneEvent = this.emitThreadEvent(thread.id, turnId, 'turn.done', {
       stopReason: 'end_turn', quiet: true, background: true, autoCompact: true,
       autoCompactOutcome: outcome, outcome, beforeSeq, attemptedSeq, compactionTrigger: decision.trigger,
       ineffectiveStreak: state.ineffectiveStreak,
@@ -4954,6 +4957,7 @@ export class ThreadManager {
       ...(state.pendingVerify ? { pendingVerify: state.pendingVerify } : {}),
       ...(supersededByManual ? { supersededByManual: true } : {}),
     });
+    this.autoCompact.setEventSeq(thread.id, doneEvent.seq, generation);
     return result;
   }
 
@@ -5617,7 +5621,7 @@ export class ThreadManager {
     };
   }
 
-  private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>): void {
+  private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>): StoredEvent {
     if (turnId && (type === 'turn.done' || type === 'turn.error')) this.approvalTurns.delete(turnId);
     if (type === 'turn.done' && turnId && this.quietTurns.has(turnId) && data.stopReason !== 'cancelled') data = { ...data, quiet: true };
     if (type === 'turn.started') {
@@ -5635,6 +5639,7 @@ export class ThreadManager {
     // Turn timing is computed once, when the turn ends; a deferred task keeps it off the turn's tail.
     if (turnId && (type === 'turn.done' || type === 'turn.error') && !data.imported && !data.fromTerminal) this.recordTurnStats(threadId, turnId);
     for (const l of this.listeners) l(stored);
+    return stored;
   }
 
   /** Store a finished turn's timing in the background; a failed run is recomputed on the next read. */

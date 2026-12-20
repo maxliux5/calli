@@ -114,6 +114,8 @@ export interface ThreadCompactionState {
   openedAt: string | null;
   cooldownUntil: number | null;
   lastCompactedSeq: number | null;
+  /** Event sequence of the latest automatic `turn.done` whose JSON holds this state. */
+  eventSeq: number | null;
   pendingVerify: PendingCompactionVerification | null;
   /** Monotonic in-process reset token; a stale compaction result cannot overwrite a manual reset. */
   generation: number;
@@ -240,7 +242,7 @@ export class AutoCompactGovernor {
       state = {
         lastHumanAt: null, ineffectiveStreak: 0, circuitOpen: false,
         reasonCode: null, openedAt: null, cooldownUntil: null, lastCompactedSeq: null,
-        pendingVerify: null, generation: 0, lastRun: null,
+        eventSeq: null, pendingVerify: null, generation: 0, lastRun: null,
       };
       this.states.set(threadId, state);
     }
@@ -276,7 +278,8 @@ export class AutoCompactGovernor {
     const persisted = load();
     if (!persisted) return;
     const state = this.state(threadId);
-    state.ineffectiveStreak = Math.max(0, Math.trunc(persisted.ineffectiveStreak || 0));
+    state.ineffectiveStreak = Number.isFinite(persisted.ineffectiveStreak)
+      ? Math.max(0, Math.trunc(persisted.ineffectiveStreak)) : 0;
     state.circuitOpen = persisted.circuitOpen === true;
     state.reasonCode = typeof persisted.reasonCode === 'string' ? persisted.reasonCode : null;
     state.openedAt = typeof persisted.openedAt === 'string' ? persisted.openedAt : null;
@@ -285,6 +288,7 @@ export class AutoCompactGovernor {
       ? persisted.attemptedSeq
       : Number.isFinite(persisted.beforeSeq) ? persisted.beforeSeq : null;
     state.lastCompactedSeq = seq;
+    state.eventSeq = persisted.eventSeq;
     state.pendingVerify = persisted.pendingVerify
       && Number.isFinite(persisted.pendingVerify.limit) && Number.isFinite(persisted.pendingVerify.seq)
       ? { ...persisted.pendingVerify }
@@ -300,9 +304,17 @@ export class AutoCompactGovernor {
     state.openedAt = null;
     state.cooldownUntil = null;
     state.lastCompactedSeq = null;
+    state.eventSeq = null;
     state.pendingVerify = null;
     state.generation += 1;
     this.restorationChecked.add(threadId);
+  }
+
+  /** Attach the durable event identity after its `turn.done` is appended. */
+  setEventSeq(threadId: string, eventSeq: number, expectedGeneration?: number): void {
+    const state = this.state(threadId);
+    if (expectedGeneration != null && state.generation !== expectedGeneration) return;
+    if (Number.isFinite(eventSeq)) state.eventSeq = eventSeq;
   }
 
   isRunning(threadId: string): boolean {

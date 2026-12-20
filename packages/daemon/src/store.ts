@@ -20,7 +20,7 @@ import { ToolHistory } from './tool-history.js';
 import type { MeetingReference, SignalMaterial, SignalMaterialRead } from './channels/lark-material.js';
 import type { ConfirmedReplyRecord } from './lark/confirmed-reply.js';
 import { researchPhrase, type ResearchTrigger } from './research-trigger.js';
-import type { PersistedCompactionState } from './auto-compact.js';
+import type { PersistedCompactionState, ThreadCompactionState } from './auto-compact.js';
 
 /** Storage cap for one tool snapshot's output; see docs/tool-output-storage-design.md. */
 // The hub keeps a preview of a tool's output, not the output: the agent's own session file is the
@@ -2698,28 +2698,61 @@ export class Store {
     };
   }
 
-  /** Latest manual `/compact` start, used to invalidate an older automatic latch after restart. */
-  lastManualCompactStartSeq(threadId: string): number | null {
+  /** Latest manual `/compact` start after `afterSeq`, used to invalidate an automatic latch. */
+  lastManualCompactStartSeq(threadId: string, afterSeq = 0): number | null {
     const row = this.db.prepare(
-      `SELECT seq FROM events INDEXED BY idx_events_turn_lifecycle
-       WHERE thread_id = ? AND type IN ('turn.started', 'turn.done', 'turn.error') AND type = 'turn.started'
+      `SELECT seq FROM events INDEXED BY idx_events_turn_starts
+       WHERE thread_id = ? AND type = 'turn.started' AND seq > ?
          AND COALESCE(json_extract(data, '$.autoCompact'), 0) != 1
          AND (
            json_extract(data, '$.manualCompact') = 1
-           OR substr(trim(json_extract(data, '$.text')), 1, 8) = '/compact'
+           OR (
+             substr(trim(json_extract(data, '$.text')), 1, 8) = '/compact'
              AND (
                length(trim(json_extract(data, '$.text'))) = 8
                OR substr(trim(json_extract(data, '$.text')), 9, 1) IN (' ', char(9), char(10), char(13))
              )
+           )
          )
        ORDER BY seq DESC LIMIT 1`,
-    ).get(threadId) as { seq: number } | undefined;
+    ).get(threadId, afterSeq) as { seq: number } | undefined;
     return row?.seq ?? null;
   }
 
   /** Context sequence of the newest automatic compaction attempt. */
   lastAutoCompactBeforeSeq(threadId: string): number | null {
     return this.lastAutoCompactState(threadId)?.beforeSeq ?? null;
+  }
+
+  /**
+   * Write a settled pending verification back into the same automatic `turn.done`. Keeping seq
+   * unchanged preserves the manual-start cutoff and the event's place in the timeline.
+   */
+  updateAutoCompactState(
+    threadId: string,
+    eventSeq: number,
+    state: Pick<ThreadCompactionState, 'lastCompactedSeq' | 'ineffectiveStreak' | 'circuitOpen'
+      | 'reasonCode' | 'openedAt' | 'cooldownUntil'>,
+  ): void {
+    const row = this.db.prepare(
+      "SELECT data FROM events WHERE thread_id = ? AND seq = ? AND type = 'turn.done' AND json_extract(data, '$.autoCompact') = 1",
+    ).get(threadId, eventSeq) as { data: string } | undefined;
+    if (!row) return;
+    let data: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(row.data) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      data = parsed as Record<string, unknown>;
+    } catch { return; }
+    data.attemptedSeq = state.lastCompactedSeq;
+    data.ineffectiveStreak = state.ineffectiveStreak;
+    data.circuitOpen = state.circuitOpen;
+    data.reasonCode = state.reasonCode;
+    data.openedAt = state.openedAt;
+    data.cooldownUntil = state.cooldownUntil;
+    delete data.pendingVerify;
+    this.db.prepare('UPDATE events SET data = ? WHERE thread_id = ? AND seq = ?')
+      .run(JSON.stringify(data), threadId, eventSeq);
   }
 
   /** Receipt time of the latest real person's message, read from the durable turn origin. */
