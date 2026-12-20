@@ -66,7 +66,7 @@ test('noise filter removes automation and temp directories by path segment, not 
     '/home/u/loopx/.worktrees/ci-fix-1',
     '/home/u/loopx/.worktrees',
     '/home/u/loopx/.git/worktrees/ci-fix-1',
-    '/data/workdir/kuka-eval/runs/20261209-121620/q2_debug/workspace',
+    '/data/workdir/agent-eval/runs/20260401-120000/task-2/workspace',
     '/data/evals/runs/run-1/workspace',
     '/data/benchmarks/runs/run-2',
     '/data/benchmark/runs/run-3/workspace',
@@ -81,8 +81,8 @@ test('noise filter removes automation and temp directories by path segment, not 
 
   const ordinary = [
     '/home/u/project/workspace',
-    '/home/u/kuka-eval',
-    '/home/u/kuka-eval/runs-archive/run-1',
+    '/home/u/agent-eval',
+    '/home/u/agent-eval/runs-archive/run-1',
     '/home/u/.worktrees-other/project',
     '/home/u/repo/.github/workflows',
   ];
@@ -95,15 +95,19 @@ test('noise filter removes automation and temp directories by path segment, not 
   assert.equal(isNoiseExternalSession({ cwd: workdir, title: 'real work' }, [workdir]), false);
   assert.equal(isNoiseExternalSession({ cwd: join(workdir, 'app'), title: 'real work' }, [workdir]), false);
   assert.equal(isNoiseExternalSession({ cwd: join(workdir, '.worktrees', 'ci'), title: 'real work' }, [workdir]), true);
-  assert.equal(isNoiseExternalSession({ cwd: join(workdir, 'kuka-eval', 'runs', 'r1', 'workspace'), title: 'real work' }, [workdir]), true);
+  assert.equal(isNoiseExternalSession({ cwd: join(workdir, 'agent-eval', 'runs', 'r1', 'workspace'), title: 'real work' }, [workdir]), true);
   // A broad root such as "/" does not make every /tmp path an explicitly chosen temp workdir.
   assert.equal(isNoiseExternalSession({ cwd: '/tmp/calli-scratch/project', title: 'real work' }, ['/']), true);
+  // macOS spells /tmp and /var/folders through /private while tmpdir() may use the other form.
+  assert.equal(isNoiseExternalSession({ cwd: '/private/tmp/demo/app', title: 'real work' }, ['/tmp/demo']), false);
+  assert.equal(isNoiseExternalSession({ cwd: '/private/var/folders/ab/cd/T/demo/app', title: 'real work' }, ['/var/folders/ab/cd/T/demo']), false);
+  assert.equal(isNoiseExternalSession({ cwd: '/tmp//demo///app', title: 'real work' }, ['/tmp/demo/']), false);
 });
 
 test('the scan leaves generated worktree and evaluation-run sessions out of the cache', async () => {
   const clean = join(workdir, 'clean');
   const tree = join(workdir, '.worktrees', 'ci-fix');
-  const evalRun = join(workdir, 'kuka-eval', 'runs', '20261209', 'q2_debug', 'workspace');
+  const evalRun = join(workdir, 'agent-eval', 'runs', '20260401', 'task-2', 'workspace');
   for (const dir of [clean, tree, evalRun]) mkdirSync(dir, { recursive: true });
   imported = new Map<string, string>();
   writeFileSync(sessionsFile, JSON.stringify([
@@ -128,6 +132,7 @@ test('page query requires every term in the title or cwd and still paginates by 
   assert.deepEqual(scanner.page(100, null, ' NEEDLE ').sessions.map((s) => s.sessionId), ['q-two', 'q-one']);
   assert.deepEqual(scanner.page(100, null, 'needle app').sessions.map((s) => s.sessionId), ['q-two'], 'terms may be split across title and cwd');
   assert.deepEqual(scanner.page(100, null, 'NEEDLE ALPHA').sessions.map((s) => s.sessionId), ['q-one']);
+  assert.deepEqual(scanner.page(100, null, 'needle needle').sessions.map((s) => s.sessionId), ['q-two', 'q-one'], 'repeated terms are searched once');
   assert.deepEqual(scanner.page(100, null, 'needle missing').sessions, []);
   assert.deepEqual(scanner.page(100, null, '   '), scanner.page(100, null), 'blank query keeps the old behavior');
 
@@ -137,6 +142,13 @@ test('page query requires every term in the title or cwd and still paginates by 
   const second = scanner.page(1, first.nextCursor, 'needle');
   assert.deepEqual(second.sessions.map((s) => s.sessionId), ['q-one']);
   assert.equal(second.nextCursor, null);
+
+  // The row holding the cursor was imported (and thus left the external list) before the next
+  // page request: the cursor still resumes at the first older row instead of returning empty.
+  imported.set('q-two', 'claude');
+  const afterImport = scanner.page(1, first.nextCursor, 'needle');
+  assert.deepEqual(afterImport.sessions.map((s) => s.sessionId), ['q-one']);
+  assert.equal(afterImport.nextCursor, null);
 });
 
 test('the scan lists this machine\'s sessions: newest first, only in existing allowed directories', async () => {
@@ -285,6 +297,9 @@ test('GET /api/local-sessions serves a page, filters by q, and keeps the scan fr
     assert.equal(found.status, 200);
     const filtered = await found.json() as { sessions: Array<{ sessionId: string }> };
     assert.deepEqual(filtered.sessions.map((s) => s.sessionId), ['s-new']);
+    const noLimit = await fetch(root + '/api/local-sessions?q=work', { headers: auth });
+    const defaulted = await noLimit.json() as { sessions: Array<{ sessionId: string }> };
+    assert.ok(defaulted.sessions.length >= 2, `omitting limit must not collapse the page to one row: ${defaulted.sessions.length}`);
   } finally {
     server.close();
   }

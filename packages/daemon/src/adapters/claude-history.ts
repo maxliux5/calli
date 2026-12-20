@@ -27,11 +27,13 @@ export function claudeLastDialogueTimestamp(jsonlText: string): string | null {
       continue; // a torn line at the edge of the read, or a partially written record
     }
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-    const record = entry as { type?: unknown; timestamp?: unknown; isSidechain?: unknown };
-    if (record.isSidechain === true) continue;
+    const record = entry as { type?: unknown; timestamp?: unknown; isSidechain?: unknown; isMeta?: unknown };
+    if (record.isSidechain === true || record.isMeta === true) continue;
     if (record.type !== 'user' && record.type !== 'assistant') continue;
-    if (typeof record.timestamp !== 'string' || !Number.isFinite(Date.parse(record.timestamp))) continue;
-    return record.timestamp;
+    if (typeof record.timestamp !== 'string') continue;
+    const ms = Date.parse(record.timestamp);
+    if (!Number.isFinite(ms)) continue;
+    return new Date(ms).toISOString();
   }
   return null;
 }

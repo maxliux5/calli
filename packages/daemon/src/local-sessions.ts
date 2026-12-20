@@ -50,10 +50,17 @@ function slashPath(path: string): string {
   return path.replace(/\\/g, '/');
 }
 
+function normalizePath(path: string): string {
+  return slashPath(path)
+    .replace(/\/+/g, '/')
+    .replace(/^\/private\/tmp(?=\/|$)/, '/tmp')
+    .replace(/^\/private\/var\/folders(?=\/|$)/, '/var/folders');
+}
+
 /** A path inside `dir`, compared by whole segments rather than as a string prefix. */
 function withinPath(path: string, dir: string): boolean {
-  const target = slashPath(path).replace(/\/+$/, '');
-  const root = slashPath(dir).replace(/\/+$/, '');
+  const target = normalizePath(path).replace(/\/+$/, '');
+  const root = normalizePath(dir).replace(/\/+$/, '');
   if (!root) return target.startsWith('/');
   return target === root || target.startsWith(`${root}/`);
 }
@@ -73,7 +80,7 @@ function isSystemTempPath(path: string): boolean {
  */
 export function isNoiseExternalSession(session: { cwd: string; title: string }, workdirs?: readonly string[]): boolean {
   if (isProbeSession(session.title)) return true;
-  const cwd = slashPath(session.cwd);
+  const cwd = normalizePath(session.cwd);
   const segments = cwd.split('/');
   if (segments.includes('.worktrees') || segments.includes('.git')) return true;
   if (EVAL_RUN_DIR.test(cwd)) return true;
@@ -192,9 +199,12 @@ export class LocalSessions {
    * whitespace-separated term must occur in the title or directory, case-insensitively.
    */
   page(limitRaw: unknown, cursorRaw: unknown, queryRaw?: unknown): LocalSessionPage {
-    const limit = Number.isFinite(Number(limitRaw)) ? Math.min(Math.max(Number(limitRaw), 1), 500) : 100;
+    const parsedLimit = limitRaw === null || limitRaw === undefined || limitRaw === '' ? NaN : Number(limitRaw);
+    const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 500) : 100;
     const cursor = typeof cursorRaw === 'string' && cursorRaw ? cursorRaw : null;
-    const terms = typeof queryRaw === 'string' ? queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
+    const terms = typeof queryRaw === 'string'
+      ? [...new Set(queryRaw.trim().toLowerCase().split(/\s+/).filter(Boolean))]
+      : [];
     const owners = this.deps.importedSessions();
     const all: ExternalSession[] = [];
     let scannedAt: string | null = null;
@@ -213,9 +223,10 @@ export class LocalSessions {
     all.sort((a, b) => key(b).localeCompare(key(a)));
     let start = 0;
     if (cursor !== null) {
-      start = all.findIndex((s) => key(s) === cursor);
-      if (start < 0) return { sessions: [], nextCursor: null, scannedAt };
-      start += 1;
+      // The row named by the cursor may have been imported between pages. Start at the first row
+      // older than it instead of returning an empty page because the exact key disappeared.
+      const next = all.findIndex((s) => key(s).localeCompare(cursor) < 0);
+      start = next < 0 ? all.length : next;
     }
     const rows = all.slice(start, start + limit);
     const nextCursor = start + limit < all.length && rows.length ? key(rows.at(-1)!) : null;

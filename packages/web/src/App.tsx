@@ -1815,13 +1815,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setDrawer(false);
     void refreshThreads(); // the server decides the order
   };
-
-  /** Brings a session found by sidebar search in as a thread and opens it. */
+  const searchExternal = (query: string, cursor: string | null = null) => api.localSessions(cursor, 30, query).catch((e: unknown) => {
+    if (e instanceof ApiError && e.status === 404) return { sessions: [], nextCursor: null, scannedAt: null };
+    if (e instanceof AuthError) handleError(e);
+    throw e;
+  });
   const importExternal = async (session: ExternalSession): Promise<void> => {
-    try {
-      openThread(await api.importSession(session.agent, session.sessionId));
-    } catch (e) {
-      // A bad token ends the session; the sidebar shows other failures beside the row.
+    try { openThread(await api.importSession(session.agent, session.sessionId)); } catch (e) {
       if (e instanceof AuthError) handleError(e);
       throw e;
     }
@@ -2914,7 +2914,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           ].sort((a, b) => (a.hostId === null ? -1 : b.hostId === null ? 1 : hosts.findIndex((h) => h.id === a.hostId) - hosts.findIndex((h) => h.id === b.hostId))) : null}
           onAll={keepThreads && hosts.length > 0 ? () => setAllHosts(true) : undefined}
           onOpenElsewhere={onHost && ((id, thread) => onHost(id, { thread }))}
-          onSearchExternal={api.demo || merging ? undefined : (query, cursor) => api.localSessions(cursor, 30, query)}
+          onSearchExternal={api.demo || merging ? undefined : searchExternal}
           onImportExternal={api.demo || merging ? undefined : importExternal}
           onHide={compact ? undefined : toggleSidebar}
           onThreadMenu={(thread, x, y) => openMachineMenu(thread.id, { x, y })}

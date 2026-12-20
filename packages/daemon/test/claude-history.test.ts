@@ -101,6 +101,15 @@ test('claudeLastDialogueTimestamp: trailing metadata and sidechains do not move 
   assert.equal(claudeLastDialogueTimestamp(''), null);
 });
 
+test('claudeLastDialogueTimestamp: meta entries are skipped and timestamps normalize to UTC', () => {
+  const text = lines(
+    { type: 'user', timestamp: '2026-12-01T08:00:00Z', message: { content: 'old' } },
+    { type: 'assistant', timestamp: '2026-12-03T16:00:00+08:00', message: { content: [] } },
+    { type: 'assistant', timestamp: '2026-12-05T08:00:00.000Z', isMeta: true, message: { content: [] } },
+  );
+  assert.equal(claudeLastDialogueTimestamp(text), '2026-12-03T08:00:00.000Z');
+});
+
 test('readClaudeLastDialogueTimestamp expands a 64 KiB tail to 256 KiB, and never reads beyond that', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'calli-claude-tail-'));
   try {

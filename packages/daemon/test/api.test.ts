@@ -1092,7 +1092,7 @@ test('import: Codex reads just the chosen session and rechecks its directory and
 test('import: sessions the agent already has are listed, and only those in allowed directories', async () => {
   const outside = mkdtempSync(join(tmpdir(), 'calli-test-outside-'));
   const worktree = join(workdir, '.worktrees', 'ci-fix');
-  const evalRun = join(workdir, 'kuka-eval', 'runs', '20261209', 'q2_debug', 'workspace');
+  const evalRun = join(workdir, 'agent-eval', 'runs', '20260401', 'task-2', 'workspace');
   mkdirSync(worktree, { recursive: true });
   mkdirSync(evalRun, { recursive: true });
   try {

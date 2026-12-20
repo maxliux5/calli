@@ -3,7 +3,7 @@
 //   node packages/e2e/local-sessions-shots.mjs [outdir]
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { startDaemon, launchBrowser, openUi, api } from './harness.mjs';
 
 const out = process.argv[2] ?? '/tmp/calli-local-sessions-shots';
@@ -69,10 +69,26 @@ try {
     await page.locator('.sidebar-top button[aria-label*="搜索"], .sidebar-top button[aria-label*="Search"], .sidebar-top button[aria-label*="検索"]').first().click();
     await page.locator('.sidebar-search').fill('终端');
     await page.locator('.external-search .thread-row.external').first().waitFor({ timeout: 20_000 });
+    const dirName = await page.locator('.external-search .thread-row.external .thread-dir').first().innerText();
+    if (dirName !== basename(workdir)) throw new Error(`${name}: external row directory is "${dirName}", expected "${basename(workdir)}"`);
     await page.waitForTimeout(400);
     await page.screenshot({ path: join(out, `search-${name}.png`) });
     await page.close();
   }
+
+  // Import only after all four views have shared the same unimported session list.
+  const imported = await browser.newPage({ viewport: { width: 1440, height: 900 }, colorScheme: 'light' });
+  await openUi(imported, daemon);
+  await imported.locator('.thread-row:not(.external)').first().waitFor({ timeout: 20_000 });
+  await imported.locator('.sidebar-top button[aria-label*="搜索"], .sidebar-top button[aria-label*="Search"], .sidebar-top button[aria-label*="検索"]').first().click();
+  await imported.locator('.sidebar-search').fill('终端');
+  await imported.locator('.external-search .thread-row.external').first().waitFor({ timeout: 20_000 });
+  await imported.locator('.external-search .thread-row.external .thread-item').first().click();
+  await imported.locator('.external-search .thread-row.external').first().waitFor({ state: 'detached', timeout: 20_000 });
+  await imported.waitForTimeout(400);
+  await imported.screenshot({ path: join(out, 'imported-desktop-light.png') });
+  await imported.close();
+
   console.log(`shots in ${out}`);
   console.log(`daemon ${daemon.pid} (${daemon.base}), token ${daemon.token}`);
 } finally {

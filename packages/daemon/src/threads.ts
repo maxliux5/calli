@@ -937,15 +937,15 @@ export class ThreadManager {
     const allowed = new Map<string, boolean>();
     const workdirs = this.workdirs;
     return sessions
-      // An imported conversation stays visible even under an automatically generated directory;
-      // only sessions nobody has brought in yet are noise.
-      .filter((s) => !isNoiseExternalSession(s, workdirs) || !!this.store.findThreadByAgentSession(agent, s.id))
       // A session whose directory has since been removed cannot be continued, so it is not offered.
       .filter((s) => {
         if (!allowed.has(s.cwd)) allowed.set(s.cwd, !!s.cwd && isWithinWorkdirs(s.cwd, workdirs) && isDirectory(s.cwd));
         return allowed.get(s.cwd);
       })
       .map((s) => ({ ...s, threadId: this.store.findThreadByAgentSession(agent, s.id)?.id ?? null }))
+      // An imported conversation stays visible even under an automatically generated directory;
+      // only sessions nobody has brought in yet are noise.
+      .filter((s) => s.threadId !== null || !isNoiseExternalSession(s, workdirs))
       // Newest first; sessions with no date go last.
       .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
   }

@@ -1,6 +1,6 @@
 import brandIcon from '../assets/calli.svg';
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type TouchEvent } from 'react';
-import type { ExternalSession, HostInfo, LocalSessionPage, SearchHit, Section, Thread } from '../api';
+import { AuthError, type ExternalSession, type HostInfo, type LocalSessionPage, type SearchHit, type Section, type Thread } from '../api';
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
@@ -240,8 +240,11 @@ export function Sidebar({
         if (stale || seq !== externalSeq.current) return;
         setExternalResults({ for: query, scope: externalScope, sessions: page.sessions, cursor: page.nextCursor });
         setExternalStatus('ready');
-      }).catch(() => {
-        if (!stale && seq === externalSeq.current) setExternalStatus('failed');
+      }).catch((error: unknown) => {
+        if (stale || seq !== externalSeq.current) return;
+        // App reports an expired token and signs out; there is no retry to offer here.
+        if (error instanceof AuthError) { setExternalStatus('idle'); return; }
+        setExternalStatus('failed');
       });
     }, 220);
     return () => { stale = true; clearTimeout(timer); };
@@ -763,8 +766,10 @@ export function Sidebar({
         return { ...prev, sessions: [...prev.sessions, ...added], cursor: page.nextCursor };
       });
       setExternalMore('idle');
-    }).catch(() => {
-      if (seq === externalSeq.current) setExternalMore('failed');
+    }).catch((error: unknown) => {
+      if (seq !== externalSeq.current) return;
+      if (error instanceof AuthError) { setExternalMore('idle'); return; }
+      setExternalMore('failed');
     });
   };
 
@@ -782,8 +787,8 @@ export function Sidebar({
           sessions: prev.sessions.filter((s) => `${s.agent}:${s.sessionId}` !== key),
         } : prev);
       }
-    } catch {
-      if (seq === externalSeq.current) setExternalImportError(session);
+    } catch (error) {
+      if (seq === externalSeq.current && !(error instanceof AuthError)) setExternalImportError(session);
     } finally {
       // A query/scope switch already cleared the busy state; do not clear a newer import's row.
       if (seq === externalSeq.current) setExternalImporting(null);
@@ -811,7 +816,7 @@ export function Sidebar({
             <span className="thread-head">
               <span className="thread-title">{thread.title}</span>
               {busy && <span className="thread-note external">{t('sidebar.externalImporting')}</span>}
-              {flat && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
+              {session.title.trim() && <span className="thread-dir">{folderName(session.cwd)}</span>}
             </span>
           </span>
           <span className="thread-meta">
@@ -996,7 +1001,6 @@ export function Sidebar({
   };
   // Like Orca's agents under a task: the topic's row, then one line per forked conversation or member.
   const entry = (thread: Thread, on?: Elsewhere, inDone = false) => {
-    if (thread.external) return externalRow(thread);
     const team = on?.open
       ? (mergedMembersByHost?.get(on.hostId ?? null)?.get(thread.id) ?? [])
       : (teamOf(thread) ?? []);
