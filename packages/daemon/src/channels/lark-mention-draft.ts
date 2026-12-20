@@ -14,8 +14,12 @@ import {
 
 export const MENTION_DRAFT_SETTINGS_KEY = 'larkMentionDraftSettings';
 
+export const MENTION_DRAFT_PERMISSION_MODES = ['readonly_auto', 'ask', 'auto_edit', 'full_access'] as const;
+export type MentionDraftPermissionMode = typeof MENTION_DRAFT_PERMISSION_MODES[number];
+
 export interface LarkMentionDraftSettings {
   enabled: boolean;
+  permissionMode: MentionDraftPermissionMode;
   pollIntervalSec: number;
   maxPerHour: number;
   includeChats: string[];
@@ -81,6 +85,7 @@ const validId = (value: unknown): value is string => typeof value === 'string' &
 export function defaultMentionDraftSettings(): LarkMentionDraftSettings {
   return {
     enabled: false,
+    permissionMode: 'readonly_auto',
     pollIntervalSec: DEFAULT_POLL_SEC,
     maxPerHour: DEFAULT_MAX_PER_HOUR,
     includeChats: [],
@@ -113,15 +118,18 @@ export function normalizeMentionDraftSettings(input: unknown): LarkMentionDraftS
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('invalid mention drafts');
   const value = input as ObjectValue;
   const enabled = value.enabled ?? false;
+  const permissionMode = value.permissionMode === undefined ? 'readonly_auto' : value.permissionMode;
   const pollIntervalSec = value.pollIntervalSec ?? DEFAULT_POLL_SEC;
   const maxPerHour = value.maxPerHour ?? DEFAULT_MAX_PER_HOUR;
   const ignoreAtAll = value.ignoreAtAll ?? true;
   if (typeof enabled !== 'boolean') throw new Error('enabled must be boolean');
+  if (!MENTION_DRAFT_PERMISSION_MODES.includes(permissionMode)) throw new Error('invalid permissionMode');
   if (!Number.isInteger(pollIntervalSec) || pollIntervalSec < 10 || pollIntervalSec > 300) throw new Error('poll interval');
   if (!Number.isInteger(maxPerHour) || maxPerHour < 1 || maxPerHour > 30) throw new Error('max per hour');
   if (typeof ignoreAtAll !== 'boolean') throw new Error('ignoreAtAll must be boolean');
   return {
     enabled,
+    permissionMode,
     pollIntervalSec,
     maxPerHour,
     includeChats: chatIds(value.includeChats, 'includeChats'),

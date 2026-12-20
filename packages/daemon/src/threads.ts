@@ -54,7 +54,8 @@ import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } fr
 import { McpManager } from './mcp.js';
 import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
-import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type SupervisorAttribution, type TurnChannel, type TurnOrigin, normalizeTurnOrigin } from './events.js';
+import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type ApprovalAttribution, type TurnChannel, type TurnOrigin, normalizeTurnOrigin } from './events.js';
+import { classifyReadOnlyCheckerApproval } from './readonly-checker-gate.js';
 import { classifyTurnError, ModelRecoveryStore, normalizeAttachedContext, sameConfig, type AttachedContextItem, type FailureDiagnosis, type LastGoodConfig } from './model-recovery.js';
 import { TopicSupervision, type TopicSupervisionViewBatch, type TopicWatchView } from './topic-supervision.js';
 import { AutoRecommendEngine } from './auto-recommend.js';
@@ -478,7 +479,7 @@ interface PendingApproval {
   /** The option ids the agent offered. Anything else is refused instead of being passed on. */
   optionIds: string[];
   toolCall: Record<string, unknown>;
-  resolve(decision: ApprovalDecision, answeredBy?: SupervisorAttribution): void;
+  resolve(decision: ApprovalDecision, answeredBy?: ApprovalAttribution): void;
 }
 
 type Listener = (event: StoredEvent) => void;
@@ -3023,6 +3024,11 @@ export class ThreadManager {
     if (updates.permissionMode !== undefined) {
       const mode = this.validatePermissionMode(thread.agent, updates.permissionMode);
       patch.permissionMode = mode;
+      // Taking manual control of the permission level disarms this thread's background gate for good.
+      if (thread.researchTrigger?.readonlyAuto === true) {
+        const { readonlyAuto: _readonlyAuto, ...researchTrigger } = thread.researchTrigger;
+        patch.researchTrigger = researchTrigger;
+      }
       // A live session switches now; otherwise the next session starts with the new level.
       const session = this.sessions.get(id);
       if (session?.setPermissionMode) await session.setPermissionMode(mode);
@@ -4738,7 +4744,7 @@ export class ThreadManager {
    * An option the agent did not offer is an error: agents treat unknown ids as a refusal,
    * which would silently turn a mistyped "allow" into "deny".
    */
-  resolveApproval(approvalId: string, decision: ApprovalDecision, answeredBy?: SupervisorAttribution): boolean {
+  resolveApproval(approvalId: string, decision: ApprovalDecision, answeredBy?: ApprovalAttribution): boolean {
     const p = this.approvals.get(approvalId);
     if (!p) return false;
     if (!('cancelled' in decision) && !p.optionIds.includes(decision.optionId)) {
@@ -5173,7 +5179,7 @@ export class ThreadManager {
               const answer = turnAnswer(this.store.voiceAnswerEvents(nativeThreadId, event.turnId), event.turnId);
               report(`turn:${event.turnId}`, outcome.outcome === 'ok' ? answer
                 : outcome.outcome === 'cancelled' ? '任务已停止。' : `任务失败。${outcome.message ?? answer}`);
-            } else if (event.type === 'approval.request' || event.type === 'input.request') {
+            } else if ((event.type === 'approval.request' || event.type === 'input.request') && event.data.autoResolved !== true) {
               const relevant = nativeThreadId !== threadId ? event.threadId === threadId
                 : this.coordination?.metadata(event.threadId)?.rootId === this.coordination?.metadata(nativeThreadId)?.rootId;
               if (relevant) report(`attention:${event.threadId}:${event.seq}`,
@@ -5461,6 +5467,40 @@ export class ThreadManager {
     }
   }
 
+  /** The persisted turn.started event also survives a daemon restart. */
+  private isProactiveTurn(threadId: string, turnId: string): boolean {
+    try {
+      const started = this.store.listEventsOfType(threadId, 'turn.started').find(event => event.turnId === turnId);
+      return started?.data.proactive === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Fail-closed gate for the first background research turn of a mention-draft thread. Any missing
+   * precondition, unknown command or missing option returns null so the ordinary approval flow waits.
+   */
+  private readOnlyGateApproval(threadId: string, turnId: string, req: ApprovalRequest): { optionId: string; reason: string } | null {
+    try {
+      const thread = this.store.getThread(threadId);
+      if (!thread || thread.archivedAt || thread.permissionMode !== 'ask') return null;
+      if (thread.researchTrigger?.kind !== 'mention_draft' || thread.researchTrigger.readonlyAuto !== true) return null;
+      if (!this.isProactiveTurn(threadId, turnId)) return null;
+      const verdict = classifyReadOnlyCheckerApproval(
+        { title: req.title, toolCall: req.toolCall },
+        { cwd: thread.cwd },
+      );
+      if (verdict.decision === 'ask_human') return null;
+      const kind = verdict.decision === 'allow_readonly' ? 'allow_once' : 'reject_once';
+      const option = req.options.find(item => item.kind === kind);
+      if (!option) return null;
+      return { optionId: option.optionId, reason: verdict.reason };
+    } catch {
+      return null;
+    }
+  }
+
   private hooksFor(threadId: string, turnId: string): TurnHooks {
     this.approvalTurns.set(turnId, threadId);
     const started = performance.now();
@@ -5490,6 +5530,23 @@ export class ThreadManager {
         const native = [...(this.nativeTurns.get(threadId)?.values() ?? [])].includes(turnId);
         if (this.approvalTurns.get(turnId) !== threadId || run?.cancelRequested || (run?.turnId !== turnId && !native)) return Promise.resolve({ cancelled: true });
         const approvalId = randomUUID();
+        const gated = this.readOnlyGateApproval(threadId, turnId, req);
+        if (gated) {
+          const decision: ApprovalDecision = { optionId: gated.optionId };
+          this.emitThreadEvent(threadId, turnId, 'approval.request', {
+            approvalId,
+            title: req.title,
+            options: req.options,
+            toolCall: req.toolCall,
+            autoResolved: true,
+          });
+          this.emitThreadEvent(threadId, turnId, 'approval.resolved', {
+            approvalId,
+            decision,
+            answeredBy: { kind: 'readonly_gate', reason: gated.reason },
+          });
+          return Promise.resolve(decision);
+        }
         return new Promise<ApprovalDecision>((resolve) => {
           this.approvals.set(approvalId, {
             threadId,

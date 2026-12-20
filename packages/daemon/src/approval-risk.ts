@@ -6,7 +6,7 @@ const REDLINE_RULES: Array<{ category: string; label: string; pattern: RegExp }>
     // Mentioning a credential is not enough: writing, committing, uploading or transmitting it is.
     category: 'secret_exposure',
     label: '写入或外传密钥、凭据',
-    pattern: /(?=[\s\S]*(?:(?:api[\s_-]*key|access[\s_-]*token|auth[\s_-]*token|bearer[\s_-]*token|refresh[\s_-]*token|api[\s_-]*token|secret(?:[\s_-]*(?:key|token))?|client[\s_-]*secret|private[\s_-]*key|credentials?|password|passwd)(?![A-Za-z])|密钥|凭据|令牌|密码))(?=[\s\S]*(?:(?<![A-Za-z])(?:write|save|store|commit|upload|send|transmit|share|expose|print|log|post|leak)(?![A-Za-z])|写入|写进|写到|保存到|存储到|提交到|上传|发送|传给|传输|分享|泄露|打印到|记录到|贴到|配置到|放到))/i,
+    pattern: /(?=[\s\S]*(?<![A-Za-z])(?:(?:api[\s_-]*key|access[\s_-]*token|auth[\s_-]*token|bearer[\s_-]*token|refresh[\s_-]*token|api[\s_-]*token|secret(?:[\s_-]*(?:key|token))?|client[\s_-]*secret|private[\s_-]*key|credentials?|password|passwd)(?![A-Za-z])|密钥|凭据|令牌|密码))(?=[\s\S]*(?:(?<![A-Za-z])(?:write|save|store|commit|upload|send|transmit|share|expose|print|log|post|leak)(?![A-Za-z])|写入|写进|写到|保存到|存储到|提交到|上传|发送|传给|传输|分享|泄露|打印到|记录到|贴到|配置到|放到))/i,
   },
   {
     category: 'permission_escalation',

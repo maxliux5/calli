@@ -5,7 +5,7 @@
 import type { ContextReference } from './context-references';
 import { diffStats } from './diff';
 import { IMAGE_FILE, relativePath } from './paths';
-import type { AttachedContextItem, MessageOrigin, SupervisorAttribution, TurnChannel, TurnPart, VideoRef } from './api';
+import type { AttachedContextItem, ApprovalAttribution, MessageOrigin, SupervisorAttribution, TurnChannel, TurnPart, VideoRef } from './api';
 import { formatDate, formatList, t } from './i18n';
 import { withVoiceItems, type VoiceTranscript } from './voice-timeline';
 
@@ -105,7 +105,7 @@ export interface Thought {
 /** A question or plan approval the agent asked. `ended` on a cancelled answer means the turn ran out under it. */
 export type AutoRecommendRecord = { summary: string[]; reason: 'countdown' | 'immediate' | 'manual' };
 
-export type InputItem = { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; dispatch?: import('./api').DispatchPromptData; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: SupervisorAttribution; autoRecommended?: AutoRecommendRecord };
+export type InputItem = { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; dispatch?: import('./api').DispatchPromptData; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: ApprovalAttribution; autoRecommended?: AutoRecommendRecord };
 
 export type ApprovalItem = {
   kind: 'approval';
@@ -119,8 +119,8 @@ export type ApprovalItem = {
   diffs: FileDiff[];
   /** The shell command about to run, when the request is for one. */
   command: string | null;
-  /** Present when a supervising main conversation answered this approval. */
-  answeredBy?: SupervisorAttribution;
+  /** Present when a supervisor or the read-only gate answered this approval. */
+  answeredBy?: ApprovalAttribution;
 };
 
 /** What a turn's work is made of, in the order it happened. */
@@ -224,7 +224,7 @@ export function withoutProgress(text: string): string {
     .trim();
 }
 
-export type { SupervisorAttribution, TurnChannel, TurnPart };
+export type { ApprovalAttribution, SupervisorAttribution, TurnChannel, TurnPart };
 
 export type SupervisionAction =
   | {
@@ -285,15 +285,17 @@ export type SupervisionAction =
       at: string;
     };
 
-function parseAnsweredBy(raw: unknown): SupervisorAttribution | undefined {
+function parseAnsweredBy(raw: unknown): ApprovalAttribution | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const { kind, threadId, title, reason } = raw as Record<string, unknown>;
+  const why = typeof reason === 'string' && reason.trim() ? reason.trim() : undefined;
+  if (kind === 'readonly_gate') return { kind, ...(why ? { reason: why } : {}) };
   if (kind !== 'supervisor' || typeof threadId !== 'string' || !threadId) return undefined;
   return {
     kind: 'supervisor',
     threadId,
     title: typeof title === 'string' && title ? title : threadId,
-    ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim() } : {}),
+    ...(why ? { reason: why } : {}),
   };
 }
 

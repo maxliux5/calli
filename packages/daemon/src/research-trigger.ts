@@ -4,6 +4,8 @@ export type ResearchTriggerKind = 'self_trigger' | 'mention_draft';
 export interface ResearchTrigger {
   phrase: string;
   kind?: ResearchTriggerKind;
+  /** Only mention-draft background turns may use the thread's read-only approval gate. */
+  readonlyAuto?: boolean;
 }
 
 /** A stored trigger phrase is one short line. Returns null when the text cannot be one. */
@@ -29,12 +31,22 @@ export function parseResearchTrigger(value: unknown): ResearchTrigger | null | u
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('researchTrigger must be an object or null');
   }
-  const raw = value as { phrase?: unknown; kind?: unknown };
+  const raw = value as { phrase?: unknown; kind?: unknown; readonlyAuto?: unknown };
   const phrase = researchPhrase(raw.phrase);
   if (!phrase) throw new Error('researchTrigger.phrase must be 1..40 characters');
+  if (raw.readonlyAuto !== undefined && typeof raw.readonlyAuto !== 'boolean') {
+    throw new Error('researchTrigger.readonlyAuto must be a boolean');
+  }
+  if (raw.readonlyAuto === true && raw.kind !== 'mention_draft') {
+    throw new Error('researchTrigger.readonlyAuto is only valid for mention_draft');
+  }
   if (raw.kind === undefined) return { phrase };
   if (raw.kind !== 'self_trigger' && raw.kind !== 'mention_draft') {
     throw new Error('researchTrigger.kind must be self_trigger or mention_draft');
   }
-  return { phrase, kind: raw.kind };
+  return {
+    phrase,
+    kind: raw.kind,
+    ...(raw.readonlyAuto === true ? { readonlyAuto: true } : {}),
+  };
 }

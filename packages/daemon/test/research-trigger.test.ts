@@ -31,6 +31,13 @@ test('researchTrigger validates and persists as JSON without assigning a fork gr
   assert.deepEqual(parseResearchTrigger({ phrase: `${String.fromCharCode(0x200b)}严肃学习${String.fromCharCode(0x200d)}` }), { phrase: '严肃学习' });
   assert.throws(() => parseResearchTrigger({ phrase: String.fromCharCode(0x200e, 0x200d) }), /1\.\.40/);
   assert.throws(() => parseResearchTrigger({ phrase: '我看看', kind: 'other' }), /kind/);
+  assert.deepEqual(parseResearchTrigger({ phrase: '查问题', kind: 'mention_draft', readonlyAuto: true }),
+    { phrase: '查问题', kind: 'mention_draft', readonlyAuto: true });
+  assert.deepEqual(parseResearchTrigger({ phrase: '查问题', kind: 'mention_draft', readonlyAuto: false }),
+    { phrase: '查问题', kind: 'mention_draft' }, 'false is normalized away');
+  assert.throws(() => parseResearchTrigger({ phrase: '查问题', kind: 'mention_draft', readonlyAuto: 'yes' }), /readonlyAuto must be a boolean/);
+  assert.throws(() => parseResearchTrigger({ phrase: '我看看', kind: 'self_trigger', readonlyAuto: true }), /only valid for mention_draft/);
+  assert.throws(() => parseResearchTrigger({ phrase: '我看看', readonlyAuto: true }), /only valid for mention_draft/);
 
   const root = rootOf();
   const store = new Store(root);
@@ -39,6 +46,12 @@ test('researchTrigger validates and persists as JSON without assigning a fork gr
     const thread = store.getThread('research')!;
     assert.deepEqual(thread.researchTrigger, { phrase: '严肃学习', kind: 'self_trigger' });
     assert.equal(thread.forkGroup, null);
+
+    create(store, 'mention', '[调研] 某个 @ 问题', {
+      researchTrigger: { phrase: '请查一下', kind: 'mention_draft', readonlyAuto: true },
+    });
+    assert.deepEqual(store.getThread('mention')!.researchTrigger,
+      { phrase: '请查一下', kind: 'mention_draft', readonlyAuto: true }, 'the gate flag survives JSON persistence');
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });

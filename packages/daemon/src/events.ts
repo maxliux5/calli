@@ -86,6 +86,14 @@ export interface SupervisorAttribution {
   reason?: string;
 }
 
+/** Attribution when the mention-draft read-only gate answers a background approval itself. */
+export interface ReadOnlyGateAttribution {
+  kind: 'readonly_gate';
+  reason?: string;
+}
+
+export type ApprovalAttribution = SupervisorAttribution | ReadOnlyGateAttribution;
+
 /** Structured origin for turns started by an internal channel rather than a person. */
 export type TurnPart = { kind: 'person'; text: string } | { kind: 'lark' | 'worker' | 'meeting-prep'; count: number };
 /** `mixed`: several arrivals folded into one Router turn, in order; `parts` keeps them apart for display. */

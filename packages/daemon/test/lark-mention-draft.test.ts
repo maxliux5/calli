@@ -163,6 +163,8 @@ test('mention drafts default off and validate the independent settings', async (
       { maxPerHour: 0 },
       { maxPerHour: 31 },
       { maxPerHour: 1.5 },
+      { permissionMode: 'superuser' },
+      { permissionMode: null },
       { includeChats: ['bad chat'] },
       { excludeChats: ['x'.repeat(201)] },
     ]) assert.throws(() => normalizeMentionDraftSettings(invalid), undefined, JSON.stringify(invalid));
@@ -170,6 +172,18 @@ test('mention drafts default off and validate the independent settings', async (
     assert.deepEqual(normalized.includeChats, ['oc_a', 'oc_b']);
     assert.deepEqual(normalized.excludeChats, ['oc_c', 'oc_d']);
   } finally { await h.close(); }
+});
+
+test('mention draft permission defaults to readonly_auto, accepts all four levels and preserves old partial configs', () => {
+  assert.equal(defaultMentionDraftSettings().permissionMode, 'readonly_auto');
+  assert.equal(normalizeMentionDraftSettings({ enabled: true }).permissionMode, 'readonly_auto', 'a persisted old config has no permissionMode');
+  assert.equal(normalizeMentionDraftSettings({ permissionMode: undefined }).permissionMode, 'readonly_auto');
+  for (const permissionMode of ['readonly_auto', 'ask', 'auto_edit', 'full_access'] as const) {
+    assert.equal(normalizeMentionDraftSettings({ permissionMode }).permissionMode, permissionMode);
+  }
+  assert.throws(() => normalizeMentionDraftSettings({ permissionMode: 'full-access' }), /invalid permissionMode/);
+  assert.throws(() => normalizeMentionDraftSettings({ permissionMode: 1 }), /invalid permissionMode/);
+  assert.throws(() => normalizeMentionDraftSettings({ permissionMode: null }), /invalid permissionMode/);
 });
 
 test('hard filters exclude at-all, bots, self and other mention ids while the CLI still asks for at-me', async () => {
@@ -649,12 +663,13 @@ test('GET and PUT /api/channels/lark/mention-drafts return settings with scan st
     assert.equal(body.status.hourlyCount, 0);
 
     const put = await fetch(base + '/api/channels/lark/mention-drafts', {
-      method: 'PUT', headers, body: JSON.stringify({ enabled: true, maxPerHour: 4 }),
+      method: 'PUT', headers, body: JSON.stringify({ enabled: true, maxPerHour: 4, permissionMode: 'auto_edit' }),
     });
     assert.equal(put.status, 200);
     const saved = await put.json() as any;
     assert.equal(saved.enabled, true);
     assert.equal(saved.maxPerHour, 4);
+    assert.equal(saved.permissionMode, 'auto_edit');
     assert.deepEqual(saved.status, status);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));

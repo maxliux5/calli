@@ -3,7 +3,8 @@ import type { Api, LarkMentionDraftView, LarkMentionDraftSettings } from '../api
 import { t } from '../i18n';
 import { timeAgo } from '../sessions';
 import { hourlyFromServer, hourlySynced, type HourlyDraft } from '../mention-draft-form';
-import { IconChevron, IconClose, IconPlus } from './icons';
+import { MENTION_PERMISSION_MODES, mentionPermissionChange, mentionPermissionMode } from '../mention-draft-permission';
+import { IconCheck, IconChevron, IconClose, IconPlus } from './icons';
 import { Popover } from './Popover';
 import './lark-mention-draft.css';
 
@@ -108,6 +109,7 @@ export function LarkMentionDraftSettings({ api }: { api: Api }) {
 
   const status = view.status;
   const lastError = status.lastError;
+  const permissionMode = mentionPermissionMode(view.permissionMode);
   return <section className="lark-mention-draft" aria-label={title}>
     <div className="personal-setting-line lark-mention-draft-head">
       <span>{title}<small>{t('lark.mentionDrafts.hint')}</small></span>
@@ -126,6 +128,28 @@ export function LarkMentionDraftSettings({ api }: { api: Api }) {
           </button>)}
         </Popover>
       </div>
+      <div className="lark-group lark-mention-draft-permission">
+        <span>{t('lark.mentionDrafts.permission')}</span>
+        <Popover label={t('lark.mentionDrafts.permission')} placement="below" panelClassName="personal-models lark-mention-draft-permission-panel" triggerClassName="context-btn"
+          trigger={<>{t(`lark.mentionDrafts.permission.${permissionMode}`)}<IconChevron size={13} open /></>}>
+          {close => MENTION_PERMISSION_MODES.map(mode => <button key={mode} className="pop-item" role="menuitemradio"
+            aria-checked={permissionMode === mode}
+            onClick={() => {
+              close();
+              const patch = mentionPermissionChange(view, mode);
+              if (patch) void update(patch);
+            }}>
+            <span className="pop-item-check">{permissionMode === mode && <IconCheck size={14} />}</span>
+            <span className="pop-item-text">
+              <span className="pop-item-label">{t(`lark.mentionDrafts.permission.${mode}`)}</span>
+              <small className="pop-item-hint">{t(`lark.mentionDrafts.permission.${mode}Hint`)}</small>
+            </span>
+          </button>)}
+        </Popover>
+      </div>
+      {permissionMode === 'full_access' && <p className="lark-mention-draft-permission-warning personal-warning">
+        {t('lark.mentionDrafts.permission.fullAccessWarning')}
+      </p>}
       <div className="lark-group">
         <span>{t('lark.mentionDrafts.hourlyLimit')}</span>
         <label className="lark-mention-draft-hourly">

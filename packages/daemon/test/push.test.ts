@@ -127,6 +127,25 @@ test('push settings persist, test uses bot argv/stdin, safe links, scrubbed envi
     assert.equal((await (await h.api('status')).json()).records.length, 2);
   } finally { await h.close(); }
 });
+test('auto-resolved readonly gate approvals never join waits or send a Feishu approval card', async () => {
+  const h = await setup(); try {
+    h.push.putSettings({ enabled: true, waiting: true });
+    h.emit('turn.started', { proactive: true });
+    h.emit('approval.request', { approvalId: 'readonly-auto', title: 'git status', autoResolved: true });
+    assert.equal((h.push as any).waits.get(h.thread.id)?.size ?? 0, 0, 'auto-resolved requests are not pending waits');
+    h.emit('approval.resolved', {
+      approvalId: 'readonly-auto', decision: { optionId: 'allow' },
+      answeredBy: { kind: 'readonly_gate', reason: '只读 git status' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(h.sent().length, 0);
+
+    h.emit('approval.request', { approvalId: 'needs-human', title: 'python3 -c inline' });
+    await wait(() => h.sent().length === 1);
+    assert.match(h.sent()[0].input, /等你批准/);
+  } finally { await h.close(); }
+});
+
 test('status exposes the auto address without persisting it, and cards use it', async () => {
   const h = await setup({ env: { CALLI_PUBLIC_URL: '', CALLI_HOST: '203.0.113.7', CALLI_PORT: '9123' } });
   try {

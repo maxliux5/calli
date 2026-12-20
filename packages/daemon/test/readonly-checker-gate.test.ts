@@ -143,6 +143,7 @@ test('read-only checker gate allows local read tools and narrowly whitelisted co
     'NO_COLOR=1 FORCE_COLOR=0 git diff',
     'CALLI_PUBLISH_DENYLIST=/dev/null npm run check:publish',
     'rg "->|&&" packages/daemon/src',
+    'git status && git log -n 10 --oneline && grep -rn "GetWechatAccessToken" . 2>/dev/null | head -n 50',
     'cat .env.example',
   ];
   for (const command of commands) expectDecision(command, 'allow_readonly');
@@ -173,6 +174,7 @@ test('read-only checker gate rejects writes, red lines, sensitive paths and shel
 
   const commands = [
     'git -c core.pager=sh diff',
+    'echo "print access token"',
     'git -c core.fsmonitor=/tmp/pwn status',
     'git --config-env=core.pager=PAGER diff',
     'git --exec-path=/tmp/evil status',

@@ -1647,6 +1647,12 @@ function approvalTrace(item: Extract<Item, { kind: 'approval' }>, roots: string[
   if (!decision) return null;
   const title = shortenPaths(item.title, roots);
   const allowed = 'optionId' in decision && item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
+  if (item.answeredBy?.kind === 'readonly_gate') {
+    return {
+      icon: allowed ? 'check' : 'hand',
+      text: allowed ? t('trace.readonlyAllowed', title, item.answeredBy.reason) : t('trace.readonlyRejected', title, item.answeredBy.reason),
+    };
+  }
   if (item.answeredBy?.kind === 'supervisor') {
     return {
       icon: allowed ? 'check' : 'hand',

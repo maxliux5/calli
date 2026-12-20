@@ -11,6 +11,8 @@
 .lark-mention-draft-error { margin: 0 0 8px; color: var(--warn); font-size: 12px; line-height: 1.5; text-align: right; }
 .lark-mention-draft-status { margin: 2px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; text-align: right; }
 .lark-mention-draft-last-triggered { margin: 2px 0 10px; color: var(--faint); font-size: 11px; line-height: 1.5; text-align: right; }
+.lark-mention-draft-permission-warning { margin: -2px 0 6px; font-size: 12px; line-height: 1.5; text-align: right; }
+.lark-mention-draft-permission-panel { width: 22em; max-width: calc(100vw - 24px); }
 @media (max-width: 640px) {
   .lark-mention-draft-body .lark-group { flex-wrap: wrap; gap: 7px 12px; }
   .lark-mention-draft-chats .lark-items { justify-content: flex-start; }
@@ -18,4 +20,5 @@
   .lark-mention-draft-add input { flex: 1; max-width: 15em; }
   .lark-mention-draft-chats .lark-item code { max-width: 12em; }
   .lark-mention-draft-error, .lark-mention-draft-status, .lark-mention-draft-last-triggered { text-align: left; }
+  .lark-mention-draft-permission-warning { text-align: left; }
 }

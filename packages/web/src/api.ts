@@ -403,6 +403,14 @@ export interface SupervisorAttribution {
   title: string;
   reason?: string;
 }
+
+/** Attribution recorded when the mention-draft read-only gate answers an approval itself. */
+export interface ReadOnlyGateAttribution {
+  kind: 'readonly_gate';
+  reason?: string;
+}
+
+export type ApprovalAttribution = SupervisorAttribution | ReadOnlyGateAttribution;
 export interface AutoHandoverView {
   enabled: boolean; source: 'thread' | 'collaboration' | 'global'; override: boolean | null;
   state?: 'checking' | 'forking' | 'forked' | 'preparing' | 'countdown' | 'stopped' | 'failed';
@@ -779,8 +787,11 @@ export interface LarkSelfTriggerStatus {
   lastError: string | null;
   count: number;
 }
+export type MentionDraftPermissionMode = 'readonly_auto' | 'ask' | 'auto_edit' | 'full_access';
 export interface LarkMentionDraftSettings {
   enabled: boolean;
+  /** Missing on older daemons; the client displays the safe default. */
+  permissionMode?: MentionDraftPermissionMode;
   pollIntervalSec: number;
   maxPerHour: number;
   includeChats: string[];

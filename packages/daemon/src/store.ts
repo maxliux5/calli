@@ -1762,6 +1762,7 @@ export class Store {
         | 'supervised'
         | 'supervisedBy'
         | 'worktree'
+        | 'researchTrigger'
       >
     >,
     /**
@@ -1781,7 +1782,7 @@ export class Store {
     };
     this.db
       .prepare(
-        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ?, supervised = ?, supervised_by = ?, worktree = ? WHERE id = ?',
+        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ?, supervised = ?, supervised_by = ?, worktree = ?, research_trigger = ? WHERE id = ?',
       )
       .run(
         next.title,
@@ -1807,6 +1808,7 @@ export class Store {
         next.supervised ? 1 : 0,
         next.supervised ? (next.supervisedBy ?? null) : null,
         next.worktree ? JSON.stringify(next.worktree) : null,
+        next.researchTrigger ? JSON.stringify(next.researchTrigger) : null,
         id,
       );
   }

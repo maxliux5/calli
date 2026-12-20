@@ -1549,6 +1549,9 @@ export class PushService {
       return;
     }
 
+    // The read-only gate emits a request/resolved pair for the timeline, but it is not waiting for a person.
+    if (ev.type === 'approval.request' && ev.data.autoResolved === true) return;
+
     if (ev.type === 'turn.started') {
       this.waits.delete(threadId);
       this.cancelDoneTimer(threadId);
@@ -2084,6 +2087,7 @@ export class PushService {
     const answer = ev.data.answer as { cancelled?: boolean } | undefined;
     let outcome = '已在网页端处理';
     if (answeredBy?.kind === 'supervisor') outcome = '已由主对话代处理';
+    else if (answeredBy?.kind === 'readonly_gate') outcome = '已由只读规则自动处理';
     else if (decision?.cancelled || answer?.cancelled || ev.data.reason === 'ended') outcome = '已结束';
 
     const resolvedBaseUrl = this.effectiveBaseUrl(s);
