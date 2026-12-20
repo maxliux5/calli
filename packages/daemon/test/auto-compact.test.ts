@@ -10,6 +10,8 @@ import { createHttpServer } from '../src/http.js';
 import type { AgentAdapter, AgentSession, TurnHooks, TurnResult } from '../src/adapters/types.js';
 import {
   AutoCompactGovernor,
+  AUTO_COMPACT_TIMEOUT_MS,
+  COMPACTION_FAILURE_COOLDOWN_MS,
   COMPACTION_LOOP_REASON,
   DEFAULT_COMPACTION_SETTINGS,
   decideCompaction,
@@ -117,26 +119,110 @@ test('two consecutive ineffective compactions open the circuit; one effective ru
   assert.equal(limit, 400_000);
   assert.equal(effectiveCompactionLimit(400_000, 200_000), 200_000);
 
-  let state = governor.recordResult(thread, runResult({ targetTokens: 400_000, afterTokens: 360_000 }));
+  let state = governor.recordResult(thread, runResult({ targetTokens: 400_000, afterTokens: 360_000, beforeSeq: 10 }));
   assert.equal(state.ineffectiveStreak, 1);
   assert.equal(state.circuitOpen, false);
-  state = governor.recordResult(thread, runResult({ targetTokens: 400_000, afterTokens: 390_000 }));
+  assert.equal(state.cooldownUntil, now + COMPACTION_FAILURE_COOLDOWN_MS);
+  assert.equal(state.lastCompactedSeq, 10);
+  state = governor.recordResult(thread, runResult({ targetTokens: 400_000, afterTokens: 390_000, beforeSeq: 11 }));
   assert.equal(state.ineffectiveStreak, 2);
   assert.equal(state.circuitOpen, true);
   assert.equal(state.reasonCode, COMPACTION_LOOP_REASON);
+  assert.equal(state.lastCompactedSeq, 11);
   assert.equal(decideCompaction(decisionInput({ circuitOpen: governor.status(thread).circuitOpen })), null);
 
   governor.resetManual(thread);
   assert.equal(governor.status(thread).circuitOpen, false);
   assert.equal(governor.status(thread).ineffectiveStreak, 0);
+  assert.equal(governor.status(thread).cooldownUntil, null);
+  assert.equal(governor.status(thread).lastCompactedSeq, null);
 
-  governor.recordResult(thread, runResult({ targetTokens: 400_000, afterTokens: 390_000 }));
-  state = governor.recordResult(thread, runResult({ targetTokens: 400_000, afterTokens: 359_999 }));
+  governor.recordResult(thread, runResult({ targetTokens: 400_000, afterTokens: 390_000, beforeSeq: 12 }));
+  state = governor.recordResult(thread, runResult({ targetTokens: 400_000, afterTokens: 359_999, beforeSeq: 13 }));
   assert.equal(state.ineffectiveStreak, 0);
   assert.equal(state.circuitOpen, false);
+  assert.equal(state.cooldownUntil, null);
+  assert.equal(state.lastCompactedSeq, 13);
 
-  state = governor.recordResult(thread, runResult({ afterTokens: null }));
+  state = governor.recordResult(thread, runResult({ afterTokens: null, beforeSeq: 14 }));
   assert.equal(state.ineffectiveStreak, 0, 'unknown post-compaction usage is not evidence of failure');
+  assert.equal(state.lastCompactedSeq, 14);
+});
+
+test('timeout and failure count toward the breaker, cool down, and pin the attempted reading', () => {
+  const governor = new AutoCompactGovernor(new MemorySettings(), () => now);
+  const thread = 'timeout';
+  const attempted = { targetTokens: 400_000, contextWindow: 1_000_000, beforeTokens: 500_000, afterTokens: null };
+  const softCapInput = (seq: number, at = now): CompactionDecisionInput => decisionInput({
+    now: at, human: true, isMainOrLead: true,
+    context: { ...context(500_000), seq },
+    cooldownUntil: governor.status(thread).cooldownUntil,
+    lastCompactedSeq: governor.status(thread).lastCompactedSeq,
+  });
+
+  let state = governor.recordResult(thread, runResult({ ...attempted, outcome: 'timeout', beforeSeq: 10 }));
+  assert.equal(state.ineffectiveStreak, 1);
+  assert.equal(state.circuitOpen, false);
+  assert.equal(state.cooldownUntil, now + COMPACTION_FAILURE_COOLDOWN_MS);
+  assert.equal(state.lastCompactedSeq, 10);
+  assert.equal(decideCompaction(softCapInput(11)), null, 'cooldown blocks even a newer reading');
+
+  const afterCooldown = now + COMPACTION_FAILURE_COOLDOWN_MS;
+  assert.equal(decideCompaction(softCapInput(11, afterCooldown))?.trigger, 'main-soft-limit',
+    'an expired cooldown and a newer sequence allow another attempt');
+  assert.equal(decideCompaction(softCapInput(10, afterCooldown)), null,
+    'the same stale sequence stays blocked after cooldown');
+
+  state = governor.recordResult(thread, runResult({ ...attempted, outcome: 'failed', beforeSeq: 11 }));
+  assert.equal(state.ineffectiveStreak, 2);
+  assert.equal(state.circuitOpen, true);
+  assert.equal(state.reasonCode, COMPACTION_LOOP_REASON);
+  assert.equal(state.openedAt, new Date(now).toISOString());
+  assert.equal(state.lastCompactedSeq, 11);
+
+  governor.resetManual(thread);
+  state = governor.status(thread);
+  assert.equal(state.circuitOpen, false);
+  assert.equal(state.reasonCode, null);
+  assert.equal(state.openedAt, null);
+  assert.equal(state.cooldownUntil, null);
+  assert.equal(state.lastCompactedSeq, null);
+  assert.equal(decideCompaction(decisionInput({
+    human: true, isMainOrLead: true, context: { ...context(500_000), seq: 11 },
+  }))?.trigger, 'main-soft-limit');
+});
+
+test('manual reset before the first decision prevents restoring an old persisted sequence', () => {
+  const restored = new AutoCompactGovernor(new MemorySettings(), () => now);
+  let reads = 0;
+  const loadPersisted = () => { reads += 1; return 77; };
+  assert.equal(restored.effectiveLastCompactedSeq('t', loadPersisted), 77);
+  assert.equal(restored.effectiveLastCompactedSeq('t', loadPersisted), 77);
+  assert.equal(reads, 1, 'the durable baseline is read at most once per process and thread');
+
+  const manualFirst = new AutoCompactGovernor(new MemorySettings(), () => now);
+  manualFirst.resetManual('t');
+  assert.equal(manualFirst.effectiveLastCompactedSeq('t', 77), null,
+    'an explicit manual reset must not be undone by the durable pre-restart baseline');
+});
+
+test('completed compaction without a new reading keeps the streak but blocks the same sequence', () => {
+  const governor = new AutoCompactGovernor(new MemorySettings(), () => now);
+  const thread = 'unknown-after';
+  const state = governor.recordResult(thread, runResult({ outcome: 'completed', afterTokens: null, beforeSeq: 40 }));
+  assert.equal(state.ineffectiveStreak, 0);
+  assert.equal(state.circuitOpen, false);
+  assert.equal(state.cooldownUntil, null);
+  assert.equal(state.lastCompactedSeq, 40);
+
+  const input = (seq: number): CompactionDecisionInput => decisionInput({
+    human: true, isMainOrLead: true, context: { ...context(500_000), seq },
+    lastCompactedSeq: governor.status(thread).lastCompactedSeq,
+  });
+  assert.equal(decideCompaction(input(40)), null);
+  assert.equal(decideCompaction(input(39)), null);
+  assert.equal(decideCompaction(input(41))?.trigger, 'main-soft-limit');
+  assert.equal(AUTO_COMPACT_TIMEOUT_MS, 90_000);
 });
 
 test('concurrent triggers share one in-flight compaction', async () => {
@@ -183,21 +269,93 @@ test('store keeps explicit unknown context and reads human origin from durable e
   }
 });
 
+test('context observation rejects turn billing totals and agy transcript increments', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-auto-compact-context-'));
+  const store = new Store(dir);
+  try {
+    const addThread = (id: string) => store.createThread({
+      id, agent: 'fake', cwd: dir, title: id, permissionMode: 'auto_edit', model: null, effort: null,
+    });
+
+    addThread('turn-total');
+    const live = store.appendEvent('turn-total', 'one', 'usage.updated', { used: 372_671, size: 1_048_576 });
+    store.appendEvent('turn-total', 'one', 'usage.sample', {
+      scope: 'turn', source: 'acp.prompt.usage', input: 7_461_809,
+    });
+    const turnTotal = store.lastContextObservation('turn-total');
+    assert.equal(turnTotal?.seq, live.seq);
+    assert.equal(turnTotal?.tokens, 372_671);
+    assert.equal(turnTotal?.source, 'context');
+
+    addThread('turn-only');
+    store.appendEvent('turn-only', 'one', 'usage.sample', {
+      scope: 'turn', source: 'acp.prompt.usage', input: 7_461_809,
+    });
+    assert.equal(store.lastContextObservation('turn-only'), null, 'a turn total alone is never current context');
+
+    addThread('agy-transcript');
+    const agyLive = store.appendEvent('agy-transcript', 'one', 'usage.updated', { used: 384_960, size: 1_048_576 });
+    store.appendEvent('agy-transcript', 'one', 'usage.sample', {
+      scope: 'request', source: 'agy.transcript', input: 2_646,
+    });
+    const agy = store.lastContextObservation('agy-transcript');
+    assert.equal(agy?.seq, agyLive.seq);
+    assert.equal(agy?.tokens, 384_960);
+    assert.equal(agy?.source, 'context');
+
+    addThread('agy-only');
+    store.appendEvent('agy-only', 'one', 'usage.sample', {
+      scope: 'request', source: 'agy.transcript', input: 2_646,
+    });
+    assert.equal(store.lastContextObservation('agy-only'), null);
+
+    addThread('claude-request');
+    store.appendEvent('claude-request', 'one', 'usage.sample', {
+      scope: 'request', source: 'claude.session', input: 123_000,
+    });
+    assert.equal(store.lastContextObservation('claude-request')?.tokens, 123_000);
+    assert.equal(store.lastContextObservation('claude-request')?.source, 'request');
+
+    assert.equal(store.lastAutoCompactBeforeSeq('turn-total'), null);
+    store.appendEvent('turn-total', 'compact-1', 'turn.done', {
+      autoCompact: true, outcome: 'timeout', beforeSeq: live.seq,
+    });
+    assert.equal(store.lastAutoCompactBeforeSeq('turn-total'), live.seq);
+    store.appendEvent('turn-total', 'ordinary', 'turn.done', { beforeSeq: 999 });
+    assert.equal(store.lastAutoCompactBeforeSeq('turn-total'), live.seq, 'only automatic attempts count');
+    store.appendEvent('turn-total', 'compact-2', 'turn.done', {
+      autoCompact: true, outcome: 'completed', beforeSeq: agyLive.seq,
+    });
+    assert.equal(store.lastAutoCompactBeforeSeq('turn-total'), agyLive.seq, 'the newest automatic attempt wins');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 interface Harness {
   manager: ThreadManager;
   store: Store;
   prompts: string[];
   compactFailures: number;
   workdir: string;
+  restart: () => Promise<ThreadManager>;
   close: () => Promise<void>;
 }
 
-async function harness(options: { compact?: 'ok' | 'error' } = {}): Promise<Harness> {
+async function harness(options: {
+  compact?: 'ok' | 'error' | 'timeout';
+  autoCompactTimeoutMs?: number;
+  now?: () => number;
+  /** Usage emitted after each ordinary turn; null keeps the previous observation sequence. */
+  ordinaryUsed?: number | null;
+} = {}): Promise<Harness> {
   const dataDir = mkdtempSync(join(tmpdir(), 'calli-auto-compact-manager-'));
   const workdir = mkdtempSync(join(tmpdir(), 'calli-auto-compact-work-'));
   const store = new Store(dataDir);
   const prompts: string[] = [];
   let compactFailures = 0;
+  let cancelCompact: (() => void) | undefined;
   const session: AgentSession = {
     agentSessionId: 'fake-session',
     async prompt(input: { text: string }, hooks: TurnHooks): Promise<TurnResult> {
@@ -208,14 +366,30 @@ async function harness(options: { compact?: 'ok' | 'error' } = {}): Promise<Harn
           hooks.emit({ type: 'usage.updated', data: { used: 290_000, size: 1_000_000 } });
           return { stopReason: 'error', error: 'compact failed' };
         }
+        if (options.compact === 'timeout') {
+          return new Promise<TurnResult>(resolve => {
+            // A real agent process keeps the event loop alive while its prompt is pending.
+            const keepAlive = setTimeout(() => {}, 60_000);
+            cancelCompact = () => {
+              clearTimeout(keepAlive);
+              resolve({ stopReason: 'cancelled' });
+            };
+          });
+        }
         hooks.emit({ type: 'usage.updated', data: { used: 100_000, size: 1_000_000 } });
         return { stopReason: 'end_turn' };
       }
       hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
-      hooks.emit({ type: 'usage.updated', data: { used: 310_000, size: 1_000_000 } });
+      if (options.ordinaryUsed !== null) {
+        hooks.emit({ type: 'usage.updated', data: { used: options.ordinaryUsed ?? 310_000, size: 1_000_000 } });
+      }
       return { stopReason: 'end_turn' };
     },
-    async cancel() {},
+    async cancel() {
+      const cancel = cancelCompact;
+      cancelCompact = undefined;
+      cancel?.();
+    },
     async close() {},
   };
   const adapter = {
@@ -228,9 +402,19 @@ async function harness(options: { compact?: 'ok' | 'error' } = {}): Promise<Harn
     start: async () => session,
     models: async () => [],
   } as unknown as AgentAdapter;
-  const manager = new ThreadManager(store, new Map([['fake', adapter]]), [workdir], new AttachmentStore(dataDir));
+  const adapters = new Map([['fake', adapter]]);
+  const managerOptions = {
+    ...(options.autoCompactTimeoutMs !== undefined ? { autoCompactTimeoutMs: options.autoCompactTimeoutMs } : {}),
+    ...(options.now ? { now: options.now } : {}),
+  };
+  let manager = new ThreadManager(store, adapters, [workdir], new AttachmentStore(dataDir), () => [], managerOptions);
+  const restart = async () => {
+    await manager.shutdown();
+    manager = new ThreadManager(store, adapters, [workdir], new AttachmentStore(dataDir), () => [], managerOptions);
+    return manager;
+  };
   return {
-    manager, store, prompts, workdir,
+    get manager() { return manager; }, store, prompts, workdir, restart,
     get compactFailures() { return compactFailures; },
     async close() {
       await manager.shutdown();
@@ -255,9 +439,24 @@ async function waitForTurn(store: Store, id: string): Promise<void> {
   throw new Error('original turn did not finish');
 }
 
+async function runHumanTurn(h: Harness, id: string, text: string): Promise<void> {
+  const started = await h.manager.startTurn(id, { text, fromUser: true });
+  if (!('turnId' in started)) throw new Error('turn unexpectedly queued');
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const done = h.store.listEventsOfType(id, 'turn.done').some(event => event.turnId === started.turnId);
+    if (done) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(`turn ${started.turnId} did not finish`);
+}
+
+const compactPromptCount = (h: Harness) => h.prompts.filter(text => text === '/compact').length;
+
 test('manager compacts before an idle unattended turn, does not reset the human clock, and releases on failure', async () => {
   const ok = await harness();
   try {
+    assert.equal(ok.manager.autoCompactTimeoutMs, AUTO_COMPACT_TIMEOUT_MS);
     seedThread(ok.store, '11111111-1111-4111-8111-111111111111', 300_000, ok.workdir);
     const humanAt = Date.now() - 31 * minute;
     ok.manager.autoCompact.noteHuman('11111111-1111-4111-8111-111111111111', humanAt);
@@ -314,6 +513,82 @@ test('manager applies the soft cap to the Router main thread but not an ordinary
     await h.manager.startTurn(parent, { text: 'lead', fromUser: true });
     await waitForTurn(h.store, parent);
     assert.ok(h.prompts.slice(parentStart).includes('/compact'), 'a parent with a supervised branch gets the lead soft cap');
+  } finally {
+    await h.close();
+  }
+});
+
+test('manager timeout enters cooldown, then opens the circuit after a second attempt', { timeout: 20_000 }, async () => {
+  let clock = Date.now();
+  const h = await harness({
+    compact: 'timeout', autoCompactTimeoutMs: 30, now: () => clock, ordinaryUsed: 400_000,
+  });
+  const id = '77777777-7777-4777-8777-777777777777';
+  try {
+    seedThread(h.store, id, 400_000, h.workdir);
+    h.manager.personal.router.adopt(id);
+    const initial = h.store.lastContextObservation(id);
+    assert.ok(initial);
+
+    await runHumanTurn(h, id, 'one');
+    assert.equal(compactPromptCount(h), 1);
+    let state = h.manager.autoCompact.status(id);
+    assert.equal(state.ineffectiveStreak, 1);
+    assert.equal(state.circuitOpen, false);
+    assert.equal(state.cooldownUntil, clock + COMPACTION_FAILURE_COOLDOWN_MS);
+    assert.equal(state.lastCompactedSeq, initial.seq);
+    let done = h.store.listEventsOfType(id, 'turn.done').filter(event => event.data.autoCompact === true).at(-1);
+    assert.equal(done?.data.beforeSeq, initial.seq);
+    assert.equal(done?.data.outcome, 'timeout');
+    assert.equal(done?.data.autoCompactOutcome, 'timeout');
+
+    await runHumanTurn(h, id, 'two');
+    assert.equal(compactPromptCount(h), 1, 'the next turn inside the cooldown must not compact');
+
+    clock += COMPACTION_FAILURE_COOLDOWN_MS;
+    await runHumanTurn(h, id, 'three');
+    assert.equal(compactPromptCount(h), 2, 'a newer usage sequence allows one attempt after cooldown');
+    state = h.manager.autoCompact.status(id);
+    assert.equal(state.ineffectiveStreak, 2);
+    assert.equal(state.circuitOpen, true);
+    assert.equal(state.reasonCode, COMPACTION_LOOP_REASON);
+    assert.ok((state.lastCompactedSeq ?? 0) > initial.seq);
+
+    await runHumanTurn(h, id, 'four');
+    assert.equal(compactPromptCount(h), 2, 'the open circuit prevents later attempts');
+    done = h.store.listEventsOfType(id, 'turn.done').filter(event => event.data.autoCompact === true).at(-1);
+    assert.equal(done?.data.outcome, 'timeout');
+  } finally {
+    await h.close();
+  }
+});
+
+test('manager restart does not repeat compact for the same stale beforeSeq', { timeout: 20_000 }, async () => {
+  const h = await harness({ compact: 'timeout', autoCompactTimeoutMs: 30, ordinaryUsed: null });
+  const id = '88888888-8888-4888-8888-888888888888';
+  try {
+    seedThread(h.store, id, 400_000, h.workdir);
+    h.manager.personal.router.adopt(id);
+    const initial = h.store.lastContextObservation(id);
+    assert.ok(initial);
+
+    await runHumanTurn(h, id, 'before-restart');
+    assert.equal(compactPromptCount(h), 1);
+    assert.equal(h.store.lastAutoCompactBeforeSeq(id), initial.seq);
+
+    await h.restart();
+    h.manager.personal.router.adopt(id);
+    await runHumanTurn(h, id, 'after-restart');
+    assert.equal(compactPromptCount(h), 1, 'restored beforeSeq blocks the unchanged high reading');
+    assert.equal(h.manager.autoCompact.status(id).lastCompactedSeq, initial.seq);
+
+    h.store.appendEvent(id, null, 'usage.updated', { used: 400_000, size: 1_000_000 });
+    const newer = h.store.lastContextObservation(id);
+    assert.ok(newer && newer.seq > initial.seq);
+    await runHumanTurn(h, id, 'new-reading');
+    assert.equal(compactPromptCount(h), 2, 'a newer context observation releases the latch');
+    const done = h.store.listEventsOfType(id, 'turn.done').filter(event => event.data.autoCompact === true).at(-1);
+    assert.equal(done?.data.beforeSeq, newer.seq);
   } finally {
     await h.close();
   }

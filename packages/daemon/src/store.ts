@@ -2626,7 +2626,8 @@ export class Store {
    * cannot mistake the pre-compaction reading for the result. `usage.updated` is authoritative
    * about the live session. When an adapter emits none, use only request-scoped usage samples:
    * their `input` is Calli's normalized full request input (caches included), never a cumulative
-   * billing total. Codex `update` samples are deltas and are deliberately excluded.
+   * billing total. Codex `update` samples are deltas, ACP prompt totals cover a whole turn, and
+   * agy transcript samples are single-step increments; all three are deliberately excluded.
    */
   lastContextObservation(threadId: string): {
     seq: number; at: string; tokens: number | null; window: number | null; source: 'context' | 'request';
@@ -2637,7 +2638,8 @@ export class Store {
     const request = this.db.prepare(
       `SELECT seq, ts, json_extract(data, '$.input') AS tokens FROM events
        WHERE thread_id = ? AND type = 'usage.sample' AND json_extract(data, '$.input') IS NOT NULL
-         AND (json_extract(data, '$.scope') = 'request' OR json_extract(data, '$.source') = 'acp.prompt.usage')
+         AND json_extract(data, '$.scope') = 'request'
+         AND COALESCE(json_extract(data, '$.source'), '') != 'agy.transcript'
        ORDER BY seq DESC LIMIT 1`,
     ).get(threadId) as { seq: number; ts: string; tokens: number } | undefined;
     if (!current && !request) return null;
@@ -2654,6 +2656,20 @@ export class Store {
       tokens: typeof request!.tokens === 'number' && Number.isFinite(request!.tokens) && request!.tokens >= 0 ? request!.tokens : null,
       window: null, source: 'request',
     };
+  }
+
+  /**
+   * Context sequence of the newest automatic compaction attempt. Restored after a process restart
+   * so one stale high reading cannot trigger the same compaction again before a new observation.
+   */
+  lastAutoCompactBeforeSeq(threadId: string): number | null {
+    const row = this.db.prepare(
+      `SELECT json_extract(data, '$.beforeSeq') AS beforeSeq FROM events
+       WHERE thread_id = ? AND type = 'turn.done' AND json_extract(data, '$.autoCompact') = 1
+         AND json_extract(data, '$.beforeSeq') IS NOT NULL
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(threadId) as { beforeSeq: number | null } | undefined;
+    return typeof row?.beforeSeq === 'number' && Number.isFinite(row.beforeSeq) ? row.beforeSeq : null;
   }
 
   /** Receipt time of the latest real person's message, read from the durable turn origin. */

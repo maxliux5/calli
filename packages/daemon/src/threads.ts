@@ -77,6 +77,7 @@ import { addWorktree, classifyWorkCategory, inferWorkCategory, firstWorkSlug, is
 import { isNoiseExternalSession } from './local-sessions.js';
 import {
   AutoCompactGovernor,
+  AUTO_COMPACT_TIMEOUT_MS,
   decideCompaction,
   type CompactionDecision,
   type CompactionSettings,
@@ -499,9 +500,18 @@ function isDirectory(path: string): boolean {
 /** The most context, in tokens, a handover still carries over by copying the conversation. */
 const RESUME_HANDOVER_MAX_CONTEXT = 50_000;
 
+export interface ThreadManagerOptions {
+  /** Test hook for the silent `/compact` watchdog; defaults to 90 seconds. */
+  autoCompactTimeoutMs?: number;
+  /** Test hook for cooldown and human-clock calculations. */
+  now?: () => number;
+}
+
 export class ThreadManager {
   coordination?: CoordinationManager;
   borrowing?: import('./borrowing.js').BorrowingService;
+  autoCompactTimeoutMs: number;
+  private readonly now: () => number;
 
   /** Drop an idle process so runtime-only connection context takes effect on resume. */
   async refreshRuntime(id: string): Promise<void> {
@@ -601,12 +611,15 @@ export class ThreadManager {
     private readonly attachments: AttachmentStore,
     /** What each instance is beyond its adapter: its adapter kind and linked account. */
     private readonly agentMeta: () => Array<{ id: string; adapter?: string; account?: string | null; hidden?: boolean; activeLogin?: { id: string } & LoginState }> = () => [],
+    options: ThreadManagerOptions = {},
   ) {
+    this.now = options.now ?? (() => Date.now());
+    this.autoCompactTimeoutMs = options.autoCompactTimeoutMs ?? AUTO_COMPACT_TIMEOUT_MS;
     this.dirs = Array.isArray(workdirs) ? new Workdirs(workdirs) : workdirs;
     this.references = new ContextReferences(store, this);
     this.previewNotes = new PreviewNotes(store, this);
     this.injections = new Injections(store);
-    this.autoCompact = new AutoCompactGovernor(store);
+    this.autoCompact = new AutoCompactGovernor(store, this.now);
     this.recovery = new ModelRecoveryStore(store);
     this.autoHandover = new AutoHandover(store, this);
     this.quotaResume = new QuotaResume(store, this, this.autoHandover);
@@ -4810,8 +4823,9 @@ export class ThreadManager {
   private autoCompactDecision(thread: ThreadRecord, human: boolean): CompactionDecision | null {
     const settings = this.autoCompact.settings();
     const adapter = this.adapters.get(thread.agent);
+    const state = this.autoCompact.status(thread.id);
     if (!settings.enabled || adapter?.capabilities.compact !== true || this.running.has(thread.id)
-      || this.autoCompact.status(thread.id).circuitOpen) return null;
+      || state.circuitOpen) return null;
     const context = this.store.lastContextObservation(thread.id);
     const tokens = context?.tokens ?? null;
     const lastHumanAt = !human && tokens !== null && tokens >= settings.idleTokens
@@ -4819,17 +4833,26 @@ export class ThreadManager {
       : null;
     const isMainOrLead = tokens !== null && settings.mainSoftWindowTokens > 0 && tokens >= settings.mainSoftWindowTokens
       && this.isAutoCompactMainThread(thread);
+    const mayCrossThreshold = tokens !== null && (
+      (!human && tokens >= settings.idleTokens)
+      || (isMainOrLead && tokens >= settings.mainSoftWindowTokens)
+    );
+    const lastCompactedSeq = mayCrossThreshold
+      ? this.autoCompact.effectiveLastCompactedSeq(thread.id, () => this.store.lastAutoCompactBeforeSeq(thread.id))
+      : state.lastCompactedSeq;
     return decideCompaction({
-      now: Date.now(),
+      now: this.now(),
       settings,
       supportsCompact: adapter?.capabilities.compact === true,
       busy: this.running.has(thread.id),
       slashCommand: false,
       human,
       isMainOrLead,
-      circuitOpen: this.autoCompact.status(thread.id).circuitOpen,
+      circuitOpen: state.circuitOpen,
       lastHumanAt,
       context,
+      cooldownUntil: state.cooldownUntil,
+      lastCompactedSeq,
     });
   }
 
@@ -4864,7 +4887,7 @@ export class ThreadManager {
         .then(result => ({ result }))
         .catch(error => ({ error }));
       const timedOut = new Promise<'timeout'>(resolve => {
-        timer = setTimeout(() => resolve('timeout'), 30_000);
+        timer = setTimeout(() => resolve('timeout'), this.autoCompactTimeoutMs);
         timer.unref?.();
       });
       const first = await Promise.race([prompt, timedOut]);
@@ -4902,13 +4925,13 @@ export class ThreadManager {
       }
     }
     const result: CompactionRunResult = {
-      trigger: decision.trigger, outcome, beforeTokens, afterTokens,
+      trigger: decision.trigger, outcome, beforeTokens, afterTokens, beforeSeq,
       contextWindow, targetTokens: decision.targetTokens, ...(reasonCode ? { reasonCode } : {}),
     };
     const state = this.autoCompact.recordResult(thread.id, result);
     this.emitThreadEvent(thread.id, turnId, 'turn.done', {
       stopReason: 'end_turn', quiet: true, background: true, autoCompact: true,
-      autoCompactOutcome: outcome, compactionTrigger: decision.trigger,
+      autoCompactOutcome: outcome, outcome, beforeSeq, compactionTrigger: decision.trigger,
       ...(state.reasonCode ? { reasonCode: state.reasonCode, ineffectiveStreak: state.ineffectiveStreak } : {}),
     });
     return result;

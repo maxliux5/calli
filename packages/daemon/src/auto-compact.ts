@@ -21,6 +21,12 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
   idleTokens: 300_000,
 };
 
+/** Failed, timed out or ineffective attempts wait at least this long before another try. */
+export const COMPACTION_FAILURE_COOLDOWN_MS = 10 * 60_000;
+
+/** Agy and similar agents can legitimately spend 30–60 seconds inside `/compact`. */
+export const AUTO_COMPACT_TIMEOUT_MS = 90_000;
+
 export const COMPACTION_LIMITS = {
   mainSoftWindowTokens: { min: 100_000, max: 10_000_000, allowZero: true },
   idleMinutes: { min: 1, max: 1_440, allowZero: false },
@@ -62,6 +68,10 @@ export interface CompactionDecisionInput {
   /** Null when no human message is known: idle compaction stays conservative. */
   lastHumanAt: number | null;
   context: ContextObservation | null;
+  /** Epoch milliseconds; another attempt is forbidden until this time. */
+  cooldownUntil?: number | null;
+  /** Context sequence of the latest compaction attempt, durable across restarts. */
+  lastCompactedSeq?: number | null;
 }
 
 export interface CompactionRunResult {
@@ -71,6 +81,8 @@ export interface CompactionRunResult {
   afterTokens: number | null;
   contextWindow: number | null;
   targetTokens: number;
+  /** Sequence of the context observation this attempt was based on. */
+  beforeSeq?: number | null;
   reasonCode?: string;
 }
 
@@ -80,6 +92,8 @@ export interface ThreadCompactionState {
   circuitOpen: boolean;
   reasonCode: string | null;
   openedAt: string | null;
+  cooldownUntil: number | null;
+  lastCompactedSeq: number | null;
   lastRun: (Omit<CompactionRunResult, 'reasonCode'> & { at: string; reasonCode: string | null }) | null;
 }
 
@@ -138,9 +152,12 @@ export function parseCompactionSettings(input: unknown, current: CompactionSetti
 export function decideCompaction(input: CompactionDecisionInput): CompactionDecision | null {
   const { settings, context } = input;
   if (!settings.enabled || !input.supportsCompact || input.busy || input.slashCommand || input.circuitOpen) return null;
+  if (input.cooldownUntil != null && input.now < input.cooldownUntil) return null;
   const tokens = context?.tokens;
   // Unknown is not zero: a missing measurement can never justify spending a compaction.
   if (!context || tokens == null || !Number.isFinite(tokens) || tokens < 0) return null;
+  // A failed or inconclusive attempt must not repeatedly act on the same stale reading.
+  if (input.lastCompactedSeq != null && context.seq <= input.lastCompactedSeq) return null;
 
   if (!input.human && input.lastHumanAt !== null && Number.isFinite(input.lastHumanAt)
     && input.now - input.lastHumanAt >= settings.idleMinutes * 60_000
@@ -176,6 +193,8 @@ export const COMPACTION_LOOP_REASON = 'compaction_loop_detected';
 export class AutoCompactGovernor {
   private readonly states = new Map<string, ThreadCompactionState>();
   private readonly inFlight = new Map<string, Promise<CompactionRunResult>>();
+  /** Persisted baselines are restored once per thread; a manual reset counts as that decision. */
+  private readonly checkedPersistedSeq = new Set<string>();
 
   constructor(
     private readonly store: CompactionSettingsStore,
@@ -197,7 +216,7 @@ export class AutoCompactGovernor {
     if (!state) {
       state = {
         lastHumanAt: null, ineffectiveStreak: 0, circuitOpen: false,
-        reasonCode: null, openedAt: null, lastRun: null,
+        reasonCode: null, openedAt: null, cooldownUntil: null, lastCompactedSeq: null, lastRun: null,
       };
       this.states.set(threadId, state);
     }
@@ -217,6 +236,25 @@ export class AutoCompactGovernor {
     return { ...this.state(threadId), lastRun: this.state(threadId).lastRun ? { ...this.state(threadId).lastRun! } : null };
   }
 
+  /**
+   * On the first decision after a restart, recover the durable attempt baseline. `resetManual`
+   * marks the thread checked so an older persisted baseline cannot undo that explicit reset.
+   */
+  effectiveLastCompactedSeq(
+    threadId: string,
+    persistedBeforeSeq: number | null | (() => number | null),
+  ): number | null {
+    const state = this.state(threadId);
+    if (!this.checkedPersistedSeq.has(threadId)) {
+      this.checkedPersistedSeq.add(threadId);
+      if (state.lastCompactedSeq == null) {
+        const persisted = typeof persistedBeforeSeq === 'function' ? persistedBeforeSeq() : persistedBeforeSeq;
+        if (persisted != null) state.lastCompactedSeq = persisted;
+      }
+    }
+    return state.lastCompactedSeq;
+  }
+
   /** A person explicitly compacts or otherwise resets the conversation: the loop latch starts over. */
   resetManual(threadId: string): void {
     const state = this.state(threadId);
@@ -224,6 +262,9 @@ export class AutoCompactGovernor {
     state.circuitOpen = false;
     state.reasonCode = null;
     state.openedAt = null;
+    state.cooldownUntil = null;
+    state.lastCompactedSeq = null;
+    this.checkedPersistedSeq.add(threadId);
   }
 
   isRunning(threadId: string): boolean {
@@ -243,24 +284,46 @@ export class AutoCompactGovernor {
 
   recordResult(threadId: string, result: CompactionRunResult): ThreadCompactionState {
     const state = this.state(threadId);
-    const at = new Date(this.now()).toISOString();
+    const nowMs = this.now();
+    const at = new Date(nowMs).toISOString();
     let reasonCode: string | null = null;
-    if (result.outcome === 'completed' && result.afterTokens !== null) {
+    const rememberBeforeSeq = () => {
+      if (result.beforeSeq != null) {
+        state.lastCompactedSeq = Math.max(state.lastCompactedSeq ?? 0, result.beforeSeq);
+      }
+    };
+    const openLoopIfNeeded = () => {
+      if (state.ineffectiveStreak < INEFFECTIVE_COMPACTION_LIMIT) return;
+      state.circuitOpen = true;
+      state.reasonCode = COMPACTION_LOOP_REASON;
+      state.openedAt = at;
+      reasonCode = COMPACTION_LOOP_REASON;
+    };
+
+    if (result.outcome === 'timeout' || result.outcome === 'failed') {
+      state.ineffectiveStreak += 1;
+      state.cooldownUntil = nowMs + COMPACTION_FAILURE_COOLDOWN_MS;
+      rememberBeforeSeq();
+      openLoopIfNeeded();
+    } else if (result.outcome === 'completed' && result.afterTokens !== null) {
       const limit = effectiveCompactionLimit(result.targetTokens, result.contextWindow);
       if (compactionMadeRoom(result.afterTokens, limit)) {
         state.ineffectiveStreak = 0;
         state.circuitOpen = false;
         state.reasonCode = null;
         state.openedAt = null;
+        state.cooldownUntil = null;
+        rememberBeforeSeq();
       } else {
         state.ineffectiveStreak += 1;
-        if (state.ineffectiveStreak >= INEFFECTIVE_COMPACTION_LIMIT) {
-          state.circuitOpen = true;
-          state.reasonCode = COMPACTION_LOOP_REASON;
-          state.openedAt = at;
-          reasonCode = COMPACTION_LOOP_REASON;
-        }
+        state.cooldownUntil = nowMs + COMPACTION_FAILURE_COOLDOWN_MS;
+        rememberBeforeSeq();
+        openLoopIfNeeded();
       }
+    } else if (result.outcome === 'completed') {
+      // No fresh usage reading yet: unknown is not failure, but the same stale reading must not
+      // immediately spend another `/compact`.
+      rememberBeforeSeq();
     }
     state.lastRun = { ...result, at, reasonCode: reasonCode ?? result.reasonCode ?? null };
     return { ...state };
