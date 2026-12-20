@@ -21,6 +21,7 @@ import {
   type CompactionDecisionInput,
   type CompactionRunResult,
   type CompactionSettings,
+  type PersistedCompactionState,
 } from '../src/auto-compact.js';
 
 class MemorySettings {
@@ -192,36 +193,71 @@ test('timeout and failure count toward the breaker, cool down, and pin the attem
   }))?.trigger, 'main-soft-limit');
 });
 
-test('manual reset before the first decision prevents restoring an old persisted sequence', () => {
+test('restored latch is read once and a manual reset before it wins over durable state', () => {
+  const snapshot = (): PersistedCompactionState => ({
+    eventSeq: 100, beforeSeq: 10, attemptedSeq: 20, ineffectiveStreak: 1,
+    circuitOpen: true, reasonCode: COMPACTION_LOOP_REASON, openedAt: new Date(now).toISOString(),
+    cooldownUntil: now + 60_000, pendingVerify: { limit: 400_000, seq: 20 },
+  });
   const restored = new AutoCompactGovernor(new MemorySettings(), () => now);
   let reads = 0;
-  const loadPersisted = () => { reads += 1; return 77; };
-  assert.equal(restored.effectiveLastCompactedSeq('t', loadPersisted), 77);
-  assert.equal(restored.effectiveLastCompactedSeq('t', loadPersisted), 77);
-  assert.equal(reads, 1, 'the durable baseline is read at most once per process and thread');
+  const load = () => { reads += 1; return snapshot(); };
+  restored.restoreFromStore('t', load);
+  restored.restoreFromStore('t', load);
+  assert.equal(reads, 1);
+  const state = restored.status('t');
+  assert.equal(state.lastCompactedSeq, 20, 'attemptedSeq wins over beforeSeq');
+  assert.equal(state.ineffectiveStreak, 1);
+  assert.equal(state.circuitOpen, true);
+  assert.equal(state.cooldownUntil, now + 60_000);
+  assert.deepEqual(state.pendingVerify, { limit: 400_000, seq: 20 });
 
   const manualFirst = new AutoCompactGovernor(new MemorySettings(), () => now);
   manualFirst.resetManual('t');
-  assert.equal(manualFirst.effectiveLastCompactedSeq('t', 77), null,
-    'an explicit manual reset must not be undone by the durable pre-restart baseline');
+  let loaded = false;
+  manualFirst.restoreFromStore('t', () => { loaded = true; return snapshot(); });
+  assert.equal(loaded, false);
+  assert.equal(manualFirst.status('t').lastCompactedSeq, null);
+  assert.equal(manualFirst.status('t').circuitOpen, false);
 });
 
-test('completed compaction without a new reading keeps the streak but blocks the same sequence', () => {
+test('stale in-flight result cannot overwrite a manual reset generation', () => {
+  const governor = new AutoCompactGovernor(new MemorySettings(), () => now);
+  const generation = governor.status('t').generation;
+  governor.resetManual('t');
+  assert.equal(governor.status('t').generation, generation + 1);
+  const state = governor.recordResult('t', runResult({ outcome: 'timeout', beforeSeq: 99 }), generation);
+  assert.equal(state.ineffectiveStreak, 0);
+  assert.equal(state.cooldownUntil, null);
+  assert.equal(state.lastCompactedSeq, null);
+});
+
+test('completed compaction without a new reading is verified by the next newer context', () => {
   const governor = new AutoCompactGovernor(new MemorySettings(), () => now);
   const thread = 'unknown-after';
-  const state = governor.recordResult(thread, runResult({ outcome: 'completed', afterTokens: null, beforeSeq: 40 }));
+  let state = governor.recordResult(thread, runResult({
+    outcome: 'completed', afterTokens: null, beforeSeq: 40, targetTokens: 400_000,
+  }));
   assert.equal(state.ineffectiveStreak, 0);
   assert.equal(state.circuitOpen, false);
   assert.equal(state.cooldownUntil, null);
   assert.equal(state.lastCompactedSeq, 40);
+  assert.deepEqual(state.pendingVerify, { limit: 400_000, seq: 40 });
 
-  const input = (seq: number): CompactionDecisionInput => decisionInput({
-    human: true, isMainOrLead: true, context: { ...context(500_000), seq },
-    lastCompactedSeq: governor.status(thread).lastCompactedSeq,
-  });
-  assert.equal(decideCompaction(input(40)), null);
-  assert.equal(decideCompaction(input(39)), null);
-  assert.equal(decideCompaction(input(41))?.trigger, 'main-soft-limit');
+  const same = governor.verifyPending(thread, { ...context(500_000), seq: 40 }, now);
+  assert.equal(same.ineffectiveStreak, 0, 'the same sequence cannot verify the attempt');
+  state = governor.verifyPending(thread, { ...context(400_000), seq: 41 }, now);
+  assert.equal(state.pendingVerify, null);
+  assert.equal(state.ineffectiveStreak, 1, 'a newer reading that still occupies the limit is ineffective');
+  assert.equal(state.cooldownUntil, now + COMPACTION_FAILURE_COOLDOWN_MS);
+  assert.equal(state.lastCompactedSeq, 41);
+
+  const success = new AutoCompactGovernor(new MemorySettings(), () => now);
+  success.recordResult(thread, runResult({ outcome: 'completed', afterTokens: null, beforeSeq: 40 }));
+  const verified = success.verifyPending(thread, { ...context(100_000), seq: 41 }, now);
+  assert.equal(verified.ineffectiveStreak, 0);
+  assert.equal(verified.cooldownUntil, null);
+  assert.equal(verified.pendingVerify, null);
   assert.equal(AUTO_COMPACT_TIMEOUT_MS, 90_000);
 });
 
@@ -324,9 +360,63 @@ test('context observation rejects turn billing totals and agy transcript increme
     store.appendEvent('turn-total', 'ordinary', 'turn.done', { beforeSeq: 999 });
     assert.equal(store.lastAutoCompactBeforeSeq('turn-total'), live.seq, 'only automatic attempts count');
     store.appendEvent('turn-total', 'compact-2', 'turn.done', {
-      autoCompact: true, outcome: 'completed', beforeSeq: agyLive.seq,
+      autoCompact: true, outcome: 'completed', beforeSeq: agyLive.seq, attemptedSeq: agyLive.seq + 2,
+      ineffectiveStreak: 2, circuitOpen: true, reasonCode: COMPACTION_LOOP_REASON,
+      openedAt: new Date(now).toISOString(), cooldownUntil: now + 60_000,
+      pendingVerify: { limit: 400_000, seq: agyLive.seq + 2 },
     });
     assert.equal(store.lastAutoCompactBeforeSeq('turn-total'), agyLive.seq, 'the newest automatic attempt wins');
+    const restored = store.lastAutoCompactState('turn-total');
+    assert.equal(restored?.attemptedSeq, agyLive.seq + 2);
+    assert.equal(restored?.ineffectiveStreak, 2);
+    assert.equal(restored?.circuitOpen, true);
+    assert.equal(restored?.cooldownUntil, now + 60_000);
+    assert.deepEqual(restored?.pendingVerify, { limit: 400_000, seq: agyLive.seq + 2 });
+
+    store.appendEvent('turn-total', 'not-compact', 'turn.started', { text: '/compactfoo' });
+    assert.equal(store.lastManualCompactStartSeq('turn-total'), null);
+    const manual = store.appendEvent('turn-total', 'manual-compact', 'turn.started', { text: ' /compact ' });
+    assert.equal(store.lastManualCompactStartSeq('turn-total'), manual.seq);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('context and compaction-latch lookups use their covering and lifecycle indexes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-auto-compact-plan-'));
+  const store = new Store(dir);
+  try {
+    store.createThread({ id: 't', agent: 'fake', cwd: dir, title: 't', permissionMode: 'auto_edit', model: null, effort: null });
+    const capture = (run: () => void): string[] => {
+      const db = store.db as unknown as { prepare: (sql: string) => unknown };
+      const original = db.prepare;
+      const statements: string[] = [];
+      db.prepare = (sql: string) => {
+        statements.push(sql);
+        return original.call(db, sql);
+      };
+      try { run(); } finally { db.prepare = original; }
+      return statements.filter(sql => /FROM events/i.test(sql));
+    };
+    const assertPlan = (sql: string, index: string) => {
+      const count = sql.match(/\?/g)?.length ?? 0;
+      const params = Array.from({ length: count }, (_, i) => i === 0 ? 't' : 0);
+      const rows = store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
+      assert.ok(rows.some(row => row.detail.includes(index)), `${index} not used: ${rows.map(row => row.detail).join(' | ')}`);
+    };
+
+    const contextQueries = capture(() => store.lastContextObservation('t'));
+    assert.equal(contextQueries.length, 2);
+    assert.ok(contextQueries.some(sql => sql.includes('seq > ?')), 'request samples only scan after usage.updated');
+    for (const sql of contextQueries) assertPlan(sql, 'idx_events_cover');
+
+    const stateQueries = capture(() => store.lastAutoCompactState('t'));
+    assert.equal(stateQueries.length, 1);
+    assertPlan(stateQueries[0]!, 'idx_events_turn_lifecycle');
+    const manualQueries = capture(() => store.lastManualCompactStartSeq('t'));
+    assert.equal(manualQueries.length, 1);
+    assertPlan(manualQueries[0]!, 'idx_events_turn_lifecycle');
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -339,14 +429,17 @@ interface Harness {
   prompts: string[];
   compactFailures: number;
   workdir: string;
+  setCompact: (mode: 'ok' | 'error' | 'timeout' | 'silent') => void;
   restart: () => Promise<ThreadManager>;
   close: () => Promise<void>;
 }
 
 async function harness(options: {
-  compact?: 'ok' | 'error' | 'timeout';
+  compact?: 'ok' | 'error' | 'timeout' | 'silent';
   autoCompactTimeoutMs?: number;
   now?: () => number;
+  /** Usage emitted by `/compact` itself before success/failure/timeout. */
+  compactUsed?: number;
   /** Usage emitted after each ordinary turn; null keeps the previous observation sequence. */
   ordinaryUsed?: number | null;
 } = {}): Promise<Harness> {
@@ -355,27 +448,39 @@ async function harness(options: {
   const store = new Store(dataDir);
   const prompts: string[] = [];
   let compactFailures = 0;
+  let compactMode = options.compact ?? 'ok';
   let cancelCompact: (() => void) | undefined;
+  let compactKeepAlive: NodeJS.Timeout | undefined;
+  const clearCompactKeepAlive = () => {
+    if (compactKeepAlive) clearTimeout(compactKeepAlive);
+    compactKeepAlive = undefined;
+  };
   const session: AgentSession = {
     agentSessionId: 'fake-session',
     async prompt(input: { text: string }, hooks: TurnHooks): Promise<TurnResult> {
       prompts.push(input.text);
       if (input.text === '/compact') {
-        if (options.compact === 'error') {
+        if (options.compactUsed !== undefined) {
+          hooks.emit({ type: 'usage.updated', data: { used: options.compactUsed, size: 1_000_000 } });
+        }
+        if (compactMode === 'error') {
           compactFailures += 1;
-          hooks.emit({ type: 'usage.updated', data: { used: 290_000, size: 1_000_000 } });
+          if (options.compactUsed === undefined) {
+            hooks.emit({ type: 'usage.updated', data: { used: 290_000, size: 1_000_000 } });
+          }
           return { stopReason: 'error', error: 'compact failed' };
         }
-        if (options.compact === 'timeout') {
+        if (compactMode === 'timeout') {
           return new Promise<TurnResult>(resolve => {
             // A real agent process keeps the event loop alive while its prompt is pending.
-            const keepAlive = setTimeout(() => {}, 60_000);
+            compactKeepAlive = setTimeout(() => {}, 60_000);
             cancelCompact = () => {
-              clearTimeout(keepAlive);
+              clearCompactKeepAlive();
               resolve({ stopReason: 'cancelled' });
             };
           });
         }
+        if (compactMode === 'silent') return { stopReason: 'end_turn' };
         hooks.emit({ type: 'usage.updated', data: { used: 100_000, size: 1_000_000 } });
         return { stopReason: 'end_turn' };
       }
@@ -390,7 +495,12 @@ async function harness(options: {
       cancelCompact = undefined;
       cancel?.();
     },
-    async close() {},
+    async close() {
+      clearCompactKeepAlive();
+      const cancel = cancelCompact;
+      cancelCompact = undefined;
+      cancel?.();
+    },
   };
   const adapter = {
     id: 'fake', label: 'Fake',
@@ -415,6 +525,7 @@ async function harness(options: {
   };
   return {
     get manager() { return manager; }, store, prompts, workdir, restart,
+    setCompact(mode) { compactMode = mode; },
     get compactFailures() { return compactFailures; },
     async close() {
       await manager.shutdown();
@@ -563,36 +674,169 @@ test('manager timeout enters cooldown, then opens the circuit after a second att
   }
 });
 
-test('manager restart does not repeat compact for the same stale beforeSeq', { timeout: 20_000 }, async () => {
-  const h = await harness({ compact: 'timeout', autoCompactTimeoutMs: 30, ordinaryUsed: null });
+test('restart restores cooldown and open circuit despite newer ordinary-turn usage', { timeout: 25_000 }, async () => {
+  let clock = Date.now();
+  const h = await harness({
+    compact: 'timeout', autoCompactTimeoutMs: 30, now: () => clock, ordinaryUsed: 400_000,
+  });
   const id = '88888888-8888-4888-8888-888888888888';
   try {
     seedThread(h.store, id, 400_000, h.workdir);
     h.manager.personal.router.adopt(id);
-    const initial = h.store.lastContextObservation(id);
-    assert.ok(initial);
 
-    await runHumanTurn(h, id, 'before-restart');
+    await runHumanTurn(h, id, 'one');
     assert.equal(compactPromptCount(h), 1);
-    assert.equal(h.store.lastAutoCompactBeforeSeq(id), initial.seq);
+    const firstDone = h.store.listEventsOfType(id, 'turn.done').filter(e => e.data.autoCompact === true).at(-1)!;
+    assert.equal(firstDone.data.ineffectiveStreak, 1);
+    assert.equal(firstDone.data.circuitOpen, false);
+    assert.equal(firstDone.data.cooldownUntil, clock + COMPACTION_FAILURE_COOLDOWN_MS);
+    assert.ok(firstDone.data.attemptedSeq >= firstDone.data.beforeSeq);
 
     await h.restart();
     h.manager.personal.router.adopt(id);
-    await runHumanTurn(h, id, 'after-restart');
-    assert.equal(compactPromptCount(h), 1, 'restored beforeSeq blocks the unchanged high reading');
-    assert.equal(h.manager.autoCompact.status(id).lastCompactedSeq, initial.seq);
+    await runHumanTurn(h, id, 'after-cooldown-restart');
+    assert.equal(compactPromptCount(h), 1, 'restored cooldown blocks even though the ordinary turn emitted a newer seq');
+    let state = h.manager.autoCompact.status(id);
+    assert.equal(state.ineffectiveStreak, 1);
+    assert.equal(state.cooldownUntil, clock + COMPACTION_FAILURE_COOLDOWN_MS);
 
-    h.store.appendEvent(id, null, 'usage.updated', { used: 400_000, size: 1_000_000 });
-    const newer = h.store.lastContextObservation(id);
-    assert.ok(newer && newer.seq > initial.seq);
-    await runHumanTurn(h, id, 'new-reading');
-    assert.equal(compactPromptCount(h), 2, 'a newer context observation releases the latch');
-    const done = h.store.listEventsOfType(id, 'turn.done').filter(event => event.data.autoCompact === true).at(-1);
-    assert.equal(done?.data.beforeSeq, newer.seq);
+    clock += COMPACTION_FAILURE_COOLDOWN_MS;
+    await runHumanTurn(h, id, 'second-attempt');
+    assert.equal(compactPromptCount(h), 2);
+    state = h.manager.autoCompact.status(id);
+    assert.equal(state.circuitOpen, true);
+    assert.equal(state.ineffectiveStreak, 2);
+    const secondDone = h.store.listEventsOfType(id, 'turn.done').filter(e => e.data.autoCompact === true).at(-1)!;
+    assert.equal(secondDone.data.circuitOpen, true);
+    assert.equal(secondDone.data.ineffectiveStreak, 2);
+
+    await h.restart();
+    h.manager.personal.router.adopt(id);
+    await runHumanTurn(h, id, 'after-circuit-restart');
+    assert.equal(compactPromptCount(h), 2, 'restored circuit stays open across restart and newer usage');
+    assert.equal(h.manager.autoCompact.status(id).circuitOpen, true);
   } finally {
     await h.close();
   }
 });
+
+for (const compact of ['timeout', 'error'] as const) {
+  test(`${compact} compaction usage advances attemptedSeq and survives cooldown and restart`, { timeout: 25_000 }, async () => {
+    let clock = Date.now();
+    const h = await harness({
+      compact, autoCompactTimeoutMs: 30, now: () => clock,
+      ordinaryUsed: null, compactUsed: 500_000,
+    });
+    const id = compact === 'timeout'
+      ? '99999999-9999-4999-8999-999999999999'
+      : 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    try {
+      seedThread(h.store, id, 400_000, h.workdir);
+      h.manager.personal.router.adopt(id);
+      const initial = h.store.lastContextObservation(id)!;
+
+      await runHumanTurn(h, id, 'one');
+      assert.equal(compactPromptCount(h), 1);
+      const after = h.store.lastContextObservation(id)!;
+      assert.ok(after.seq > initial.seq, 'the failed attempt emitted its own newer usage');
+      assert.equal(h.manager.autoCompact.status(id).lastCompactedSeq, after.seq);
+      const done = h.store.listEventsOfType(id, 'turn.done').filter(e => e.data.autoCompact === true).at(-1)!;
+      assert.equal(done.data.attemptedSeq, after.seq);
+
+      await runHumanTurn(h, id, 'inside-cooldown');
+      clock += COMPACTION_FAILURE_COOLDOWN_MS;
+      await runHumanTurn(h, id, 'after-cooldown-same-reading');
+      assert.equal(compactPromptCount(h), 1, 'expired cooldown does not expose the same attempt usage as a new reading');
+
+      await h.restart();
+      h.manager.personal.router.adopt(id);
+      await runHumanTurn(h, id, 'after-restart-same-reading');
+      assert.equal(compactPromptCount(h), 1);
+      assert.equal(h.manager.autoCompact.status(id).lastCompactedSeq, after.seq);
+    } finally {
+      await h.close();
+    }
+  });
+}
+
+test('silent completed compaction is verified by newer usage and opens the loop after two failures', { timeout: 25_000 }, async () => {
+  let clock = Date.now();
+  const h = await harness({ compact: 'silent', now: () => clock, ordinaryUsed: 400_000 });
+  const id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  try {
+    seedThread(h.store, id, 400_000, h.workdir);
+    h.manager.personal.router.adopt(id);
+
+    await runHumanTurn(h, id, 'one');
+    assert.equal(compactPromptCount(h), 1);
+    let state = h.manager.autoCompact.status(id);
+    assert.deepEqual(state.pendingVerify, { limit: 400_000, seq: state.lastCompactedSeq });
+    const done = h.store.listEventsOfType(id, 'turn.done').filter(e => e.data.autoCompact === true).at(-1)!;
+    assert.deepEqual(done.data.pendingVerify, { limit: 400_000, seq: state.lastCompactedSeq });
+
+    await runHumanTurn(h, id, 'verify-one');
+    assert.equal(compactPromptCount(h), 1);
+    state = h.manager.autoCompact.status(id);
+    assert.equal(state.pendingVerify, null);
+    assert.equal(state.ineffectiveStreak, 1);
+    assert.equal(state.cooldownUntil, clock + COMPACTION_FAILURE_COOLDOWN_MS);
+
+    clock += COMPACTION_FAILURE_COOLDOWN_MS;
+    await runHumanTurn(h, id, 'second-silent-attempt');
+    assert.equal(compactPromptCount(h), 2);
+    await runHumanTurn(h, id, 'verify-two');
+    assert.equal(compactPromptCount(h), 2);
+    state = h.manager.autoCompact.status(id);
+    assert.equal(state.ineffectiveStreak, 2);
+    assert.equal(state.circuitOpen, true);
+
+    await runHumanTurn(h, id, 'blocked');
+    assert.equal(compactPromptCount(h), 2);
+  } finally {
+    await h.close();
+  }
+});
+
+for (const restartBeforeRelease of [false, true]) {
+  test(`manual /compact clears circuit and watermark ${restartBeforeRelease ? 'after restart' : 'in the same process'}`, { timeout: 30_000 }, async () => {
+    let clock = Date.now();
+    const h = await harness({
+      compact: 'timeout', autoCompactTimeoutMs: 30, now: () => clock, ordinaryUsed: 400_000,
+    });
+    const id = restartBeforeRelease
+      ? 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+      : 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    try {
+      seedThread(h.store, id, 400_000, h.workdir);
+      h.manager.personal.router.adopt(id);
+      await runHumanTurn(h, id, 'one');
+      clock += COMPACTION_FAILURE_COOLDOWN_MS;
+      await runHumanTurn(h, id, 'two');
+      assert.equal(h.manager.autoCompact.status(id).circuitOpen, true);
+      const autoDone = h.store.listEventsOfType(id, 'turn.done').filter(e => e.data.autoCompact === true).at(-1)!;
+
+      h.setCompact('ok');
+      await runHumanTurn(h, id, '/compact');
+      let state = h.manager.autoCompact.status(id);
+      assert.equal(state.circuitOpen, false);
+      assert.equal(state.cooldownUntil, null);
+      assert.equal(state.lastCompactedSeq, null);
+      const manualSeq = h.store.lastManualCompactStartSeq(id);
+      assert.ok(manualSeq != null && manualSeq > autoDone.seq);
+
+      h.store.appendEvent(id, null, 'usage.updated', { used: 400_000, size: 1_000_000 });
+      if (restartBeforeRelease) {
+        await h.restart();
+        h.manager.personal.router.adopt(id);
+      }
+      await runHumanTurn(h, id, 'after-manual-reset');
+      const autoDoneCount = h.store.listEventsOfType(id, 'turn.done').filter(e => e.data.autoCompact === true).length;
+      assert.equal(autoDoneCount, 3, 'the next high reading can run automatic compaction again');
+    } finally {
+      await h.close();
+    }
+  });
+}
 
 test('compaction settings API returns 200 for valid patches and 400 for invalid values', async () => {
   const h = await harness();

@@ -83,7 +83,27 @@ export interface CompactionRunResult {
   targetTokens: number;
   /** Sequence of the context observation this attempt was based on. */
   beforeSeq?: number | null;
+  /** Highest context observation sequence seen when the attempt ended, including its own events. */
+  attemptedSeq?: number | null;
   reasonCode?: string;
+}
+
+export interface PendingCompactionVerification {
+  limit: number;
+  seq: number;
+}
+
+/** The compaction latch fields written onto `turn.done` and restored after a restart. */
+export interface PersistedCompactionState {
+  eventSeq: number;
+  beforeSeq: number | null;
+  attemptedSeq: number | null;
+  ineffectiveStreak: number;
+  circuitOpen: boolean;
+  reasonCode: string | null;
+  openedAt: string | null;
+  cooldownUntil: number | null;
+  pendingVerify: PendingCompactionVerification | null;
 }
 
 export interface ThreadCompactionState {
@@ -94,6 +114,9 @@ export interface ThreadCompactionState {
   openedAt: string | null;
   cooldownUntil: number | null;
   lastCompactedSeq: number | null;
+  pendingVerify: PendingCompactionVerification | null;
+  /** Monotonic in-process reset token; a stale compaction result cannot overwrite a manual reset. */
+  generation: number;
   lastRun: (Omit<CompactionRunResult, 'reasonCode'> & { at: string; reasonCode: string | null }) | null;
 }
 
@@ -193,8 +216,8 @@ export const COMPACTION_LOOP_REASON = 'compaction_loop_detected';
 export class AutoCompactGovernor {
   private readonly states = new Map<string, ThreadCompactionState>();
   private readonly inFlight = new Map<string, Promise<CompactionRunResult>>();
-  /** Persisted baselines are restored once per thread; a manual reset counts as that decision. */
-  private readonly checkedPersistedSeq = new Set<string>();
+  /** Durable state is restored once per thread; a manual reset counts as that decision. */
+  private readonly restorationChecked = new Set<string>();
 
   constructor(
     private readonly store: CompactionSettingsStore,
@@ -216,7 +239,8 @@ export class AutoCompactGovernor {
     if (!state) {
       state = {
         lastHumanAt: null, ineffectiveStreak: 0, circuitOpen: false,
-        reasonCode: null, openedAt: null, cooldownUntil: null, lastCompactedSeq: null, lastRun: null,
+        reasonCode: null, openedAt: null, cooldownUntil: null, lastCompactedSeq: null,
+        pendingVerify: null, generation: 0, lastRun: null,
       };
       this.states.set(threadId, state);
     }
@@ -233,26 +257,38 @@ export class AutoCompactGovernor {
   }
 
   status(threadId: string): ThreadCompactionState {
-    return { ...this.state(threadId), lastRun: this.state(threadId).lastRun ? { ...this.state(threadId).lastRun! } : null };
+    const state = this.state(threadId);
+    return {
+      ...state,
+      pendingVerify: state.pendingVerify ? { ...state.pendingVerify } : null,
+      lastRun: state.lastRun ? { ...state.lastRun } : null,
+    };
   }
 
   /**
-   * On the first decision after a restart, recover the durable attempt baseline. `resetManual`
-   * marks the thread checked so an older persisted baseline cannot undo that explicit reset.
+   * On the first decision after a restart, recover the whole durable latch. `resetManual` marks
+   * the thread checked so an older persisted snapshot cannot undo that explicit reset. The loader
+   * returns null when a newer manual `/compact` start invalidates the automatic snapshot.
    */
-  effectiveLastCompactedSeq(
-    threadId: string,
-    persistedBeforeSeq: number | null | (() => number | null),
-  ): number | null {
+  restoreFromStore(threadId: string, load: () => PersistedCompactionState | null): void {
+    if (this.restorationChecked.has(threadId)) return;
+    this.restorationChecked.add(threadId);
+    const persisted = load();
+    if (!persisted) return;
     const state = this.state(threadId);
-    if (!this.checkedPersistedSeq.has(threadId)) {
-      this.checkedPersistedSeq.add(threadId);
-      if (state.lastCompactedSeq == null) {
-        const persisted = typeof persistedBeforeSeq === 'function' ? persistedBeforeSeq() : persistedBeforeSeq;
-        if (persisted != null) state.lastCompactedSeq = persisted;
-      }
-    }
-    return state.lastCompactedSeq;
+    state.ineffectiveStreak = Math.max(0, Math.trunc(persisted.ineffectiveStreak || 0));
+    state.circuitOpen = persisted.circuitOpen === true;
+    state.reasonCode = typeof persisted.reasonCode === 'string' ? persisted.reasonCode : null;
+    state.openedAt = typeof persisted.openedAt === 'string' ? persisted.openedAt : null;
+    state.cooldownUntil = Number.isFinite(persisted.cooldownUntil) ? persisted.cooldownUntil : null;
+    const seq = Number.isFinite(persisted.attemptedSeq)
+      ? persisted.attemptedSeq
+      : Number.isFinite(persisted.beforeSeq) ? persisted.beforeSeq : null;
+    state.lastCompactedSeq = seq;
+    state.pendingVerify = persisted.pendingVerify
+      && Number.isFinite(persisted.pendingVerify.limit) && Number.isFinite(persisted.pendingVerify.seq)
+      ? { ...persisted.pendingVerify }
+      : null;
   }
 
   /** A person explicitly compacts or otherwise resets the conversation: the loop latch starts over. */
@@ -264,7 +300,9 @@ export class AutoCompactGovernor {
     state.openedAt = null;
     state.cooldownUntil = null;
     state.lastCompactedSeq = null;
-    this.checkedPersistedSeq.add(threadId);
+    state.pendingVerify = null;
+    state.generation += 1;
+    this.restorationChecked.add(threadId);
   }
 
   isRunning(threadId: string): boolean {
@@ -282,30 +320,63 @@ export class AutoCompactGovernor {
     return task;
   }
 
-  recordResult(threadId: string, result: CompactionRunResult): ThreadCompactionState {
+  private advanceWatermark(state: ThreadCompactionState, seq: number | null | undefined): void {
+    if (typeof seq === 'number' && Number.isFinite(seq)) {
+      state.lastCompactedSeq = Math.max(state.lastCompactedSeq ?? 0, seq);
+    }
+  }
+
+  private noteIneffective(state: ThreadCompactionState, nowMs: number, at: string): string | null {
+    state.ineffectiveStreak += 1;
+    state.cooldownUntil = nowMs + COMPACTION_FAILURE_COOLDOWN_MS;
+    if (state.ineffectiveStreak < INEFFECTIVE_COMPACTION_LIMIT) return null;
+    state.circuitOpen = true;
+    state.reasonCode = COMPACTION_LOOP_REASON;
+    state.openedAt = at;
+    return COMPACTION_LOOP_REASON;
+  }
+
+  /**
+   * A silent compaction may not publish a new usage event. The next newer reading verifies whether
+   * it actually made room; until then the pending limit/seq survives a restart.
+   */
+  verifyPending(threadId: string, context: ContextObservation, nowMs = this.now()): ThreadCompactionState {
     const state = this.state(threadId);
+    const pending = state.pendingVerify;
+    if (!pending || !Number.isFinite(context.seq) || context.seq <= pending.seq
+      || context.tokens == null || !Number.isFinite(context.tokens)) return this.status(threadId);
+    state.pendingVerify = null;
+    const at = new Date(nowMs).toISOString();
+    if (compactionMadeRoom(context.tokens, pending.limit)) {
+      state.ineffectiveStreak = 0;
+      state.circuitOpen = false;
+      state.reasonCode = null;
+      state.openedAt = null;
+      state.cooldownUntil = null;
+    } else {
+      this.noteIneffective(state, nowMs, at);
+    }
+    this.advanceWatermark(state, context.seq);
+    return this.status(threadId);
+  }
+
+  recordResult(threadId: string, result: CompactionRunResult, expectedGeneration?: number): ThreadCompactionState {
+    const state = this.state(threadId);
+    // A manual `/compact` while this attempt was in flight owns the latch now.
+    if (expectedGeneration != null && state.generation !== expectedGeneration) return this.status(threadId);
     const nowMs = this.now();
     const at = new Date(nowMs).toISOString();
     let reasonCode: string | null = null;
-    const rememberBeforeSeq = () => {
-      if (result.beforeSeq != null) {
-        state.lastCompactedSeq = Math.max(state.lastCompactedSeq ?? 0, result.beforeSeq);
-      }
-    };
-    const openLoopIfNeeded = () => {
-      if (state.ineffectiveStreak < INEFFECTIVE_COMPACTION_LIMIT) return;
-      state.circuitOpen = true;
-      state.reasonCode = COMPACTION_LOOP_REASON;
-      state.openedAt = at;
-      reasonCode = COMPACTION_LOOP_REASON;
-    };
+    const attemptSeq = typeof result.attemptedSeq === 'number' && Number.isFinite(result.attemptedSeq)
+      ? result.attemptedSeq
+      : result.beforeSeq;
 
     if (result.outcome === 'timeout' || result.outcome === 'failed') {
-      state.ineffectiveStreak += 1;
-      state.cooldownUntil = nowMs + COMPACTION_FAILURE_COOLDOWN_MS;
-      rememberBeforeSeq();
-      openLoopIfNeeded();
+      reasonCode = this.noteIneffective(state, nowMs, at);
+      state.pendingVerify = null;
+      this.advanceWatermark(state, attemptSeq);
     } else if (result.outcome === 'completed' && result.afterTokens !== null) {
+      state.pendingVerify = null;
       const limit = effectiveCompactionLimit(result.targetTokens, result.contextWindow);
       if (compactionMadeRoom(result.afterTokens, limit)) {
         state.ineffectiveStreak = 0;
@@ -313,19 +384,20 @@ export class AutoCompactGovernor {
         state.reasonCode = null;
         state.openedAt = null;
         state.cooldownUntil = null;
-        rememberBeforeSeq();
       } else {
-        state.ineffectiveStreak += 1;
-        state.cooldownUntil = nowMs + COMPACTION_FAILURE_COOLDOWN_MS;
-        rememberBeforeSeq();
-        openLoopIfNeeded();
+        reasonCode = this.noteIneffective(state, nowMs, at);
       }
+      this.advanceWatermark(state, attemptSeq);
     } else if (result.outcome === 'completed') {
       // No fresh usage reading yet: unknown is not failure, but the same stale reading must not
-      // immediately spend another `/compact`.
-      rememberBeforeSeq();
+      // immediately spend another `/compact`. The next newer reading resolves this verification.
+      this.advanceWatermark(state, attemptSeq);
+      state.pendingVerify = {
+        limit: effectiveCompactionLimit(result.targetTokens, result.contextWindow),
+        seq: typeof attemptSeq === 'number' && Number.isFinite(attemptSeq) ? attemptSeq : 0,
+      };
     }
     state.lastRun = { ...result, at, reasonCode: reasonCode ?? result.reasonCode ?? null };
-    return { ...state };
+    return this.status(threadId);
   }
 }

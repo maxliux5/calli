@@ -20,6 +20,7 @@ import { ToolHistory } from './tool-history.js';
 import type { MeetingReference, SignalMaterial, SignalMaterialRead } from './channels/lark-material.js';
 import type { ConfirmedReplyRecord } from './lark/confirmed-reply.js';
 import { researchPhrase, type ResearchTrigger } from './research-trigger.js';
+import type { PersistedCompactionState } from './auto-compact.js';
 
 /** Storage cap for one tool snapshot's output; see docs/tool-output-storage-design.md. */
 // The hub keeps a preview of a tool's output, not the output: the agent's own session file is the
@@ -2633,15 +2634,18 @@ export class Store {
     seq: number; at: string; tokens: number | null; window: number | null; source: 'context' | 'request';
   } | null {
     const current = this.db.prepare(
-      "SELECT seq, ts, json_extract(data, '$.used') AS tokens, json_extract(data, '$.size') AS window FROM events WHERE thread_id = ? AND type = 'usage.updated' ORDER BY seq DESC LIMIT 1",
+      `SELECT seq, ts, json_extract(data, '$.used') AS tokens, json_extract(data, '$.size') AS window
+       FROM events INDEXED BY idx_events_cover
+       WHERE thread_id = ? AND type = 'usage.updated' ORDER BY seq DESC LIMIT 1`,
     ).get(threadId) as { seq: number; ts: string; tokens: number | null; window: number | null } | undefined;
     const request = this.db.prepare(
-      `SELECT seq, ts, json_extract(data, '$.input') AS tokens FROM events
-       WHERE thread_id = ? AND type = 'usage.sample' AND json_extract(data, '$.input') IS NOT NULL
+      `SELECT seq, ts, json_extract(data, '$.input') AS tokens FROM events INDEXED BY idx_events_cover
+       WHERE thread_id = ? AND type = 'usage.sample' AND seq > ?
+         AND json_extract(data, '$.input') IS NOT NULL
          AND json_extract(data, '$.scope') = 'request'
          AND COALESCE(json_extract(data, '$.source'), '') != 'agy.transcript'
        ORDER BY seq DESC LIMIT 1`,
-    ).get(threadId) as { seq: number; ts: string; tokens: number } | undefined;
+    ).get(threadId, current?.seq ?? 0) as { seq: number; ts: string; tokens: number } | undefined;
     if (!current && !request) return null;
     if (current && (!request || current.seq >= request.seq)) {
       return {
@@ -2659,17 +2663,63 @@ export class Store {
   }
 
   /**
-   * Context sequence of the newest automatic compaction attempt. Restored after a process restart
-   * so one stale high reading cannot trigger the same compaction again before a new observation.
+   * Newest automatic compaction latch snapshot. The lifecycle partial-index predicate is spelled
+   * out in full so SQLite can use `idx_events_turn_lifecycle` instead of scanning the whole thread.
    */
-  lastAutoCompactBeforeSeq(threadId: string): number | null {
+  lastAutoCompactState(threadId: string): PersistedCompactionState | null {
     const row = this.db.prepare(
-      `SELECT json_extract(data, '$.beforeSeq') AS beforeSeq FROM events
-       WHERE thread_id = ? AND type = 'turn.done' AND json_extract(data, '$.autoCompact') = 1
+      `SELECT seq, data FROM events INDEXED BY idx_events_turn_lifecycle
+       WHERE thread_id = ? AND type IN ('turn.started', 'turn.done', 'turn.error') AND type = 'turn.done'
+         AND json_extract(data, '$.autoCompact') = 1
          AND json_extract(data, '$.beforeSeq') IS NOT NULL
+         AND COALESCE(json_extract(data, '$.supersededByManual'), 0) != 1
        ORDER BY seq DESC LIMIT 1`,
-    ).get(threadId) as { beforeSeq: number | null } | undefined;
-    return typeof row?.beforeSeq === 'number' && Number.isFinite(row.beforeSeq) ? row.beforeSeq : null;
+    ).get(threadId) as { seq: number; data: string } | undefined;
+    if (!row) return null;
+    let data: Record<string, unknown>;
+    try { data = JSON.parse(row.data) as Record<string, unknown>; } catch { return null; }
+    const num = (value: unknown): number | null =>
+      typeof value === 'number' && Number.isFinite(value) ? value : null;
+    const pendingRaw = data.pendingVerify;
+    const pending = pendingRaw && typeof pendingRaw === 'object' && !Array.isArray(pendingRaw)
+      ? pendingRaw as Record<string, unknown> : null;
+    const pendingLimit = num(pending?.limit);
+    const pendingSeq = num(pending?.seq);
+    return {
+      eventSeq: row.seq,
+      beforeSeq: num(data.beforeSeq),
+      attemptedSeq: num(data.attemptedSeq),
+      ineffectiveStreak: num(data.ineffectiveStreak) ?? 0,
+      circuitOpen: data.circuitOpen === true,
+      reasonCode: typeof data.reasonCode === 'string' ? data.reasonCode : null,
+      openedAt: typeof data.openedAt === 'string' ? data.openedAt : null,
+      cooldownUntil: num(data.cooldownUntil),
+      pendingVerify: pendingLimit !== null && pendingSeq !== null ? { limit: pendingLimit, seq: pendingSeq } : null,
+    };
+  }
+
+  /** Latest manual `/compact` start, used to invalidate an older automatic latch after restart. */
+  lastManualCompactStartSeq(threadId: string): number | null {
+    const row = this.db.prepare(
+      `SELECT seq FROM events INDEXED BY idx_events_turn_lifecycle
+       WHERE thread_id = ? AND type IN ('turn.started', 'turn.done', 'turn.error') AND type = 'turn.started'
+         AND COALESCE(json_extract(data, '$.autoCompact'), 0) != 1
+         AND (
+           json_extract(data, '$.manualCompact') = 1
+           OR substr(trim(json_extract(data, '$.text')), 1, 8) = '/compact'
+             AND (
+               length(trim(json_extract(data, '$.text'))) = 8
+               OR substr(trim(json_extract(data, '$.text')), 9, 1) IN (' ', char(9), char(10), char(13))
+             )
+         )
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(threadId) as { seq: number } | undefined;
+    return row?.seq ?? null;
+  }
+
+  /** Context sequence of the newest automatic compaction attempt. */
+  lastAutoCompactBeforeSeq(threadId: string): number | null {
+    return this.lastAutoCompactState(threadId)?.beforeSeq ?? null;
   }
 
   /** Receipt time of the latest real person's message, read from the durable turn origin. */

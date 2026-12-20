@@ -4394,6 +4394,7 @@ export class ThreadManager {
         }
         this.emitThreadEvent(threadId, turnId, 'turn.started', {
           text: promptText,
+          ...(/^\/compact(?:\s|$)/.test(originalText) ? { manualCompact: true } : {}),
           ...(input.channel ? { channel: input.channel } : {}),
           ...(origin ? { origin } : {}),
           ...(attachedContext ? { attachedContext } : {}),
@@ -4823,25 +4824,33 @@ export class ThreadManager {
   private autoCompactDecision(thread: ThreadRecord, human: boolean): CompactionDecision | null {
     const settings = this.autoCompact.settings();
     const adapter = this.adapters.get(thread.agent);
-    const state = this.autoCompact.status(thread.id);
-    if (!settings.enabled || adapter?.capabilities.compact !== true || this.running.has(thread.id)
-      || state.circuitOpen) return null;
+    if (!settings.enabled || adapter?.capabilities.compact !== true || this.running.has(thread.id)) return null;
+    const now = this.now();
+    this.autoCompact.restoreFromStore(thread.id, () => {
+      const persisted = this.store.lastAutoCompactState(thread.id);
+      if (!persisted) return null;
+      const manualStart = this.store.lastManualCompactStartSeq(thread.id);
+      // A person compacted after this automatic snapshot: that explicit reset wins.
+      if (manualStart != null && manualStart > persisted.eventSeq) return null;
+      return persisted;
+    });
+    let state = this.autoCompact.status(thread.id);
+    if (state.circuitOpen) return null;
+    if (state.cooldownUntil != null && now < state.cooldownUntil && !state.pendingVerify) return null;
     const context = this.store.lastContextObservation(thread.id);
+    if (state.pendingVerify && context) {
+      state = this.autoCompact.verifyPending(thread.id, context, now);
+      if (state.circuitOpen) return null;
+    }
+    if (state.cooldownUntil != null && now < state.cooldownUntil) return null;
     const tokens = context?.tokens ?? null;
     const lastHumanAt = !human && tokens !== null && tokens >= settings.idleTokens
       ? this.persistedHumanAt(thread.id)
       : null;
     const isMainOrLead = tokens !== null && settings.mainSoftWindowTokens > 0 && tokens >= settings.mainSoftWindowTokens
       && this.isAutoCompactMainThread(thread);
-    const mayCrossThreshold = tokens !== null && (
-      (!human && tokens >= settings.idleTokens)
-      || (isMainOrLead && tokens >= settings.mainSoftWindowTokens)
-    );
-    const lastCompactedSeq = mayCrossThreshold
-      ? this.autoCompact.effectiveLastCompactedSeq(thread.id, () => this.store.lastAutoCompactBeforeSeq(thread.id))
-      : state.lastCompactedSeq;
     return decideCompaction({
-      now: this.now(),
+      now,
       settings,
       supportsCompact: adapter?.capabilities.compact === true,
       busy: this.running.has(thread.id),
@@ -4852,7 +4861,7 @@ export class ThreadManager {
       lastHumanAt,
       context,
       cooldownUntil: state.cooldownUntil,
-      lastCompactedSeq,
+      lastCompactedSeq: state.lastCompactedSeq,
     });
   }
 
@@ -4873,6 +4882,7 @@ export class ThreadManager {
     const before = this.store.lastContextObservation(thread.id);
     const beforeSeq = before?.seq ?? 0;
     const beforeTokens = before?.tokens ?? null;
+    const generation = this.autoCompact.status(thread.id).generation;
     const turnId = randomUUID();
     let outcome: CompactionRunResult['outcome'] = 'completed';
     let reasonCode: string | undefined;
@@ -4895,10 +4905,12 @@ export class ThreadManager {
         outcome = 'timeout';
         reasonCode = 'compact_timeout';
         await session.cancel().catch(() => undefined);
+        let graceTimer: NodeJS.Timeout | undefined;
         const settled = await Promise.race([
           prompt.then(() => 'settled' as const),
-          new Promise<'pending'>(resolve => { const t = setTimeout(() => resolve('pending'), 2_000); t.unref?.(); }),
+          new Promise<'pending'>(resolve => { graceTimer = setTimeout(() => resolve('pending'), 2_000); graceTimer.unref?.(); }),
         ]);
+        if (graceTimer) clearTimeout(graceTimer);
         // A compaction still owns the agent process. Drop it rather than letting the original
         // prompt collide with a turn that is still winding down; the next turn resumes by session id.
         if (settled === 'pending') await this.dropSession(thread.id, 'auto_compact_timeout').catch(() => undefined);
@@ -4913,26 +4925,34 @@ export class ThreadManager {
       if (timer) clearTimeout(timer);
     }
 
+    const after = this.store.lastContextObservation(thread.id);
+    // A failed or timed-out `/compact` can itself emit a newer usage reading. The watermark must
+    // cover it, otherwise the next decision treats that event as new evidence and retries at once.
+    const attemptedSeq = Math.max(beforeSeq, Number.isFinite(after?.seq) ? after!.seq : 0);
     let afterTokens: number | null = null;
     let contextWindow = decision.contextWindow;
-    if (outcome === 'completed') {
-      const after = this.store.lastContextObservation(thread.id);
+    if (outcome === 'completed' && after && after.seq > beforeSeq && after.source === 'context') {
       // Only a new live-context reading from this compaction counts. The old request total is not
       // a post-compaction measurement, and unknown stays unknown instead of becoming a failure.
-      if (after && after.seq > beforeSeq && after.source === 'context') {
-        afterTokens = after.tokens;
-        contextWindow = after.window ?? contextWindow;
-      }
+      afterTokens = after.tokens;
+      contextWindow = after.window ?? contextWindow;
     }
     const result: CompactionRunResult = {
-      trigger: decision.trigger, outcome, beforeTokens, afterTokens, beforeSeq,
+      trigger: decision.trigger, outcome, beforeTokens, afterTokens, beforeSeq, attemptedSeq,
       contextWindow, targetTokens: decision.targetTokens, ...(reasonCode ? { reasonCode } : {}),
     };
-    const state = this.autoCompact.recordResult(thread.id, result);
+    const state = this.autoCompact.recordResult(thread.id, result, generation);
+    const supersededByManual = state.generation !== generation;
     this.emitThreadEvent(thread.id, turnId, 'turn.done', {
       stopReason: 'end_turn', quiet: true, background: true, autoCompact: true,
-      autoCompactOutcome: outcome, outcome, beforeSeq, compactionTrigger: decision.trigger,
-      ...(state.reasonCode ? { reasonCode: state.reasonCode, ineffectiveStreak: state.ineffectiveStreak } : {}),
+      autoCompactOutcome: outcome, outcome, beforeSeq, attemptedSeq, compactionTrigger: decision.trigger,
+      ineffectiveStreak: state.ineffectiveStreak,
+      circuitOpen: state.circuitOpen,
+      reasonCode: state.reasonCode,
+      openedAt: state.openedAt,
+      cooldownUntil: state.cooldownUntil,
+      ...(state.pendingVerify ? { pendingVerify: state.pendingVerify } : {}),
+      ...(supersededByManual ? { supersededByManual: true } : {}),
     });
     return result;
   }
