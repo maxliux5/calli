@@ -1,27 +1,28 @@
 import { readFileSync } from 'node:fs';
 import { transport } from './calli-tools.mjs';
-export const personalHelp = `calli plan [--range hour|day|week|month]
+export const personalHelp = `calli agents [--host ID]
+calli plan [--range hour|day|week|month]
 calli prep add EVENT_ID
-calli threads say ID --text-file FILE|-
-calli threads stop ID
+calli threads say ID [--host ID] --text-file FILE|-
+calli threads stop ID [--host ID]
 plan and prep are assistant-only; threads say/stop require the current human-initiated assistant turn.
-calli dispatch --agent ID --cwd DIR --task-file FILE|- [--matter ID] [--title TEXT] [--model ID] [--now]
+calli dispatch --agent ID --cwd DIR --task-file FILE|- [--host ID] [--matter ID] [--title TEXT] [--model ID] [--now]
 dispatch is assistant-only. Without --now it proposes a Start card; --now is only for an explicit request in the current human-initiated turn. Signals, reports and reviews never authorize it. Never dispatch pushing remotes, messaging others, deletion or payment.
 calli todo
 calli todo --ledger [--include-done-since TIME] [--cursor CURSOR] [--limit N]
 calli todo show ID
-calli todo delegate ID
-calli todo supervise ID --action grant|revoke|retry|continue|switch_model|split|answer|verify|reject_evidence [--thread ID] [--model ID] [--model-policy keep|configured_fallback] [--task-file FILE|-] [--title TEXT] [--request-id ID] [--option-id ID] [--answers-file FILE|-] [--refs-file FILE|-] [--gaps-file FILE|-] [--state missing|failed] [--source-turn ID] [--incident-id ID] [--reason TEXT]
-calli todo add --owner agent|me --text-file FILE|- [--parent ID] [--due TIME] [--horizon week|month|none] [--lane you|doing|wait|later|none] [--importance high|normal|low|none] [--urgent-until TIME|none] [--acceptance-file FILE|-] [--source-file FILE|- | --signal KEY] [--subscribe KIND:REF ...] [--unsubscribe KIND:REF ...] [--thread THREAD_ID ...]
-calli todo update ID --rev N [--state open|waiting|done] [--waiting-on TEXT] [--due TIME] [--horizon week|month|none] [--follow-up TIME] [--lane you|doing|wait|later|none] [--importance high|normal|low|none] [--urgent-until TIME|none] [--acceptance-file FILE|-] [--source-file FILE|- | --signal KEY] [--subscribe KIND:REF ...] [--unsubscribe KIND:REF ...] [--note-file FILE|-] [--thread THREAD_ID ...] [--unlink THREAD_ID ...]
+calli todo delegate ID [--host ID]
+calli todo supervise ID --action grant|revoke|retry|continue|switch_model|split|answer|verify|reject_evidence [--host ID] [--thread ID] [--model ID] [--model-policy keep|configured_fallback] [--task-file FILE|-] [--title TEXT] [--request-id ID] [--option-id ID] [--answers-file FILE|-] [--refs-file FILE|-] [--gaps-file FILE|-] [--state missing|failed] [--source-turn ID] [--incident-id ID] [--reason TEXT]
+calli todo add --owner agent|me --text-file FILE|- [--host ID] [--parent ID] [--due TIME] [--horizon week|month|none] [--lane you|doing|wait|later|none] [--importance high|normal|low|none] [--urgent-until TIME|none] [--acceptance-file FILE|-] [--source-file FILE|- | --signal KEY] [--subscribe KIND:REF ...] [--unsubscribe KIND:REF ...] [--thread THREAD_ID ...]
+calli todo update ID --rev N [--host ID] [--state open|waiting|done] [--waiting-on TEXT] [--due TIME] [--horizon week|month|none] [--follow-up TIME] [--lane you|doing|wait|later|none] [--importance high|normal|low|none] [--urgent-until TIME|none] [--acceptance-file FILE|-] [--source-file FILE|- | --signal KEY] [--subscribe KIND:REF ...] [--unsubscribe KIND:REF ...] [--note-file FILE|-] [--thread THREAD_ID ...] [--unlink THREAD_ID ...]
 calli todo delete ID --rev N
 calli todo propose-done ID --rev N --evidence-file FILE|-
 calli signals show KEY
 calli signals material KEY
 calli profile show
-calli threads [--since TIME] [--limit N] [--query TEXT] [--cursor CURSOR]
-calli threads show THREAD_ID [--before TURN_CURSOR] [--turns N]
-calli threads show THREAD_ID --turn TURN_ID [--offset N --snapshot SEQ]
+calli threads [--host ID] [--since TIME] [--limit N] [--query TEXT] [--cursor CURSOR]
+calli threads show THREAD_ID [--host ID] [--before TURN_CURSOR] [--turns N]
+calli threads show THREAD_ID [--host ID] --turn TURN_ID [--offset N --snapshot SEQ]
 calli wish --text-file FILE|-
 calli quiet
 calli review on|off|status
@@ -70,13 +71,13 @@ export async function personalMain(args) {
     console.log(JSON.stringify(await transport('/command', { op: 'prep.add', id: rest[1] }, false, true))); return;
   }
   if (group === 'agents') {
-    if (rest.length) throw new Error(personalHelp);
-    console.log(JSON.stringify(await transport('/command', { op: 'agents' }, false, true)));
+    if (rest.length && (rest.length !== 2 || rest[0] !== '--host' || !rest[1])) throw new Error(personalHelp);
+    console.log(JSON.stringify(await transport('/command', { op: 'agents', ...(rest[1] ? { host: rest[1] } : {}) }, false, true)));
     return;
   }
   if (group === 'dispatch') {
     const input = { op: 'dispatch' };
-    const fields = { '--agent': 'agent', '--cwd': 'cwd', '--task-file': 'task', '--matter': 'matterId', '--title': 'title', '--model': 'model' };
+    const fields = { '--agent': 'agent', '--cwd': 'cwd', '--task-file': 'task', '--host': 'host', '--matter': 'matterId', '--title': 'title', '--model': 'model' };
     while (rest.length) {
       const flag = rest.shift();
       if (flag === '--now' && input.now === undefined) { input.now = true; continue; }
@@ -147,7 +148,7 @@ export async function personalMain(args) {
     if (!id || id.startsWith('--')) throw new Error(personalHelp);
     const input = { op: 'todo.supervise', id };
     const fields = {
-      '--action': 'action', '--thread': 'threadId', '--model': 'model', '--model-policy': 'modelPolicy',
+      '--action': 'action', '--host': 'host', '--thread': 'threadId', '--model': 'model', '--model-policy': 'modelPolicy',
       '--task-file': 'task', '--title': 'title', '--request-id': 'requestId', '--option-id': 'optionId',
       '--answers-file': 'answers', '--refs-file': 'refs', '--gaps-file': 'gaps', '--state': 'state',
       '--source-turn': 'sourceTurnId', '--incident-id': 'incidentId', '--reason': 'reason',
@@ -176,9 +177,9 @@ export async function personalMain(args) {
   if (['show', 'update', 'delete', 'propose-done', 'delegate'].includes(command)) {
     input.id = rest.shift(); if (!input.id || input.id.startsWith('--')) throw new Error(personalHelp);
   }
-  const allowed = { list: [], show: [], delegate: [], add: ['--owner', '--text-file', '--parent', '--horizon', '--due', '--lane', '--importance', '--urgent-until', '--acceptance-file', '--source-file', '--signal', '--subscribe', '--unsubscribe', '--thread'], update: ['--rev', '--state', '--waiting-on', '--horizon', '--due', '--follow-up', '--lane', '--importance', '--urgent-until', '--acceptance-file', '--source-file', '--signal', '--subscribe', '--unsubscribe', '--note-file', '--thread', '--unlink'], delete: ['--rev'], 'propose-done': ['--rev', '--evidence-file'], wish: ['--text-file'], quiet: [] }[command];
+  const allowed = { list: [], show: [], delegate: ['--host'], add: ['--owner', '--text-file', '--host', '--parent', '--horizon', '--due', '--lane', '--importance', '--urgent-until', '--acceptance-file', '--source-file', '--signal', '--subscribe', '--unsubscribe', '--thread'], update: ['--rev', '--host', '--state', '--waiting-on', '--horizon', '--due', '--follow-up', '--lane', '--importance', '--urgent-until', '--acceptance-file', '--source-file', '--signal', '--subscribe', '--unsubscribe', '--note-file', '--thread', '--unlink'], delete: ['--rev'], 'propose-done': ['--rev', '--evidence-file'], wish: ['--text-file'], quiet: [] }[command];
   if (!allowed) throw new Error(personalHelp);
-  const fields = { '--horizon': 'horizon', '--owner': 'owner', '--parent': 'parentId', '--due': 'dueAt', '--lane': 'lane', '--importance': 'importance', '--urgent-until': 'urgentUntil', '--acceptance-file': 'acceptance', '--source-file': 'source', '--signal': 'signal', '--rev': 'rev', '--state': 'state', '--waiting-on': 'waitingOn', '--follow-up': 'followUpAt', '--text-file': 'text', '--note-file': 'note', '--evidence-file': 'evidence', '--thread': 'threads', '--unlink': 'unlink', '--subscribe': 'subscribe', '--unsubscribe': 'unsubscribe' };
+  const fields = { '--horizon': 'horizon', '--host': 'host', '--owner': 'owner', '--parent': 'parentId', '--due': 'dueAt', '--lane': 'lane', '--importance': 'importance', '--urgent-until': 'urgentUntil', '--acceptance-file': 'acceptance', '--source-file': 'source', '--signal': 'signal', '--rev': 'rev', '--state': 'state', '--waiting-on': 'waitingOn', '--follow-up': 'followUpAt', '--text-file': 'text', '--note-file': 'note', '--evidence-file': 'evidence', '--thread': 'threads', '--unlink': 'unlink', '--subscribe': 'subscribe', '--unsubscribe': 'unsubscribe' };
   const repeatable = new Set(['--thread', '--unlink', '--subscribe', '--unsubscribe']);
   const seen = new Set();
   while (rest.length) {
@@ -212,16 +213,25 @@ export async function personalMain(args) {
 
 async function threadsMain(rest) {
   if (['say', 'stop'].includes(rest[0])) {
-    const [action, id, flag, file] = rest;
-    if (!id || id.startsWith('--') || (action === 'stop' ? rest.length !== 2 : rest.length !== 4 || flag !== '--text-file' || !file)) throw new Error(personalHelp);
-    const input = { op: `threads.${action}`, id, ...(action === 'say' ? { text: readFileSync(file === '-' ? 0 : file, 'utf8') } : {}) };
+    const action = rest.shift();
+    const id = rest.shift();
+    if (!id || id.startsWith('--')) throw new Error(personalHelp);
+    const input = { op: `threads.${action}`, id };
+    while (rest.length) {
+      const flag = rest.shift(), value = rest.shift();
+      if (value === undefined) throw new Error(personalHelp);
+      if (flag === '--host' && !('host' in input)) input.host = value;
+      else if (action === 'say' && flag === '--text-file' && !('text' in input)) input.text = readFileSync(value === '-' ? 0 : value, 'utf8');
+      else throw new Error(personalHelp);
+    }
+    if (action === 'say' && !('text' in input)) throw new Error(personalHelp);
     console.log(JSON.stringify(await transport('/command', input, false, true))); return;
   }
   const show = rest[0] === 'show';
   if (show) rest.shift();
   const input = { op: show ? 'threads.show' : 'threads' };
   if (show) { input.id = rest.shift(); if (!input.id || input.id.startsWith('--')) throw new Error(personalHelp); }
-  const flags = show ? { '--before': 'before', '--turns': 'turns', '--turn': 'turn', '--offset': 'offset', '--snapshot': 'snapshot' } : { '--since': 'since', '--limit': 'limit', '--query': 'query', '--cursor': 'cursor' };
+  const flags = show ? { '--host': 'host', '--before': 'before', '--turns': 'turns', '--turn': 'turn', '--offset': 'offset', '--snapshot': 'snapshot' } : { '--host': 'host', '--since': 'since', '--limit': 'limit', '--query': 'query', '--cursor': 'cursor' };
   while (rest.length) {
     const key = rest.shift(), value = rest.shift();
     if (!flags[key] || value === undefined || flags[key] in input) throw new Error(personalHelp);

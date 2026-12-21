@@ -173,3 +173,79 @@ test('RemoteEventBridge subscribes over relay SSE, fans out events, caches reads
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('RemoteEventBridge decodes multi-byte UTF-8 Chinese split across SSE Buffer chunks', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'calli-remote-events-utf8-'));
+  const nodeSocket = join(root, 'node.sock');
+  let activeStream: ServerResponse | null = null;
+
+  const nodeServer = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (url.pathname === '/api/stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      res.write(': ok\n\n');
+      activeStream = res;
+      res.on('close', () => { if (activeStream === res) activeStream = null; });
+      return;
+    }
+    if (url.pathname === '/api/threads') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => nodeServer.listen(nodeSocket, r));
+
+  const hosts = new HostRegistry({ file: join(root, 'hosts.json') });
+  const hubServer = createHttpServer({ manager: {} as ThreadManager, hosts, token: TOKEN, webDir: null, version: 'hub-test' });
+  await new Promise<void>((r) => hubServer.listen(0, '127.0.0.1', r));
+  const hubBase = `http://127.0.0.1:${(hubServer.address() as AddressInfo).port}`;
+
+  const added = hosts.add({ label: 'UTF8Node' });
+  const bridge = new RemoteEventBridge(hosts, { retryMinMs: 40, retryMaxMs: 200, cacheTtlMs: 30_000 });
+  const received: RemoteHostEvent[] = [];
+  bridge.subscribe((ev) => received.push(ev));
+  bridge.start();
+
+  const relay = new RelayClient({ hubUrl: hubBase, token: added.token, socket: nodeSocket, version: 'node-test', retryMs: 40 });
+  relay.start();
+
+  try {
+    await waitFor(() => activeStream !== null);
+    const text = '中文跨块测试：部署到生产环境前需要人工确认';
+    const raw = Buffer.from(`data: ${JSON.stringify({
+      threadId: 't-utf8',
+      seq: 1,
+      turnId: 'turn-1',
+      type: 'agent.notice',
+      ts: '2026-12-21T00:00:00.000Z',
+      data: { text },
+    })}\n\n`, 'utf8');
+
+    // Split directly inside a 3-byte UTF-8 Chinese character boundary.
+    const chineseIndex = raw.indexOf(Buffer.from('中', 'utf8'));
+    assert.ok(chineseIndex > 0);
+    const part1 = raw.subarray(0, chineseIndex + 1);
+    const part2 = raw.subarray(chineseIndex + 1, chineseIndex + 5);
+    const part3 = raw.subarray(chineseIndex + 5);
+
+    activeStream!.write(part1);
+    await new Promise((r) => setTimeout(r, 15));
+    activeStream!.write(part2);
+    await new Promise((r) => setTimeout(r, 15));
+    activeStream!.write(part3);
+
+    await waitFor(() => received.length === 1);
+    assert.equal(received[0]!.event.data.text, text);
+  } finally {
+    relay.stop();
+    bridge.dispose();
+    hosts.dispose();
+    hubServer.closeAllConnections();
+    nodeServer.closeAllConnections();
+    await new Promise((r) => hubServer.close(r));
+    await new Promise((r) => nodeServer.close(r));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

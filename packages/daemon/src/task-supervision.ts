@@ -205,33 +205,41 @@ export class TaskSupervision {
 
   private activeLinkedThreads(matterId: string) {
     const routerId = this.personal.router.status().threadId;
-    return this.store.todoThreadIds(matterId)
-      .map(id => this.store.getThread(id))
+    return this.store.todoThreads(matterId)
+      .filter(l => !l.hostId)
+      .map(l => this.store.getThread(l.threadId))
       .filter((t): t is NonNullable<typeof t> => Boolean(
         t && !t.archivedAt && !t.doneAt && t.id !== routerId && !this.personal.ledger.isInternalThread(t.id),
       ))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
+  private remoteLinkedThreads(matterId: string) {
+    return this.store.todoThreads(matterId).filter((l): l is { threadId: string; hostId: string } => Boolean(l.hostId));
+  }
+
   activeGrant(matterId: string): TaskGrant | null {
     const todo = this.store.getTodo(matterId);
     if (!todo || todo.done || todo.state === 'done' || todo.lane === 'later' || todo.proposed) return null;
     const activeThreads = this.activeLinkedThreads(matterId);
+    const remoteThreads = this.remoteLinkedThreads(matterId);
     const allowedThreads = activeThreads.filter(t => this.manager.autoAdvance.override(t.id) !== false);
     const grant = this.grants()[matterId];
     if (grant) {
       if (grant.revokedAt) return null;
-      if (activeThreads.length > 0 && allowedThreads.length === 0) return null;
+      if (activeThreads.length > 0 && allowedThreads.length === 0 && remoteThreads.length === 0) return null;
       const currentHash = scopeHashOf(todo, { repos: grant.repos, modelPolicy: grant.modelPolicy, fixedModel: grant.fixedModel });
       if (grant.scopeHash !== currentHash) return null;
       return grant;
     }
     // Global auto follow-up covers active unarchived sessions by default unless explicitly revoked or opted out per thread.
-    if (!this.settings().enabled || !allowedThreads.length) return null;
-    const repos = [...new Set(allowedThreads.map(t => repoKeyForCwd(t.worktree?.of ?? t.cwd) ?? t.cwd))];
+    if (!this.settings().enabled || (!allowedThreads.length && !remoteThreads.length)) return null;
+    const repos = allowedThreads.length
+      ? [...new Set(allowedThreads.map(t => repoKeyForCwd(t.worktree?.of ?? t.cwd) ?? t.cwd))]
+      : [...new Set(remoteThreads.map(t => `remote:${t.hostId}`))];
     const origin: EvidenceRef = todo.capture?.indexedThrough ?? {
-      threadId: allowedThreads[0].id,
-      turnId: this.lastTurnId(allowedThreads[0].id) ?? 'global',
+      threadId: allowedThreads[0]?.id ?? remoteThreads[0]!.threadId,
+      turnId: allowedThreads[0] ? (this.lastTurnId(allowedThreads[0].id) ?? 'global') : 'remote',
       seq: 0,
     };
     return {
@@ -255,12 +263,14 @@ export class TaskSupervision {
     const todo = this.store.getTodo(matterId);
     if (!todo) throw new HttpError(404, 'todo not found');
     if (todo.done || todo.state === 'done' || todo.proposed) throw new HttpError(409, 'cannot grant supervision on a done or unaccepted proposal');
+    const links = this.store.todoThreads(matterId);
     const repos = options.repos?.length
       ? [...new Set(options.repos)]
-      : [...new Set(this.store.todoThreadIds(matterId)
-          .map(id => this.store.getThread(id))
-          .filter((t): t is NonNullable<typeof t> => Boolean(t))
-          .map(t => repoKeyForCwd(t.worktree?.of ?? t.cwd) ?? t.cwd))];
+      : [...new Set(links.map(l => {
+          if (l.hostId) return `remote:${l.hostId}`;
+          const t = this.store.getThread(l.threadId);
+          return t ? (repoKeyForCwd(t.worktree?.of ?? t.cwd) ?? t.cwd) : null;
+        }).filter((r): r is string => Boolean(r)))];
     const modelPolicy = options.modelPolicy ?? (options.fixedModel ? 'keep' : 'configured_fallback');
     const fixedModel = options.fixedModel ?? null;
     const record: TaskGrant = {
@@ -354,7 +364,15 @@ export class TaskSupervision {
 
     // All autonomous execution actions require superagent.enabled + active TaskGrant.
     const grant = this.requireAutonomousGrant(todo, action);
-    const target = this.resolveTargetThread(owner, todo, typeof input.threadId === 'string' ? input.threadId : undefined);
+    const requestedHost = typeof input.hostId === 'string' && input.hostId.trim() && input.hostId.trim() !== 'local'
+      ? input.hostId.trim()
+      : undefined;
+    const requestedThreadId = typeof input.threadId === 'string' && input.threadId.trim() ? input.threadId.trim() : undefined;
+    const targetRef = this.resolveTargetLink(owner, todo, requestedThreadId, requestedHost);
+    if (targetRef.hostId) {
+      return this.superviseRemote(todo, grant, targetRef.hostId, targetRef.threadId, action, input);
+    }
+    const target = targetRef.local!;
     const incidentId = this.resolveIncidentId(target.id, input);
 
     if (action === 'answer') {
@@ -429,8 +447,152 @@ export class TaskSupervision {
     return grant;
   }
 
+  private resolveTargetLink(
+    owner: string,
+    todo: TodoRecord,
+    requestedThreadId?: string,
+    requestedHostId?: string,
+  ): { hostId: string | null; threadId: string; local?: NonNullable<ReturnType<Store['getThread']>> } {
+    const links = this.store.todoThreads(todo.id);
+    if (requestedThreadId) {
+      const matched = links.find(l => l.threadId === requestedThreadId && (requestedHostId === undefined || l.hostId === requestedHostId));
+      if (!matched) throw new HttpError(403, 'target thread is not linked to this matter');
+      if (matched.hostId) return { hostId: matched.hostId, threadId: matched.threadId };
+      return { hostId: null, threadId: matched.threadId, local: this.resolveTargetThread(owner, todo, matched.threadId) };
+    }
+    if (requestedHostId) {
+      const matched = links.find(l => l.hostId === requestedHostId);
+      if (!matched) throw new HttpError(403, `no linked thread on host ${requestedHostId} for this matter`);
+      return { hostId: matched.hostId!, threadId: matched.threadId };
+    }
+    const localCandidates = links
+      .filter(l => !l.hostId)
+      .map(l => this.store.getThread(l.threadId))
+      .filter((t): t is NonNullable<typeof t> => Boolean(
+        t && !t.archivedAt && t.id !== owner && !this.personal.ledger.isInternalThread(t.id)
+        && this.manager.autoAdvance.override(t.id) !== false,
+      ))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    if (localCandidates.length) {
+      const target = localCandidates[0]!;
+      if (!isWithinWorkdirs(target.cwd, this.manager.allowedWorkdirs)) {
+        throw new HttpError(403, 'target thread directory is outside allowed workdirs');
+      }
+      return { hostId: null, threadId: target.id, local: target };
+    }
+    const remoteCandidate = links.find(l => Boolean(l.hostId));
+    if (remoteCandidate) {
+      return { hostId: remoteCandidate.hostId!, threadId: remoteCandidate.threadId };
+    }
+    throw new HttpError(409, 'no active work thread is linked to this matter');
+  }
+
+  private assertRemoteOnline(hostId: string): { label: string } {
+    const hosts = this.personal.hosts;
+    if (!hosts) throw new HttpError(503, 'remote host registry is not available');
+    const info = hosts.infoOf(hostId);
+    if (!info) throw new HttpError(404, `remote host ${hostId} is not registered`);
+    if (info.status !== 'online') throw new HttpError(502, `remote host ${info.label} (${hostId}) is offline`);
+    return { label: info.label };
+  }
+
+  private async superviseRemote(
+    todo: TodoRecord,
+    grant: TaskGrant,
+    hostId: string,
+    threadId: string,
+    action: 'continue' | 'retry' | 'switch_model' | 'split' | 'answer',
+    input: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const { label: hostLabel } = this.assertRemoteOnline(hostId);
+    const hosts = this.personal.hosts!;
+    const incidentId = typeof input.incidentId === 'string' && input.incidentId.trim()
+      ? input.incidentId.trim().slice(0, 120)
+      : typeof input.requestId === 'string' && input.requestId.trim()
+        ? `req:${input.requestId.trim()}`
+        : `remote:${hostId}:${threadId}:${typeof input.sourceTurnId === 'string' && input.sourceTurnId.trim() ? input.sourceTurnId.trim() : 'latest'}`;
+    const recoveryKey = `${todo.id}:${incidentId}`;
+
+    if (action === 'answer') {
+      const requestId = personalText(input.requestId, 200).trim();
+      const reason = personalText(input.reason ?? '依据用户原话和任务范围代选', 500).trim();
+      const pending = this.personal.remoteEvents?.pendingRequests(hostId, threadId).find(r => r.requestId === requestId);
+      if (!pending) {
+        return { action: 'answer', hostId, hostLabel, requestId, resolved: false, reason: 'request is no longer pending (already answered or expired)' };
+      }
+      if (pending.kind === 'approval') {
+        const optionId = personalText(input.optionId, 200).trim();
+        const option = pending.options.find(o => o.id === optionId);
+        if (!option) throw new HttpError(400, `option ${optionId} is not offered by this approval request`);
+        if (option.kind === 'allow_always') {
+          throw new HttpError(403, 'autonomous supervision cannot pick allow_always; pick a single-use option or ask the user');
+        }
+        this.recordRecovery(recoveryKey, {
+          matterId: todo.id, incidentId, grantOrigin: grant.origin, threadId,
+          sourceTurnId: pending.turnId, action: 'answer', state: 'planned', result: null,
+          targetThreadId: threadId, notifiedKey: null, updatedAt: new Date().toISOString(),
+        });
+        await hosts.call(hostId, 'POST', `/api/approvals/${encodeURIComponent(requestId)}`, { optionId });
+        this.updateRecovery(recoveryKey, { state: 'settled', result: 'resolved' });
+        return { action: 'answer', kind: 'approval', hostId, hostLabel, requestId, optionId, resolved: true, reason };
+      }
+      const answers = input.answers && typeof input.answers === 'object' && !Array.isArray(input.answers)
+        ? input.answers as Record<string, string[]>
+        : typeof input.optionId === 'string'
+          ? { answer: [input.optionId] }
+          : null;
+      if (!answers) throw new HttpError(400, 'answers (or optionId) is required');
+      this.recordRecovery(recoveryKey, {
+        matterId: todo.id, incidentId, grantOrigin: grant.origin, threadId,
+        sourceTurnId: pending.turnId, action: 'answer', state: 'planned', result: null,
+        targetThreadId: threadId, notifiedKey: null, updatedAt: new Date().toISOString(),
+      });
+      await hosts.call(hostId, 'POST', `/api/inputs/${encodeURIComponent(requestId)}`, { answers });
+      this.updateRecovery(recoveryKey, { state: 'settled', result: 'resolved' });
+      return { action: 'answer', kind: pending.kind, hostId, hostLabel, requestId, resolved: true, reason };
+    }
+
+    if (action === 'split') {
+      throw new HttpError(400, 'split action is not yet supported for remote threads');
+    }
+
+    this.assertIncidentBudget(recoveryKey);
+    if (action === 'switch_model') {
+      if (grant.modelPolicy === 'keep') {
+        throw new HttpError(403, 'model switching is refused because this task has a fixed model policy');
+      }
+      const model = personalText(input.model, 200).trim();
+      await hosts.call(hostId, 'PATCH', `/api/threads/${encodeURIComponent(threadId)}`, { model });
+    }
+    const prompt = typeof input.task === 'string' && input.task.trim()
+      ? personalText(input.task, 16_000).trim()
+      : action === 'retry'
+        ? `继续完成任务「${todo.text}」：先核对上一轮失败原因并换用稳妥路径完成，补齐验收证据。`
+        : action === 'switch_model'
+          ? `已切换模型，请继续完成任务「${todo.text}」并补齐验收证据。`
+          : `继续推进任务「${todo.text}」并补齐验收证据。`;
+    const recovery = this.recordRecovery(recoveryKey, {
+      matterId: todo.id, incidentId, grantOrigin: grant.origin, threadId,
+      sourceTurnId: typeof input.sourceTurnId === 'string' ? input.sourceTurnId : '',
+      action, state: 'planned', result: null, targetThreadId: threadId,
+      notifiedKey: null, updatedAt: new Date().toISOString(),
+    });
+    try {
+      await hosts.call(hostId, 'POST', `/api/threads/${encodeURIComponent(threadId)}/turns`, {
+        text: `${prompt}\n\n由助手按任务授权督办推进。只处理原任务范围，不推远端、不给别人发消息、不删除、不付款。结尾写 [进度] 状态及验证证据。`,
+        displayText: `助手督办（${action === 'retry' ? '重试' : action === 'switch_model' ? '换模' : '继续'}）：${prompt.slice(0, 120)}`,
+        queue: true,
+      });
+      this.updateRecovery(recoveryKey, { state: 'started', result: 'resolved' });
+      return { action, status: 'started', threadId, hostId, hostLabel, incidentId, recovery };
+    } catch (error) {
+      this.updateRecovery(recoveryKey, { state: 'settled', result: 'unresolved' });
+      throw error;
+    }
+  }
+
   private resolveTargetThread(owner: string, todo: TodoRecord, requestedThreadId?: string) {
-    const linkedIds = this.store.todoThreadIds(todo.id);
+    const linkedIds = this.store.todoThreads(todo.id).filter(l => !l.hostId).map(l => l.threadId);
     if (requestedThreadId && !linkedIds.includes(requestedThreadId)) {
       throw new HttpError(403, 'target thread is not linked to this matter');
     }
@@ -756,12 +918,34 @@ export class TaskSupervision {
       return { action: 'reject_evidence', kickedBack: false, validation, todo: updated };
     }
 
-    const target = this.resolveTargetThread(owner, updated);
+    const targetRef = this.resolveTargetLink(owner, updated, typeof input.threadId === 'string' ? input.threadId : undefined, typeof input.hostId === 'string' ? input.hostId : undefined);
     const incidentId = `evidence:${sourceTurnId}`;
     const recoveryKey = `${todo.id}:${incidentId}`;
     if (this.recoveries()[recoveryKey]) {
       return { action: 'reject_evidence', kickedBack: false, reason: 'incident recovery already used', validation, todo: updated };
     }
+    if (targetRef.hostId) {
+      const { label: hostLabel } = this.assertRemoteOnline(targetRef.hostId);
+      this.recordRecovery(recoveryKey, {
+        matterId: todo.id, incidentId, grantOrigin: grant.origin, threadId: targetRef.threadId,
+        sourceTurnId, action: 'reject_evidence', state: 'planned', result: null,
+        targetThreadId: targetRef.threadId, notifiedKey: null, updatedAt: new Date().toISOString(),
+      });
+      const gapText = gaps.map((g, i) => `${i + 1}. ${g}`).join('\n');
+      try {
+        await this.personal.hosts!.call(targetRef.hostId, 'POST', `/api/threads/${encodeURIComponent(targetRef.threadId)}/turns`, {
+          text: `验收核对未通过，以下证据缺失或未满足标准，请直接补齐后回报：\n${gapText}\n\n只补齐原任务「${todo.text}」的验收证据，不推远端、不给别人发消息、不删除、不付款。`,
+          displayText: `助手打回补证据：${gaps[0]}`,
+          queue: true,
+        });
+        this.updateRecovery(recoveryKey, { state: 'started', result: 'resolved' });
+        return { action: 'reject_evidence', kickedBack: true, threadId: targetRef.threadId, hostId: targetRef.hostId, hostLabel, validation, todo: updated };
+      } catch (error) {
+        this.updateRecovery(recoveryKey, { state: 'settled', result: 'unresolved' });
+        throw error;
+      }
+    }
+    const target = targetRef.local!;
     this.recordRecovery(recoveryKey, {
       matterId: todo.id,
       incidentId,

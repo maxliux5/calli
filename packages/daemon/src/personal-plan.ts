@@ -9,7 +9,7 @@ import type { TodoStage } from './todo-priority.js';
 export type PlanRange = 'hour' | 'day' | 'week' | 'month';
 export interface PlanMeeting { id: string; title: string; start: string; end: string; recurring: boolean; url?: string }
 export interface PlanTodo { id: string; text: string; dueAt: string | null; importance: string | null; horizon: 'week' | 'month' | null; parentId: string | null; stage: TodoStage | null }
-export interface PlanThread { id: string; title: string; line: string; at: string }
+export interface PlanThread { id: string; title: string; line: string; at: string; hostId?: string | null; hostLabel?: string | null }
 export interface PersonalPlan {
   range: PlanRange; from: string; to: string;
   meetings: { state: 'ok' | 'unavailable' | 'off'; error?: string; items: PlanMeeting[] };
@@ -87,6 +87,16 @@ export class PersonalPlanService {
   }
   async get(range: unknown = 'day', now = new Date()): Promise<PersonalPlan> {
     const window = planWindow(range, now), agenda = await this.calendar(window.range, now);
+    const remoteEvents = this.manager.personal.remoteEvents;
+    if (remoteEvents) {
+      await Promise.race([
+        remoteEvents.refreshAllOnline().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1500);
+          timer.unref?.();
+        }),
+      ]);
+    }
     const store = this.manager.personal.store;
     const todos = store.listTodos().filter(todo => !todo.done && todo.state !== 'done');
     const urgent = todos.filter(todo => (todo.urgentUntil && todo.urgentUntil > now.toISOString()) || (todo.dueAt && todo.dueAt < now.toISOString()) || (todo.importance === 'high' && inWindow(todo.dueAt, window)));
@@ -98,7 +108,13 @@ export class PersonalPlanService {
     const pack = (rows: TodoRecord[]): PlanTodo[] => rows.sort((a, b) => deadline(a).localeCompare(deadline(b))).slice(0, 20)
       .map(todo => ({ id: todo.id, text: todo.text, dueAt: todo.dueAt, importance: todo.importance, horizon: todo.horizon, parentId: todo.parentId, stage: todoStage(this.manager, todo) }));
     const entries = contextEntries(store, this.manager, this.manager.personal.router.status().threadId ?? '', now);
-    const threads = (category: 'needs' | 'running') => entries.filter(entry => entry.category === category).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 20).map(entry => ({ id: entry.id, title: entry.title, line: entry.note, at: entry.at }));
+    const threads = (category: 'needs' | 'running') => entries.filter(entry => entry.category === category).sort((a, b) => a.at.localeCompare(b.at)).slice(0, 20).map(entry => ({
+      id: entry.id,
+      title: entry.title,
+      line: entry.note,
+      at: entry.at,
+      ...(entry.hostId ? { hostId: entry.hostId, hostLabel: entry.hostLabel ?? entry.hostId } : {}),
+    }));
     return { ...window, meetings: { ...agenda, items: agenda.items.slice(0, 20).map(({ attendees, description, ...meeting }) => meeting) }, urgent: pack(urgent),
       due: pack(todos.filter(todo => !urgentIds.has(todo.id) && !todo.horizon && (inWindow(todo.dueAt, window) || inWindow(todo.followUpAt, window)))), goals: pack(goals), needsYou: threads('needs'), running: threads('running') };
   }

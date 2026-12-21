@@ -235,7 +235,11 @@ async function main(): Promise<void> {
   coordination.hosts = hosts;
   // Tool commands can run direct commands on connected machines through the same relay.
   borrowing.hosts = hosts;
-  if (!managedByHub) remoteEvents.start();
+  if (!managedByHub) {
+    manager.personal.attachRemote(remoteEvents, hosts);
+    workerReports.attachRemote(remoteEvents);
+    remoteEvents.start();
+  }
   // Catch-up runs need all thread-scoped sockets and runtime services to be ready.
   scheduler.start();
   if (managedByHub) {

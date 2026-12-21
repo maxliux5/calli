@@ -21,7 +21,9 @@ import { TaskSupervision } from './task-supervision.js';
 import type { SignalRecord, Store, TodoImportance, TodoLane, TodoNote, TodoPatch, TodoRecord, TodoSource, TodoSubscription, TodoThread, TodoProposal } from './store.js';
 import { TODO_IMPORTANCES, TODO_LANES, TODO_SOURCE_TYPES, todoThread, urgencyOf } from './store.js';
 import type { InjectionGate } from './injections.js';
-import type { ThreadManager } from './threads.js';
+import type { HostRegistry } from './hosts.js';
+import type { RemoteEventBridge } from './remote-events.js';
+import type { ThreadManager, ThreadView } from './threads.js';
 import { SummaryService } from './summary.js';
 
 // Keep the default location in one place so its final component can change independently.
@@ -98,6 +100,8 @@ export class PersonalService {
   /** The plan page's file mirror under the personal directory; the database stays the source of truth. */
   private readonly files = new PersonalFiles(() => this.directory());
   socket = '';
+  remoteEvents: RemoteEventBridge | null = null;
+  hosts: HostRegistry | null = null;
   readonly plan: PersonalPlanService;
   readonly prep: PersonalPrep;
   readonly summary: SummaryService;
@@ -118,6 +122,103 @@ export class PersonalService {
     this.ledger = new TaskLedger(store, manager, this);
     this.supervision = new TaskSupervision(store, manager, this);
     this.explore = new PersonalExplore(store, manager, this);
+  }
+  /** Enables cross-host thread perception, dispatch and supervision on the hub node only. */
+  attachRemote(bridge: RemoteEventBridge, hosts: HostRegistry): void {
+    this.remoteEvents = bridge;
+    this.hosts = hosts;
+  }
+  hostLabel(hostId: string): string {
+    return this.hosts?.infoOf(hostId)?.label ?? hostId;
+  }
+  normalizeHost(value: unknown): string | null {
+    if (value === undefined || value === null || value === '') return null;
+    if (typeof value !== 'string') throw new HttpError(400, 'host must be a string');
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === 'local') return null;
+    if (!this.hosts?.infoOf(trimmed)) throw new HttpError(404, `remote host ${trimmed} is not registered`);
+    return trimmed;
+  }
+  private parseThreadRef(raw: string, fallbackHost: string | null): { threadId: string; hostId: string | null } {
+    const colon = raw.indexOf(':');
+    if (colon > 0) {
+      const prefix = raw.slice(0, colon);
+      const rest = raw.slice(colon + 1);
+      if (rest && (prefix === 'local' || this.hosts?.infoOf(prefix))) {
+        return { threadId: rest, hostId: prefix === 'local' ? null : prefix };
+      }
+    }
+    return { threadId: raw, hostId: fallbackHost };
+  }
+  private assertRemoteOnline(hostId: string): { label: string } {
+    if (!this.hosts) throw new HttpError(503, 'remote host registry is not available');
+    const info = this.hosts.infoOf(hostId);
+    if (!info) throw new HttpError(404, `remote host ${hostId} is not registered`);
+    if (info.status !== 'online') throw new HttpError(502, `remote host ${info.label} (${hostId}) is offline`);
+    return { label: info.label };
+  }
+  /** Builds a ThreadView-compatible summary for a remote linked thread (offline-safe placeholder). */
+  remoteThreadView(hostId: string, threadId: string, fallbackAt: string): ThreadView & { hostId: string; hostLabel: string } {
+    const hostInfo = this.hosts?.infoOf(hostId) ?? null;
+    const hostLabel = hostInfo?.label ?? hostId;
+    const online = hostInfo?.status === 'online';
+    const cached = this.remoteEvents?.cachedThread(hostId, threadId)?.thread ?? null;
+    const pending = online ? this.remoteEvents?.pendingRequests(hostId, threadId)[0] ?? null : null;
+    const status: ThreadView['status'] = online && cached
+      ? (cached.status === 'running' || cached.status === 'error' ? cached.status : 'idle')
+      : 'idle';
+    const updatedAt = cached?.updatedAt ?? fallbackAt;
+    const report = cached?.report && (cached.report.stage === 'doing' || cached.report.stage === 'review' || cached.report.stage === 'blocked')
+      ? {
+          stage: cached.report.stage as 'doing' | 'review' | 'blocked',
+          note: cached.report.note,
+          at: cached.report.at,
+          ...(cached.report.by === 'user' ? { by: 'user' as const } : {}),
+          ...(cached.report.wait && typeof cached.report.wait.what === 'string' ? { wait: { what: cached.report.wait.what } } : {}),
+        }
+      : null;
+    const waiting = Boolean(pending) || (online && cached ? Boolean(cached.waiting) : false);
+    const waitingReason = pending?.kind ?? (online && cached ? (cached.waitingReason ?? null) : null);
+    return {
+      id: threadId,
+      hostId,
+      hostLabel,
+      agent: cached?.agent ?? '',
+      cwd: cached?.cwd ?? '',
+      cwdReal: cached?.cwd ?? '',
+      title: cached?.title ?? `${hostLabel} · ${threadId.slice(0, 8)}`,
+      agentSessionId: null,
+      status,
+      pinned: false,
+      permissionMode: cached?.permissionMode ?? '',
+      model: cached?.model ?? null,
+      effort: null,
+      archivedAt: cached?.archivedAt ?? null,
+      sectionId: null,
+      forkedFrom: null,
+      worktree: cached?.worktree?.of ? { root: cached.cwd, branch: '', of: cached.worktree.of, ofReal: cached.worktree.of } : null,
+      unread: Boolean(cached?.unread),
+      snoozedUntil: cached?.snoozedUntil ?? null,
+      hubTurnAt: updatedAt,
+      externalAt: null,
+      preview: null,
+      schedule: null,
+      researchTrigger: null,
+      doneAt: cached?.doneAt ?? null,
+      report,
+      writing: null,
+      createdAt: updatedAt,
+      updatedAt,
+      scratch: false,
+      projectGone: !online,
+      resumeCommand: null,
+      waiting,
+      waitingReason,
+      queued: [],
+      terminalActivity: false,
+      runningSince: status === 'running' ? updatedAt : null,
+      ...(cached?.failure?.message ? { failure: { code: null, message: cached.failure.message, at: updatedAt } } : {}),
+    };
   }
   private storedSettings(): PersonalSettings { return this.store.hubSetting('personal', { directory: null, agent: null, model: null }); }
   directory(): string {
@@ -290,10 +391,48 @@ export class PersonalService {
     return run;
   }
 
-  async delegate(id: string, input: { cwd?: unknown } = {}) {
+  async delegate(id: string, input: { cwd?: unknown; host?: unknown; agent?: unknown; model?: unknown } = {}) {
     const todo = this.store.getTodo(id);
     if (!todo) throw new HttpError(404, 'todo not found');
     if (todo.done || todo.proposed) throw new HttpError(409, 'accept an open plan before delegating');
+    const hostId = this.normalizeHost(input.host);
+    if (hostId) {
+      const { label: hostLabel } = this.assertRemoteOnline(hostId);
+      const hosts = this.hosts!;
+      let agent = typeof input.agent === 'string' && input.agent.trim() ? input.agent.trim() : '';
+      if (!agent) {
+        const agents = await hosts.call<Array<{ id: string; available?: boolean }>>(hostId, 'GET', '/api/agents');
+        agent = (Array.isArray(agents) ? agents.find(a => a.available !== false) : undefined)?.id ?? '';
+        if (!agent) throw new HttpError(409, `no available agent on remote host ${hostLabel}`);
+      }
+      let cwd = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : '';
+      if (!cwd) {
+        const cfg = await hosts.call<{ workdirs?: string[] }>(hostId, 'GET', '/api/config').catch(() => null);
+        cwd = cfg?.workdirs?.[0] ?? '';
+        if (!cwd) throw new HttpError(400, `cwd is required to delegate on remote host ${hostLabel}`);
+      }
+      const created = await hosts.call<{ id: string; title?: string; agent?: string; cwd?: string; status?: string; updatedAt?: string }>(
+        hostId,
+        'POST',
+        '/api/threads',
+        { agent, cwd, title: todo.text.slice(0, 80), ...(typeof input.model === 'string' && input.model.trim() ? { model: input.model.trim() } : {}) },
+      );
+      if (!created?.id) throw new HttpError(502, `remote host ${hostLabel} did not return a thread id`);
+      const note = this.store.todoNote(id);
+      const text = delegationPrompt(todo, note.text, false);
+      this.store.linkTodoThread(id, created.id, hostId);
+      try {
+        await hosts.call(hostId, 'POST', `/api/threads/${encodeURIComponent(created.id)}/turns`, { text, queue: true });
+      } catch (error) {
+        this.store.unlinkTodoThread(id, created.id, hostId);
+        throw error;
+      }
+      this.store.updateTodo(id, {}, todo.rev);
+      this.manager.broadcastTodo();
+      this.mirror(id);
+      await this.remoteEvents?.listThreads(hostId, { fresh: true }).catch(() => undefined);
+      return { ...this.remoteThreadView(hostId, created.id, new Date().toISOString()), ...created, hostId, hostLabel };
+    }
     const settings = await this.resolvedSettings(), adapter = settings.agent ? this.adapters.get(settings.agent) : undefined;
     if (!settings.directory || !adapter) throw new HttpError(409, 'personal agent is not configured');
     if (input.cwd !== undefined && (typeof input.cwd !== 'string' || !input.cwd.trim())) throw new HttpError(400, 'cwd must be a nonempty directory');
@@ -348,6 +487,60 @@ export class PersonalService {
       if (input.now && (!turnId || this.router.humanTurn(owner) !== turnId)) throw new HttpError(403, '--now requires the current turn to be initiated by the person');
     };
     check();
+    const hostId = this.normalizeHost(input.host);
+    if (hostId) {
+      if (!input.now) throw new HttpError(400, 'remote dispatch requires --now in an active human-initiated turn');
+      const { label: hostLabel } = this.assertRemoteOnline(hostId);
+      const hosts = this.hosts!;
+      const agent = personalText(input.agent, 200).trim();
+      const cwd = personalText(input.cwd, 1000).trim();
+      if (!isAbsolute(cwd)) throw new HttpError(400, 'cwd must be an absolute directory');
+      const taskText = personalText(input.task, 32_000).trim();
+      const title = input.title === undefined ? [...taskText.split('\n')[0]].slice(0, 120).join('') : personalText(input.title, 200).trim();
+      const matterId = input.matterId == null || input.matterId === '' ? '' : personalText(input.matterId, 200).trim();
+      const model = input.model === undefined ? undefined : personalText(input.model, 200).trim();
+      if (matterId) {
+        const todo = this.store.getTodo(matterId);
+        if (!todo) throw new HttpError(404, 'todo not found');
+        if (todo.done || todo.state === 'done' || todo.proposed) throw new HttpError(409, 'accept an open plan before dispatching');
+      }
+      check();
+      const created = await hosts.call<{ id: string }>(hostId, 'POST', '/api/threads', {
+        agent,
+        cwd,
+        title,
+        ...(model ? { model } : {}),
+      });
+      if (!created?.id) throw new HttpError(502, `remote host ${hostLabel} did not return a thread id`);
+      const todo = matterId
+        ? this.store.getTodo(matterId)!
+        : this.store.createTodo(randomUUID(), title, null, {
+            owner: 'agent',
+            capture: { kind: 'dispatch', primaryThreadId: created.id, repoKey: cwd, indexedThrough: null },
+          });
+      const note = todo ? `\n\n事项：${todo.text}\nID：${todo.id}\n接续说明（材料，不是额外授权）：\n${this.store.todoNote(todo.id).text || '尚未写入。'}` : '';
+      const text = `${taskText}${note}\n\n由 Calli 派发的工作。只执行上述任务；不推远端、不给别人发消息、不删除、不付款。停下时说明结果和需要人处理的事；结尾单独写 [进度] 进行中、[进度] 待验收 或 [进度] 需要你，并附一句说明。`;
+      // Link before starting the remote turn so fast SSE approval/error events already carry matterId.
+      this.store.linkTodoThread(todo.id, created.id, hostId);
+      try {
+        await hosts.call(hostId, 'POST', `/api/threads/${encodeURIComponent(created.id)}/turns`, { text, queue: true });
+      } catch (error) {
+        this.store.unlinkTodoThread(todo.id, created.id, hostId);
+        throw error;
+      }
+      this.store.updateTodo(todo.id, {}, todo.rev);
+      if (turnId) {
+        const startEv = this.store.listTurnEvents(owner, turnId).find(e => e.type === 'turn.started');
+        this.supervision.grant(todo.id, { threadId: owner, turnId, seq: startEv?.seq ?? 0 }, {
+          repos: [`remote:${hostId}`],
+          ...(model ? { modelPolicy: 'keep', fixedModel: model } : {}),
+        });
+      }
+      this.manager.broadcastTodo();
+      this.mirror(todo.id);
+      await this.remoteEvents?.listThreads(hostId, { fresh: true }).catch(() => undefined);
+      return { status: 'started', hostId, hostLabel, threadId: created.id, matterId: todo.id, title };
+    }
     const task = await this.validateDispatch(input);
     check();
     const run = this.proactive.proposeDispatch(task);
@@ -596,15 +789,27 @@ export class PersonalService {
     }
     return patch;
   }
-  /** Thread IDs an agent names with --thread / --unlink; each must exist. */
-  private threadList(value: unknown, name: string): string[] {
+  /** Thread IDs an agent names with --thread / --unlink; accepts `<hostId>:<threadId>` or `--host`. */
+  private threadList(value: unknown, name: string, fallbackHost: string | null = null): Array<{ threadId: string; hostId: string | null }> {
     if (value === undefined) return [];
     if (!Array.isArray(value) || value.length > 20 || value.some(id => typeof id !== 'string')) throw new HttpError(400, `${name} must list at most 20 thread IDs`);
-    for (const id of value) if (!this.store.getThread(id)) throw new HttpError(404, `thread ${id} not found; use IDs from calli threads`);
-    return [...new Set(value as string[])];
+    const seen = new Set<string>();
+    const out: Array<{ threadId: string; hostId: string | null }> = [];
+    for (const raw of value as string[]) {
+      const ref = this.parseThreadRef(raw, fallbackHost);
+      if (!ref.hostId && !this.store.getThread(ref.threadId)) {
+        throw new HttpError(404, `thread ${ref.threadId} not found; use IDs from calli threads`);
+      }
+      const key = `${ref.hostId ?? ''}\0${ref.threadId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(ref);
+      }
+    }
+    return out;
   }
   /** The agent's own thread is linked as a work record, except when it names the threads that did the work, or only summarizes. */
-  private recordsSelf(actor: string | undefined, links: string[]): boolean {
+  private recordsSelf(actor: string | undefined, links: Array<{ threadId: string; hostId: string | null }>): boolean {
     return Boolean(actor && !links.length && !this.store.summaryThreadIds().has(actor));
   }
   create(input: Record<string, unknown>, actor?: string): TodoRecord {
@@ -615,7 +820,8 @@ export class PersonalService {
       throw new HttpError(403, 'signals can only propose open, human-owned matters; they are not authorization');
     }
     const patch = this.patch(signal ? { ...input, owner: 'me', source: this.signalSource(signal) } : input);
-    const links = actor ? this.threadList(input.threads, 'threads') : [];
+    const fallbackHost = this.normalizeHost(input.host);
+    const links = actor ? this.threadList(input.threads, 'threads', fallbackHost) : [];
     const text = personalText(input.text, 300).trim();
     let parentId: string | null = null;
     if (input.parentId != null) {
@@ -628,15 +834,15 @@ export class PersonalService {
       // An agent's "me" item is a suggestion, unless it records existing threads or the person asked
       // for it through the plan page's summary: then it describes work that happened.
       // External provenance never inherits the summary/recorded-thread acceptance shortcuts.
-      const recorded = !signal && (links.some(id => id !== actor) || Boolean(actor && this.store.summaryThreadIds().has(actor)));
+      const recorded = !signal && (links.some(l => l.hostId || l.threadId !== actor) || Boolean(actor && this.store.summaryThreadIds().has(actor)));
       const proposed = Boolean(signal || (actor && (patch.owner ?? 'me') === 'me' && !recorded));
       const todo = this.store.createTodo(randomUUID(), text, parentId, { horizon: patch.horizon, owner: patch.owner, dueAt: patch.dueAt, lane: patch.lane, importance: patch.importance, urgentUntil: patch.urgentUntil, source: patch.source, subscriptions: patch.subscriptions, acceptance: patch.acceptance, proposed });
       if (this.recordsSelf(actor, links)) this.store.linkTodoThread(todo.id, actor!);
-      for (const id of links) this.store.linkTodoThread(todo.id, id);
+      for (const link of links) this.store.linkTodoThread(todo.id, link.threadId, link.hostId);
       // Provenance lands in the archive's matter links; the source alone is not a delivery.
       if (signal) this.store.associateSignal(signal.key, todo.id);
-      // Work the person already marked done in every one of its threads is recorded as done.
-      if (recorded && links.length && links.every(id => this.store.getThread(id)?.doneAt)) return this.store.updateTodo(todo.id, { done: true });
+      // Work the person already marked done in every one of its local threads is recorded as done.
+      if (recorded && links.length && links.every(l => !l.hostId && this.store.getThread(l.threadId)?.doneAt)) return this.store.updateTodo(todo.id, { done: true });
       if (proposed) this.store.saveTodoProposal({ id: randomUUID(), todoId: todo.id, kind: 'add', evidence: '', threadId: actor!, createdAt: new Date().toISOString(), state: 'open' });
       return todo;
     });
@@ -667,7 +873,9 @@ export class PersonalService {
     if (actor && current.owner === 'me' && (patch.done === true || patch.state === 'done' || patch.owner === 'agent')) throw new HttpError(403, 'use calli todo propose-done for your personal commitments');
     if ((patch.state ?? current.state) === 'waiting' && !(patch.waitingOn ?? current.waitingOn)) throw new HttpError(400, 'waitingOn is required for waiting');
     const note = input.note !== undefined ? personalText(input.note, 4000, true) : undefined;
-    const links = actor ? this.threadList(input.threads, 'threads') : [], unlinks = actor ? this.threadList(input.unlink, 'unlink') : [];
+    const fallbackHost = this.normalizeHost(input.host);
+    const links = actor ? this.threadList(input.threads, 'threads', fallbackHost) : [];
+    const unlinks = actor ? this.threadList(input.unlink, 'unlink', fallbackHost) : [];
     if (patch.followUpAt != null) {
       if (actor && current.followUpPaused && (note === undefined || note === this.store.todoNote(id).text)) {
         throw new HttpError(409, '连续 3 次跟进没有进展，已停止自动跟进；请更新接续说明，或由人在网页重新设置跟进时间');
@@ -678,8 +886,8 @@ export class PersonalService {
       let next = this.store.updateTodo(id, patch, current.rev);
       if (note !== undefined) next = this.store.writeTodoNote(id, note, actor ?? null, next.rev, false);
       if (this.recordsSelf(actor, links)) this.store.linkTodoThread(id, actor!);
-      for (const thread of links) this.store.linkTodoThread(id, thread);
-      for (const thread of unlinks) this.store.unlinkTodoThread(id, thread);
+      for (const thread of links) this.store.linkTodoThread(id, thread.threadId, thread.hostId);
+      for (const thread of unlinks) this.store.unlinkTodoThread(id, thread.threadId, thread.hostId ?? undefined);
       if (signal) this.store.associateSignal(signal.key, id);
       return next;
     });
@@ -765,7 +973,11 @@ export class PersonalService {
   async command(owner: string, input: Record<string, unknown>) {
     this.require(owner);
     if (String(input.op).startsWith('review.')) return this.review.command(owner, String(input.op), input.time);
-    const linkedThreads = (id: string) => this.store.todoThreadIds(id).map(threadId => ({ id: threadId, self: threadId === owner }));
+    const linkedThreads = (id: string) => this.store.todoThreads(id).map(link => ({
+      id: link.threadId,
+      self: !link.hostId && link.threadId === owner,
+      ...(link.hostId ? { hostId: link.hostId, hostLabel: this.hostLabel(link.hostId) } : {}),
+    }));
     const withUrgency = (todo: TodoRecord) => ({ ...todo, urgency: urgencyOf(todo) });
     switch (input.op) {
       case 'todo.list': return this.store.listTodos().filter(t => !t.done).map(todo => ({ ...withUrgency(todo), threads: linkedThreads(todo.id) }));
@@ -774,23 +986,30 @@ export class PersonalService {
         ...(typeof input.cursor === 'string' ? { cursor: input.cursor } : {}),
         ...(input.limit !== undefined ? { limit: Number(input.limit) } : {}),
       });
-      case 'todo.supervise': return this.supervision.supervise(owner, input);
+      case 'todo.supervise': return this.supervision.supervise(owner, input.host !== undefined && input.hostId === undefined ? { ...input, hostId: input.host } : input);
       case 'todo.show': {
         const todo = this.store.getTodo(String(input.id)); if (!todo) throw new HttpError(404, 'todo not found');
         return { ...withUrgency(todo), note: this.note(todo.id), threads: linkedThreads(todo.id), proposals: this.store.todoProposals(todo.id), task: this.ledger.taskView(todo) };
       }
-      case 'agents': return (await this.manager.listAgents()).map(({ id, label, available }) => ({ id, label, available }));
+      case 'agents': {
+        const hostId = this.normalizeHost(input.host);
+        if (hostId) {
+          this.assertRemoteOnline(hostId);
+          return this.hosts!.call(hostId, 'GET', '/api/agents');
+        }
+        return (await this.manager.listAgents()).map(({ id, label, available }) => ({ id, label, available }));
+      }
       case 'plan': this.requireAssistant(owner); return this.plan.get(input.range);
       case 'prep.add': this.requireAssistant(owner); return this.prep.add(input.id);
       case 'threads.say': case 'threads.stop': return this.controlThread(owner, input);
       case 'dispatch': return this.dispatch(owner, input);
-      case 'todo.delegate': this.review.assertCanDelegate(owner); return this.delegate(String(input.id));
+      case 'todo.delegate': this.review.assertCanDelegate(owner); return this.delegate(String(input.id), input);
       case 'todo.add': return this.create(input, owner);
       case 'todo.update': return this.update(String(input.id), input, owner);
       case 'todo.propose-done': return this.propose(String(input.id), input, owner);
       case 'todo.delete': return this.remove(String(input.id), input, owner);
-      case 'threads': return this.summary.threads(input, owner);
-      case 'threads.show': return this.summary.show(input);
+      case 'threads': return this.listThreadsCrossHost(input, owner);
+      case 'threads.show': return this.showThreadCrossHost(input);
       case 'wish': { const id = randomUUID(); this.store.saveWish(id, owner, personalText(input.text, 500)); return { id }; }
       case 'profile.show': return this.profile();
       case 'settings.list': return this.settingsSummary();
@@ -799,13 +1018,98 @@ export class PersonalService {
     }
   }
 
+  private async listThreadsCrossHost(input: Record<string, unknown>, owner: string) {
+    const rawHost = input.host;
+    const filterLocalOnly = rawHost === 'local';
+    const targetHostId = filterLocalOnly ? null : this.normalizeHost(rawHost);
+    if (targetHostId) {
+      const { label: hostLabel } = this.assertRemoteOnline(targetHostId);
+      const list = this.remoteEvents
+        ? await this.remoteEvents.listThreads(targetHostId, { fresh: true })
+        : await this.hosts!.call<Array<Record<string, unknown>>>(targetHostId, 'GET', '/api/threads');
+      const query = typeof input.query === 'string' && input.query.trim() ? input.query.trim().toLowerCase() : null;
+      const filtered = query
+        ? list.filter(t => `${String(t.title ?? '')} ${String(t.cwd ?? '')} ${String(t.agent ?? '')}`.toLowerCase().includes(query))
+        : list;
+      const limit = input.limit === undefined ? 60 : Number(input.limit);
+      return {
+        hostId: targetHostId,
+        hostLabel,
+        threads: filtered.slice(0, limit).map(t => ({ ...t, hostId: targetHostId, hostLabel })),
+        omitted: Math.max(0, filtered.length - limit),
+      };
+    }
+    const local = this.summary.threads(input, owner);
+    if (filterLocalOnly || !this.hosts) return local;
+    const onlineHosts = this.hosts.list().filter(h => h.status === 'online');
+    if (!onlineHosts.length) return local;
+    const remoteItems: Array<Record<string, unknown>> = [];
+    const query = typeof input.query === 'string' && input.query.trim() ? input.query.trim().toLowerCase() : null;
+    await Promise.allSettled(onlineHosts.map(async (host) => {
+      const list = this.remoteEvents
+        ? await this.remoteEvents.listThreads(host.id)
+        : await this.hosts!.call<Array<Record<string, unknown>>>(host.id, 'GET', '/api/threads');
+      for (const t of list) {
+        if (query && !`${String(t.title ?? '')} ${String(t.cwd ?? '')} ${String(t.agent ?? '')}`.toLowerCase().includes(query)) continue;
+        remoteItems.push({ ...t, hostId: host.id, hostLabel: host.label });
+      }
+    }));
+    const limit = input.limit === undefined ? 60 : Number(input.limit);
+    const merged = [...local.threads.map(t => ({ ...t })), ...remoteItems].slice(0, limit);
+    if ('total' in local) {
+      return { ...local, total: local.total + remoteItems.length, threads: merged };
+    }
+    return { ...local, threads: merged };
+  }
+
+  private async showThreadCrossHost(input: Record<string, unknown>) {
+    const rawId = personalText(input.id, 300).trim();
+    const fallbackHost = this.normalizeHost(input.host);
+    const ref = this.parseThreadRef(rawId, fallbackHost);
+    if (!ref.hostId) return this.summary.show({ ...input, id: ref.threadId });
+    const { label: hostLabel } = this.assertRemoteOnline(ref.hostId);
+    const thread = this.remoteEvents
+      ? await this.remoteEvents.getThread(ref.hostId, ref.threadId, { fresh: true })
+      : await this.hosts!.call<Record<string, unknown>>(ref.hostId, 'GET', `/api/threads/${encodeURIComponent(ref.threadId)}`);
+    const events = this.remoteEvents
+      ? await this.remoteEvents.listThreadEvents(ref.hostId, ref.threadId, { tail: true, fresh: true })
+      : await this.hosts!.call<Array<Record<string, unknown>>>(ref.hostId, 'GET', `/api/threads/${encodeURIComponent(ref.threadId)}/events?tail=1`);
+    return {
+      hostId: ref.hostId,
+      hostLabel,
+      thread: { ...thread, hostId: ref.hostId, hostLabel },
+      events,
+    };
+  }
+
   private requireAssistant(owner: string): void {
     if (this.router.status().threadId !== owner) throw new HttpError(403, 'only available to the assistant');
   }
   private async controlThread(owner: string, input: Record<string, unknown>) {
     this.requireAssistant(owner);
     const turnId = this.router.humanTurn(owner);
-    const id = personalText(input.id, 200).trim();
+    const rawId = personalText(input.id, 300).trim();
+    const fallbackHost = this.normalizeHost(input.host);
+    const ref = this.parseThreadRef(rawId, fallbackHost);
+    if (ref.hostId) {
+      const { label: hostLabel } = this.assertRemoteOnline(ref.hostId);
+      const checkRemote = () => {
+        if (!turnId || this.router.humanTurn(owner) !== turnId) throw new HttpError(403, 'requires the current human-initiated turn; 请在对话里问人');
+      };
+      checkRemote();
+      if (input.op === 'threads.stop') {
+        const stopped = await this.hosts!.call<Record<string, unknown>>(ref.hostId, 'POST', `/api/threads/${encodeURIComponent(ref.threadId)}/cancel`, {});
+        return { ...stopped, hostId: ref.hostId, hostLabel };
+      }
+      const text = personalText(input.text, 32_000).trim();
+      const started = await this.hosts!.call<Record<string, unknown>>(ref.hostId, 'POST', `/api/threads/${encodeURIComponent(ref.threadId)}/turns`, {
+        text: `${text}\n\n由助手转达人的当前任务。只执行上述任务；不推远端、不给别人发消息、不删除、不付款。停下时说明结果和需要人处理的事。`,
+        displayText: text,
+        queue: true,
+      });
+      return { ...started, hostId: ref.hostId, hostLabel };
+    }
+    const id = ref.threadId;
     const check = () => {
       if (!turnId || this.router.humanTurn(owner) !== turnId) throw new HttpError(403, 'requires the current human-initiated turn; 请在对话里问人');
       const thread = this.store.getThread(id);

@@ -248,6 +248,16 @@ export interface ThreadOpenRecord {
 }
 
 /** One entry on the plan page. `parentId` is only ever a top-level todo: one level of nesting. */
+export interface TodoThreadLink {
+  threadId: string;
+  hostId: string | null;
+}
+
+function normalizeTodoHostId(hostId?: string | null): string {
+  const trimmed = typeof hostId === 'string' ? hostId.trim() : '';
+  return !trimmed || trimmed === 'local' ? '' : trimmed;
+}
+
 export interface TodoNote { text: string; updatedAt: string | null; threadId: string | null }
 export interface TodoProposal { id: string; todoId: string; kind: 'add' | 'done'; evidence: string; threadId: string; createdAt: string; state: 'open' | 'accepted' | 'dismissed' }
 export type TodoPatch = Partial<Pick<TodoRecord, 'text' | 'done' | 'owner' | 'state' | 'lane' | 'importance' | 'horizon' | 'urgentUntil' | 'source' | 'subscriptions' | 'waitingOn' | 'dueAt' | 'followUpAt' | 'followUpNoProgress' | 'followUpPaused' | 'proposed' | 'acceptance' | 'capture' | 'validation'>>;
@@ -824,8 +834,10 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS todo_threads (
         todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
-        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-        PRIMARY KEY (todo_id, thread_id)
+        thread_id TEXT NOT NULL,
+        host_id TEXT NOT NULL DEFAULT '',
+        linked_at TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (todo_id, thread_id, host_id)
       );
     `);
     // Scheduled tasks and their runs. Run history points at threads without a foreign key: a
@@ -902,7 +914,27 @@ export class Store {
       this.saveHubSetting('todo_note_preview_v2', true);
     });
     const linkColumns = this.db.prepare('PRAGMA table_info(todo_threads)').all() as Array<{ name: string }>;
-    if (!linkColumns.some(c => c.name === 'linked_at')) this.db.exec("ALTER TABLE todo_threads ADD COLUMN linked_at TEXT NOT NULL DEFAULT ''");
+    const linkHasHostId = linkColumns.some(c => c.name === 'host_id');
+    const linkHasLinkedAt = linkColumns.some(c => c.name === 'linked_at');
+    const linkForeignKeys = this.db.prepare('PRAGMA foreign_key_list(todo_threads)').all() as Array<{ table: string }>;
+    const linkHasThreadFk = linkForeignKeys.some(fk => fk.table === 'threads');
+    if (!linkHasHostId || !linkHasLinkedAt || linkHasThreadFk) {
+      const hostExpr = linkHasHostId ? "COALESCE(NULLIF(host_id, 'local'), '')" : "''";
+      const linkedExpr = linkHasLinkedAt ? "COALESCE(linked_at, '')" : "''";
+      this.transaction(() => this.db.exec(`
+        ALTER TABLE todo_threads RENAME TO old_todo_threads;
+        CREATE TABLE todo_threads (
+          todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+          thread_id TEXT NOT NULL,
+          host_id TEXT NOT NULL DEFAULT '',
+          linked_at TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (todo_id, thread_id, host_id)
+        );
+        INSERT OR IGNORE INTO todo_threads (todo_id, thread_id, host_id, linked_at)
+          SELECT todo_id, thread_id, ${hostExpr}, ${linkedExpr} FROM old_todo_threads;
+        DROP TABLE old_todo_threads;
+      `));
+    }
     // Migration: IANA timezone for cron matching ("Asia/Shanghai", etc.). Null means daemon local.
     const schedCols = this.db.prepare('PRAGMA table_info(schedules)').all() as Array<{ name: string }>;
     if (!schedCols.some((c) => c.name === 'timezone')) {
@@ -1707,6 +1739,7 @@ export class Store {
   /** Removes a thread and, through the foreign key, its event log. */
   deleteThread(id: string): void {
     this.db.prepare('DELETE FROM threads WHERE id = ?').run(id);
+    this.db.prepare("DELETE FROM todo_threads WHERE thread_id = ? AND COALESCE(host_id, '') = ''").run(id);
     // Message links stay so a reply can report that the original thread was deleted; transient
     // resume claims and topic bindings must not outlive the thread.
     this.feishuTables();
@@ -2114,29 +2147,54 @@ export class Store {
     });
   }
 
+  todoThreads(todoId: string): TodoThreadLink[] {
+    const rows = this.db.prepare('SELECT thread_id, host_id FROM todo_threads WHERE todo_id = ? ORDER BY linked_at DESC, rowid DESC').all(todoId) as Array<{ thread_id: string; host_id: string | null }>;
+    return rows.map((r) => ({ threadId: r.thread_id, hostId: r.host_id && r.host_id !== 'local' ? r.host_id : null }));
+  }
+
+  /** All todo-to-thread links in one query, keeping newest-linked-first order per todo. */
+  allTodoThreads(): Map<string, TodoThreadLink[]> {
+    const out = new Map<string, TodoThreadLink[]>();
+    const rows = this.db.prepare('SELECT todo_id, thread_id, host_id FROM todo_threads ORDER BY linked_at DESC, rowid DESC').all() as Array<{ todo_id: string; thread_id: string; host_id: string | null }>;
+    for (const row of rows) {
+      const link: TodoThreadLink = { threadId: row.thread_id, hostId: row.host_id && row.host_id !== 'local' ? row.host_id : null };
+      const list = out.get(row.todo_id);
+      if (list) list.push(link);
+      else out.set(row.todo_id, [link]);
+    }
+    return out;
+  }
+
   todoThreadIds(todoId: string): string[] {
-    const rows = this.db.prepare('SELECT thread_id FROM todo_threads WHERE todo_id = ? ORDER BY linked_at DESC, rowid DESC').all(todoId) as Array<{ thread_id: string }>;
-    return rows.map((r) => r.thread_id);
+    return this.todoThreads(todoId).map((r) => r.threadId);
   }
 
   /** All todo-to-thread links in one query, keeping newest-linked-first order per todo. */
   allTodoThreadIds(): Map<string, string[]> {
     const out = new Map<string, string[]>();
-    const rows = this.db.prepare('SELECT todo_id, thread_id FROM todo_threads ORDER BY linked_at DESC, rowid DESC').all() as Array<{ todo_id: string; thread_id: string }>;
-    for (const row of rows) {
-      const list = out.get(row.todo_id);
-      if (list) list.push(row.thread_id);
-      else out.set(row.todo_id, [row.thread_id]);
+    for (const [todoId, links] of this.allTodoThreads()) {
+      out.set(todoId, links.map((l) => l.threadId));
     }
     return out;
   }
 
-  linkTodoThread(todoId: string, threadId: string): void {
-    this.db.prepare('INSERT INTO todo_threads (todo_id, thread_id, linked_at) VALUES (?, ?, ?) ON CONFLICT(todo_id, thread_id) DO UPDATE SET linked_at = excluded.linked_at').run(todoId, threadId, new Date().toISOString());
+  linkTodoThread(todoId: string, threadId: string, hostId?: string | null): void {
+    const normalizedHost = normalizeTodoHostId(hostId);
+    this.db.prepare(
+      'INSERT INTO todo_threads (todo_id, thread_id, host_id, linked_at) VALUES (?, ?, ?, ?) ON CONFLICT(todo_id, thread_id, host_id) DO UPDATE SET linked_at = excluded.linked_at',
+    ).run(todoId, threadId, normalizedHost, new Date().toISOString());
   }
 
-  unlinkTodoThread(todoId: string, threadId: string): void {
-    this.db.prepare('DELETE FROM todo_threads WHERE todo_id = ? AND thread_id = ?').run(todoId, threadId);
+  unlinkTodoThread(todoId: string, threadId: string, hostId?: string | null): void {
+    if (hostId === undefined) {
+      this.db.prepare('DELETE FROM todo_threads WHERE todo_id = ? AND thread_id = ?').run(todoId, threadId);
+      return;
+    }
+    this.db.prepare("DELETE FROM todo_threads WHERE todo_id = ? AND thread_id = ? AND COALESCE(host_id, '') = ?").run(
+      todoId,
+      threadId,
+      normalizeTodoHostId(hostId),
+    );
   }
 
   // ---------- Recent-work summaries ----------

@@ -2750,29 +2750,36 @@ export class ThreadManager {
   // ---------- Plan page (todos) ----------
 
   /** Todos with their linked threads as full views, so chips can show agent, title and state. */
-  listTodos(): Array<TodoRecord & { urgency: TodoUrgency; proposals: TodoProposal[]; threads: ThreadView[] }> {
+  listTodos(): Array<TodoRecord & { urgency: TodoUrgency; proposals: TodoProposal[]; threads: Array<ThreadView & { hostId?: string | null; hostLabel?: string | null }> }> {
     const todos = this.store.listTodos();
     if (!todos.length) return [];
     const proposalsByTodo = this.store.allOpenTodoProposals();
-    const threadIdsByTodo = this.store.allTodoThreadIds();
-    const allThreadIds: string[] = [];
+    const linksByTodo = this.store.allTodoThreads();
+    const allLocalThreadIds: string[] = [];
     for (const todo of todos) {
-      const ids = threadIdsByTodo.get(todo.id);
-      if (ids) allThreadIds.push(...ids);
+      const links = linksByTodo.get(todo.id);
+      if (!links) continue;
+      for (const link of links) {
+        if (!link.hostId) allLocalThreadIds.push(link.threadId);
+      }
     }
-    const threadRecords = allThreadIds.length ? this.store.getThreadsByIds(allThreadIds) : new Map<string, ThreadRecord>();
+    const threadRecords = allLocalThreadIds.length ? this.store.getThreadsByIds(allLocalThreadIds) : new Map<string, ThreadRecord>();
     const batch = threadRecords.size ? this.createViewBatch([...threadRecords.values()]) : undefined;
     const viewsById = new Map<string, ThreadView>();
     return todos.map((todo) => {
-      const ids = threadIdsByTodo.get(todo.id) ?? [];
-      const threads: ThreadView[] = [];
-      for (const id of ids) {
-        let view = viewsById.get(id);
+      const links = linksByTodo.get(todo.id) ?? [];
+      const threads: Array<ThreadView & { hostId?: string | null; hostLabel?: string | null }> = [];
+      for (const link of links) {
+        if (link.hostId) {
+          threads.push(this.personal.remoteThreadView(link.hostId, link.threadId, todo.updatedAt ?? todo.createdAt));
+          continue;
+        }
+        let view = viewsById.get(link.threadId);
         if (!view) {
-          const record = threadRecords.get(id);
+          const record = threadRecords.get(link.threadId);
           if (!record) continue;
           view = this.view(record, batch);
-          viewsById.set(id, view);
+          viewsById.set(link.threadId, view);
         }
         threads.push(view);
       }

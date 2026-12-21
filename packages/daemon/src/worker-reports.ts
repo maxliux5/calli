@@ -3,6 +3,7 @@ import { turnOutcome, type TurnEnd } from './lifecycle.js';
 import { turnAnswer } from './coordination.js';
 import { parseProgress } from './progress-report.js';
 import { routerReply } from './personal-router.js';
+import type { RemoteEventBridge, RemoteHostEvent } from './remote-events.js';
 import type { TodoRecord } from './store.js';
 import type { ThreadManager } from './threads.js';
 import { needsPerson, type TodoStage } from './todo-priority.js';
@@ -28,11 +29,23 @@ export class WorkerReports {
   private readonly reportedRequests = new Set<string>();
   private readonly reportedTurns = new Set<string>();
   private unsubscribe?: () => void;
+  private unsubscribeRemote?: () => void;
+  private remoteEvents?: RemoteEventBridge;
 
   constructor(private readonly manager: ThreadManager, private readonly now: () => number = Date.now) {}
 
   start(): void { this.unsubscribe = this.manager.subscribe(event => this.onEvent(event)); }
-  stop(): void { this.unsubscribe?.(); }
+  attachRemote(bridge: RemoteEventBridge): void {
+    this.unsubscribeRemote?.();
+    this.remoteEvents = bridge;
+    this.unsubscribeRemote = bridge.subscribe(item => this.onRemoteEvent(item));
+  }
+  stop(): void {
+    this.unsubscribe?.();
+    this.unsubscribeRemote?.();
+    this.unsubscribe = undefined;
+    this.unsubscribeRemote = undefined;
+  }
 
   private get store() { return this.manager.personal.store; }
 
@@ -67,10 +80,138 @@ export class WorkerReports {
     return Boolean((await personal.resolvedSettings()).agent);
   }
 
-  private matters(threadId: string): TodoRecord[] {
-    if (!this.store.getThread(threadId) || !isWorkThread(this.manager, threadId)) return [];
-    if (this.manager.topicSupervision.isMutedChild(threadId)) return [];
-    return this.store.listTodos().filter(todo => this.store.todoThreadIds(todo.id).includes(threadId));
+  private matters(threadId: string, hostId: string | null = null): TodoRecord[] {
+    if (!hostId) {
+      if (!this.store.getThread(threadId) || !isWorkThread(this.manager, threadId)) return [];
+      if (this.manager.topicSupervision.isMutedChild(threadId)) return [];
+    }
+    return this.store.listTodos().filter(todo =>
+      this.store.todoThreads(todo.id).some(link => link.hostId === hostId && link.threadId === threadId),
+    );
+  }
+
+  /** Receives SSE events from connected remote nodes and forwards actionable ones to the hub Router. */
+  private onRemoteEvent(item: RemoteHostEvent): void {
+    try {
+      const { hostId, hostLabel, event } = item;
+      if (!event.threadId) return;
+      if (event.type === 'approval.request' || event.type === 'input.request') {
+        if (event.data.autoResolved === true) return;
+        void this.onRemotePendingRequest(hostId, hostLabel, event).catch(error =>
+          console.error(`could not report remote pending request: ${error instanceof Error ? error.message : error}`));
+        return;
+      }
+      if (event.type === 'turn.error' || event.type === 'turn.done') {
+        if (event.data.imported || event.data.fromTerminal || event.data.control) return;
+        if (event.type === 'turn.done' && event.data.stopReason === 'cancelled') return;
+        void this.onRemoteTurnEnd(hostId, hostLabel, event).catch(error =>
+          console.error(`could not report remote worker turn: ${error instanceof Error ? error.message : error}`));
+      }
+    } catch (error) {
+      console.error(`could not read remote worker event: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+
+  private async onRemotePendingRequest(hostId: string, hostLabel: string, event: StoredEvent): Promise<void> {
+    const matters = this.matters(event.threadId, hostId);
+    const superagentOn = this.manager.personal.supervision.settings().enabled;
+    if (!matters.length && !superagentOn) return;
+    if (!await this.hasAssistant()) return;
+    const requestId = String(event.data.approvalId ?? event.data.inputId ?? '');
+    if (!requestId) return;
+    const dedupeKey = `remote:${hostId}:${requestId}`;
+    if (!this.rememberKey(this.reportedRequests, dedupeKey)) return;
+
+    const cachedPending = this.remoteEvents?.pendingRequests(hostId, event.threadId).find(r => r.requestId === requestId);
+    const kind = cachedPending?.kind ?? (event.type === 'approval.request' ? 'approval' : event.data.kind === 'plan' ? 'plan' : 'question');
+    const titleText = clip(cachedPending?.title ?? String(event.data.title ?? (kind === 'approval' ? '等待批准' : kind === 'plan' ? '计划待确认' : '等你回答')));
+    const options = cachedPending?.options ?? [];
+    const matter = matters.find(t => !t.done && t.state !== 'done') ?? null;
+    const threadTitle = this.remoteEvents?.cachedThread(hostId, event.threadId)?.thread.title ?? `${hostLabel} · ${event.threadId.slice(0, 8)}`;
+    const label = kind === 'approval' ? '等待批准' : kind === 'plan' ? '计划待确认' : '等你回答';
+
+    try {
+      await this.manager.personal.router.receiveWorkerReport({
+        matterId: matter?.id ?? '',
+        threadId: event.threadId,
+        hostId,
+        hostLabel,
+        ...(event.turnId ? { sourceTurnId: event.turnId } : {}),
+        title: matter?.text ?? threadTitle,
+        stage: 'answer',
+        summary: clip(`${label}：${titleText}`),
+        question: titleText,
+        pendingRequest: { kind, requestId, title: titleText, options },
+      });
+    } catch (error) {
+      this.reportedRequests.delete(dedupeKey);
+      throw error;
+    }
+  }
+
+  private async onRemoteTurnEnd(hostId: string, hostLabel: string, event: StoredEvent): Promise<void> {
+    const matters = this.matters(event.threadId, hostId);
+    const superagentOn = this.manager.personal.supervision.settings().enabled;
+    if (!matters.length && !superagentOn) return;
+    const turnKey = `remote:${hostId}:${event.threadId}:${event.turnId ?? event.seq}`;
+    const matter = matters.find(t => !t.done && t.state !== 'done') ?? null;
+    const cached = this.remoteEvents?.cachedThread(hostId, event.threadId)?.thread;
+    const thread = cached ?? await this.remoteEvents?.getThread(hostId, event.threadId, { fresh: true }).catch(() => null);
+    const threadTitle = thread?.title ?? `${hostLabel} · ${event.threadId.slice(0, 8)}`;
+
+    let stage: 'answer' | 'review' | 'blocked' | null = null;
+    let summary = '';
+    let question: string | undefined;
+    if (event.type === 'turn.error') {
+      stage = 'blocked';
+      summary = clip(`失败：${String(event.data.message ?? '')}`);
+    } else {
+      const fresh = await this.remoteEvents?.getThread(hostId, event.threadId, { fresh: true }).catch(() => thread);
+      const report = fresh?.report && fresh.report.by !== 'user' ? fresh.report : null;
+      if (report?.stage === 'blocked') {
+        stage = 'answer';
+        summary = clip(report.note || '远端工作需要你的决策');
+        question = summary;
+      } else if (report?.stage === 'review') {
+        stage = 'review';
+        summary = clip(report.note || '远端工作待验收');
+      } else {
+        const events = event.turnId
+          ? await this.remoteEvents?.listThreadEvents(hostId, event.threadId, { tail: true, fresh: true }).catch(() => [])
+          : [];
+        const answer = event.turnId && events?.length ? turnAnswer(events, event.turnId).trim() : '';
+        const progress = answer ? parseProgress(answer) : null;
+        if (progress?.stage === 'blocked') {
+          stage = 'answer';
+          summary = clip(answer || progress.note);
+          question = clip(progress.note);
+        } else if (progress?.stage === 'review') {
+          stage = 'review';
+          summary = clip(answer || progress.note);
+        }
+      }
+    }
+    if (!stage) return;
+    if (!await this.hasAssistant()) return;
+    if (!this.rememberKey(this.reportedTurns, turnKey)) return;
+
+    try {
+      await this.manager.personal.router.receiveWorkerReport({
+        matterId: matter?.id ?? '',
+        threadId: event.threadId,
+        hostId,
+        hostLabel,
+        ...(event.turnId ? { sourceTurnId: event.turnId } : {}),
+        ...(superagentOn && event.turnId ? { resultRefs: [`turn:${event.threadId}:${event.turnId}`] } : {}),
+        title: matter?.text ?? threadTitle,
+        stage,
+        summary,
+        ...(question ? { question } : {}),
+      });
+    } catch (error) {
+      this.reportedTurns.delete(turnKey);
+      throw error;
+    }
   }
 
   /** Runs inside the event loop of a live turn, so it must never throw into it. */

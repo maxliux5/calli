@@ -48,6 +48,8 @@ export interface TaskPriority {
 
 export interface TaskThreadSummary {
   id: string;
+  hostId?: string | null;
+  hostLabel?: string | null;
   title: string;
   repoKey: string | null;
   cwd: string;
@@ -67,6 +69,8 @@ export interface TaskPendingRequest {
   kind: 'approval' | 'question' | 'plan';
   requestId: string;
   threadId: string;
+  hostId?: string | null;
+  hostLabel?: string | null;
   turnId: string;
   title: string;
   options: Array<{ id: string; label: string; kind?: string }>;
@@ -149,6 +153,8 @@ export interface ThreadSearchResult {
 export interface SuperagentTriageItem {
   id: string;
   threadId: string | null;
+  hostId?: string | null;
+  hostLabel?: string | null;
   title: string;
   summary: string;
   kind: 'approval' | 'needs_user' | 'review';
@@ -166,6 +172,8 @@ export interface SuperagentTriageView {
 /** One live approval, question or plan prompt anywhere in the user's active work. */
 export type PendingQueueItem = PendingRelatedRequest & {
   threadId: string;
+  hostId?: string | null;
+  hostLabel?: string | null;
   threadTitle: string;
   threadUpdatedAt: string;
 };
@@ -325,9 +333,12 @@ export class TaskLedger {
     }
   }
 
-  /** Returns todos currently linked to `threadId`. */
-  linkedTodos(threadId: string): TodoRecord[] {
-    return this.store.listTodos().filter(todo => this.store.todoThreadIds(todo.id).includes(threadId));
+  /** Returns todos currently linked to `threadId` (optionally scoped to a remote `hostId`). */
+  linkedTodos(threadId: string, hostId?: string | null): TodoRecord[] {
+    const normalizedHost = hostId && hostId !== 'local' ? hostId : null;
+    return this.store.listTodos().filter(todo =>
+      this.store.todoThreads(todo.id).some(link => link.threadId === threadId && link.hostId === normalizedHost),
+    );
   }
 
   private onEvent(event: StoredEvent): void {
@@ -550,26 +561,63 @@ export class TaskLedger {
   taskView(todo: TodoRecord, now = new Date(), allTodos?: readonly TodoRecord[]): TaskView {
     const todos = allTodos ?? this.store.listTodos();
     const isParentGoal = todos.some(other => other.parentId === todo.id && !other.done && other.state !== 'done');
-    const linkedIds = this.store.todoThreadIds(todo.id);
+    const links = this.store.todoThreads(todo.id);
     const deletedThreadIds: string[] = [];
-    const views: ThreadView[] = [];
-    for (const id of linkedIds) {
-      if (!this.store.getThread(id)) deletedThreadIds.push(id);
-      else views.push(this.manager.threadView(id));
+    const views: Array<ThreadView & { hostId?: string | null; hostLabel?: string | null }> = [];
+    for (const link of links) {
+      if (link.hostId) {
+        views.push(this.personal.remoteThreadView(link.hostId, link.threadId, todo.updatedAt ?? todo.createdAt));
+        continue;
+      }
+      if (!this.store.getThread(link.threadId)) deletedThreadIds.push(link.threadId);
+      else views.push(this.manager.threadView(link.threadId));
     }
 
-    // Identify continuation-superseded segments within this matter's linked threads.
-    const linkedSet = new Set(views.map(v => v.id));
+    // Identify continuation-superseded segments within this matter's linked local threads.
+    const linkedLocalSet = new Set(views.filter(v => !v.hostId).map(v => v.id));
     const superseded = new Set<string>();
     for (const v of views) {
+      if (v.hostId) continue;
       const parentId = v.forkKind === 'handoff' && v.forkedFrom ? v.forkedFrom : v.handover && !v.handover.detached ? v.handover.sourceId : null;
-      if (parentId && linkedSet.has(parentId)) {
+      if (parentId && linkedLocalSet.has(parentId)) {
         superseded.add(parentId);
       }
     }
 
     const pendingRequests: TaskPendingRequest[] = [];
     const threads: TaskThreadSummary[] = views.map(v => {
+      if (v.hostId) {
+        for (const req of this.personal.remoteEvents?.pendingRequests(v.hostId, v.id) ?? []) {
+          pendingRequests.push({
+            kind: req.kind,
+            requestId: req.requestId,
+            threadId: v.id,
+            hostId: v.hostId,
+            hostLabel: v.hostLabel ?? v.hostId,
+            turnId: req.turnId,
+            title: req.title,
+            options: req.options,
+          });
+        }
+        return {
+          id: v.id,
+          hostId: v.hostId,
+          hostLabel: v.hostLabel ?? v.hostId,
+          title: v.title,
+          repoKey: v.cwd ? repoKeyForCwd(v.worktree?.of ?? v.cwd) : null,
+          cwd: v.cwd,
+          agent: v.agent,
+          status: v.status,
+          waiting: v.waiting,
+          waitingReason: v.waitingReason,
+          archived: Boolean(v.archivedAt),
+          done: Boolean(v.doneAt),
+          lastTurnId: null,
+          superseded: false,
+          progress: v.report ? { stage: v.report.stage, note: v.report.note } : null,
+          updatedAt: v.updatedAt,
+        };
+      }
       const isSuperseded = superseded.has(v.id);
       const lifecycle = this.store.recentLifecycle(v.id, 1);
       const lastTurnId = lifecycle[0]?.turnId ?? null;
@@ -613,8 +661,8 @@ export class TaskLedger {
       };
     });
 
-    const activeThreads = threads.filter(t => !t.archived && !t.superseded && !this.isInternalThread(t.id));
-    const activeViews = views.filter(v => !v.archivedAt && !superseded.has(v.id) && !this.isInternalThread(v.id));
+    const activeThreads = threads.filter(t => !t.archived && !t.superseded && (t.hostId || !this.isInternalThread(t.id)));
+    const activeViews = views.filter(v => !v.archivedAt && (v.hostId || (!superseded.has(v.id) && !this.isInternalThread(v.id))));
     const primaryThreadId = activeThreads.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]?.id
       ?? (todo.capture?.primaryThreadId && this.store.getThread(todo.capture.primaryThreadId) ? todo.capture.primaryThreadId : null);
 
@@ -885,6 +933,43 @@ export class TaskLedger {
         });
       }
     }
+    const remoteEvents = this.personal.remoteEvents;
+    if (remoteEvents) {
+      for (const req of remoteEvents.pendingRequests()) {
+        const threadTitle = remoteEvents.cachedThread(req.hostId, req.threadId)?.thread.title ?? `${req.hostLabel} · ${req.threadId.slice(0, 8)}`;
+        if (req.kind === 'approval') {
+          items.push({
+            kind: 'approval',
+            requestId: req.requestId,
+            title: req.title,
+            command: null,
+            risk: 'safe',
+            options: req.options.map(o => ({ optionId: o.id, name: o.label, kind: o.kind ?? 'allow_once' })),
+            threadId: req.threadId,
+            hostId: req.hostId,
+            hostLabel: req.hostLabel,
+            threadTitle,
+            threadUpdatedAt: req.ts,
+          });
+        } else {
+          items.push({
+            kind: req.kind,
+            requestId: req.requestId,
+            title: req.title,
+            questions: [{
+              id: 'answer',
+              question: req.title,
+              options: req.options.map(o => ({ value: o.id, label: o.label })),
+            }],
+            threadId: req.threadId,
+            hostId: req.hostId,
+            hostLabel: req.hostLabel,
+            threadTitle,
+            threadUpdatedAt: req.ts,
+          });
+        }
+      }
+    }
     const rank = (item: PendingQueueItem): number => {
       if (item.kind === 'approval') return item.risk === 'redline' ? 0 : 1;
       if (item.kind === 'question') return item.requestId.startsWith('dispatch-') ? 3 : 2;
@@ -923,12 +1008,16 @@ export class TaskLedger {
     for (const view of views) {
       // Explicit `dispatch` proposals already render their own Start/Decline card in AssistantPanel.
       if (this.personal.proactive.runs(view.id).some(r => r.status === 'asking' && r.kind === 'dispatch')) continue;
-      const rawThreadId = view.pendingRequests[0]?.threadId ?? view.primaryThreadId;
-      const targetThreadId = rawThreadId ? this.activeSegmentId(rawThreadId) : null;
-      if (targetThreadId && this.isInternalThread(targetThreadId)) continue;
+      const primaryPending = view.pendingRequests[0];
+      const primaryThread = view.threads.find(t => t.id === (primaryPending?.threadId ?? view.primaryThreadId)) ?? view.threads[0] ?? null;
+      const targetHostId = primaryPending?.hostId ?? primaryThread?.hostId ?? null;
+      const targetHostLabel = primaryPending?.hostLabel ?? primaryThread?.hostLabel ?? null;
+      const rawThreadId = primaryPending?.threadId ?? view.primaryThreadId;
+      const targetThreadId = rawThreadId ? (targetHostId ? rawThreadId : this.activeSegmentId(rawThreadId)) : null;
+      if (targetThreadId && !targetHostId && this.isInternalThread(targetThreadId)) continue;
 
       // If the tip of the handover chain moved past this older blocked segment, or is already done/archived/running unblocked, skip.
-      const tip = targetThreadId ? this.manager.threadView(targetThreadId) : null;
+      const tip = targetThreadId && !targetHostId ? this.manager.threadView(targetThreadId) : null;
       if (tip) {
         if (tip.archivedAt || tip.doneAt) continue;
         if (tip.status === 'running' && view.pendingRequests.length === 0 && !tip.waiting) continue;
@@ -947,12 +1036,12 @@ export class TaskLedger {
         if (!hasAttempted) continue;
       }
 
-      const rawTitle = (tip?.title && tip.title !== 'New thread' ? tip.title : view.title)
+      const rawTitle = (tip?.title && tip.title !== 'New thread' ? tip.title : (primaryThread?.title && primaryThread.title !== 'New thread' ? primaryThread.title : view.title))
         .replace(/(?:（接手）)+$/gu, '')
         .trim();
       if (!rawTitle || /^(?:🏓|.*PingPong|.*Pong reply test|(?:\d{2}-\d{2}\s+)?LESSONS 每晚复盘)/iu.test(rawTitle)) continue;
 
-      const rawSummary = (view.pendingRequests[0]?.title ?? tip?.report?.note ?? view.reason)
+      const rawSummary = (primaryPending?.title ?? tip?.report?.note ?? primaryThread?.progress?.note ?? view.reason)
         .replace(/^\[进度\]\s*(?:需要你|待验收|进行中|等外部)\s*[：:]\s*/u, '')
         .replace(/\s+/g, ' ')
         .trim();
@@ -973,9 +1062,10 @@ export class TaskLedger {
         || view.capture?.kind === 'dispatch';
       if (!explicitCommitment && now.getTime() - Date.parse(updatedAt) > TRIAGE_FRESH_DIRECT_MS) continue;
 
-      if (targetThreadId) {
-        if (seenThreads.has(targetThreadId)) continue;
-        seenThreads.add(targetThreadId);
+      const dedupeKey = targetThreadId ? (targetHostId ? `${targetHostId}:${targetThreadId}` : targetThreadId) : null;
+      if (dedupeKey) {
+        if (seenThreads.has(dedupeKey)) continue;
+        seenThreads.add(dedupeKey);
       }
 
       const kind: SuperagentTriageItem['kind'] = view.pendingRequests.length > 0
@@ -987,6 +1077,7 @@ export class TaskLedger {
       candidates.push({
         id: view.id,
         threadId: targetThreadId,
+        ...(targetHostId ? { hostId: targetHostId, hostLabel: targetHostLabel ?? targetHostId } : {}),
         title: [...rawTitle].slice(0, 48).join(''),
         summary: [...rawSummary].slice(0, 110).join(''),
         kind,
