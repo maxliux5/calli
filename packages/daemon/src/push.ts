@@ -4,6 +4,8 @@ import { createHash, randomInt, randomUUID } from 'node:crypto';
 import type { PermissionOption, UserInputRequest } from './adapters/types.js';
 import { turnAnswer } from './coordination.js';
 import type { StoredEvent } from './events.js';
+import type { HostRegistry } from './hosts.js';
+import type { RemoteEventBridge, RemoteHostEvent, RemoteThreadSummary } from './remote-events.js';
 import { HttpError } from './errors.js';
 import { attentionOf, turnOrigin, turnOutcome } from './lifecycle.js';
 import type { FeishuLinkInfo, LarkCardDecision, Store } from './store.js';
@@ -178,6 +180,12 @@ interface OpenCardRecord {
   chatId: string;
   /** False for a group topic: its cards must never carry an owner ticket. */
   ownerP2p?: boolean;
+  /** Remote machine id when the card originates from a connected follower node. */
+  hostId?: string | null;
+  /** Human-readable machine label cached for in-place grey updates. */
+  hostLabel?: string;
+  /** Agent name cached for remote card subtitles. */
+  agent?: string;
   threadTitle: string;
   askedSummary: string;
   nudgeTool?: string;
@@ -188,12 +196,16 @@ interface OpenCardRecord {
   nudgeTriedAt?: number;
 }
 
+interface PushDigestEntry extends DigestEntry {
+  hostId?: string | null;
+}
+
 interface DigestWindowState {
   openedAt: number;
   cardPostedAt: number;
   total: number;
   messageId: string;
-  entries: DigestEntry[];
+  entries: PushDigestEntry[];
   dirty: boolean;
   flushTimer: NodeJS.Timeout | null;
 }
@@ -248,6 +260,8 @@ export interface PushServiceOptions {
   };
   /** Called when the native event consumer starts/stops so legacy consumers can yield or resume. */
   onConsumerChange?: () => void;
+  /** When true, this daemon is a follower node connected to a hub; local push & listeners stay silent. */
+  managedByHub?: boolean;
   /** Adds a short-lived owner session ticket to same-origin links in private owner chats only. */
   signOwnerUrl?: OwnerCardUrlSigner;
 }
@@ -296,6 +310,8 @@ interface FeishuTurnRoute extends ReplyTarget {
   routeId: string;
   appId: string;
   threadId: string;
+  hostId?: string | null;
+  hostLabel?: string;
   turnId: string | null;
   queueId: string | null;
   finishedAt: number | null;
@@ -310,12 +326,14 @@ export interface UnifiedFeishuStatus {
   conflictWarning: string | null;
   /** Address currently used in card links; the stored baseUrl itself may stay empty. */
   resolvedBaseUrl: string;
+  managedByHub?: boolean;
 }
 type QueueItem = {
   record: PushRecord;
   body: string;
   card?: BuiltCard;
   settings: PushSettings;
+  hostId?: string | null;
   briefText?: string;
   openCardMeta?: Omit<OpenCardRecord, 'messageId' | 'chatId'>;
   /** When set, this card carries a separate explicit-owner action for an identity reply. */
@@ -325,6 +343,28 @@ type QueueItem = {
   /** Source and extracted draft for a mention-initiated research card; consumed by explicit-reply UI. */
   research?: MentionDraftBriefMetadata;
 };
+
+class RemoteHostOfflineError extends Error {
+  constructor(readonly hostId: string, readonly hostLabel: string) {
+    super(`remote host ${hostLabel} is offline`);
+  }
+}
+
+const normalizeHostId = (hostId?: string | null): string | null =>
+  hostId && hostId !== 'local' ? hostId : null;
+const remoteScopeKey = (hostId: string, threadId: string): string => `${hostId}\0${threadId}`;
+const isRemoteOfflineError = (err: unknown): boolean => {
+  if (err instanceof RemoteHostOfflineError) return true;
+  if (err instanceof HttpError) {
+    const code = err.details?.code;
+    return code === 'host_offline' || code === 'unreachable'
+      || err.status === 502 || err.status === 504
+      || (err.status === 404 && err.message === 'machine not found');
+  }
+  return false;
+};
+const isRemoteNotFoundError = (err: unknown): boolean =>
+  err instanceof HttpError && err.status === 404 && err.message !== 'machine not found';
 
 function defaultSettings(): PushSettings {
   return {
@@ -395,6 +435,17 @@ export class PushService {
   private readonly resolvedIds = new Set<string>();
   private readonly nonOwnerNotified = new Map<string, number>();
   private readonly openCards = new Map<string, OpenCardRecord>();
+  /** Remote event bridge & registry attached on the hub daemon. */
+  private remoteEvents: RemoteEventBridge | null = null;
+  private remoteHosts: HostRegistry | null = null;
+  private offRemote: (() => void) | null = null;
+  private readonly remoteWaits = new Map<string, Set<string>>();
+  private readonly remoteTurnStarts = new Map<string, { turnId: string | null; at: number }>();
+  private readonly remoteDoneTimers = new Map<string, NodeJS.Timeout>();
+  private readonly remoteLastThreadPush = new Map<string, number>();
+  private readonly remoteNotices = new Map<string, number>();
+  private readonly remoteInputRequests = new Map<string, UserInputRequest>();
+  private readonly remoteStartedMeta = new Map<string, StoredEvent>();
   /** Inbound message id -> exact reply destination, retained until restart for duplicate events. */
   private readonly inboundRoutes = new Map<string, FeishuTurnRoute>();
   private readonly turnRoutes = new Map<string, FeishuTurnRoute>();
@@ -513,6 +564,38 @@ export class PushService {
     this.confirmedReplies.attachHosts(hosts);
   }
 
+  /** Connects this push service to remote follower nodes' event streams and relay RPCs. */
+  attachRemoteEvents(bridge: RemoteEventBridge, hosts: HostRegistry): void {
+    this.offRemote?.();
+    this.remoteEvents = bridge;
+    this.remoteHosts = hosts;
+    this.offRemote = bridge.subscribe((item) => this.onRemoteEvent(item));
+  }
+
+  private remoteHostLabel(hostId: string, fallback?: string): string {
+    const info = this.remoteHosts?.infoOf(hostId);
+    if (info?.label) return info.label;
+    return fallback || hostId;
+  }
+
+  private remoteAgentLabel(hostLabel: string, agent: string): string {
+    return `${hostLabel} · ${agent || 'Calli'}`;
+  }
+
+  private remoteOfflineToast(hostId: string, fallback?: string): CardCallbackResponse {
+    const label = this.remoteHostLabel(hostId, fallback);
+    return { toast: { type: 'warning', content: `目标机器 ${label} 当前离线，请稍后重试或到 Calli 查看` } };
+  }
+
+  private async fetchRemoteThread(hostId: string, threadId: string, fresh = false): Promise<RemoteThreadSummary | null> {
+    if (!this.remoteEvents) return null;
+    try {
+      return await this.remoteEvents.getThread(hostId, threadId, fresh ? { fresh: true } : undefined);
+    } catch {
+      return null;
+    }
+  }
+
   confirmedReplyView(): ConfirmedReplySettings & {
     hosts: Array<{ id: string; label: string; status: string }>;
     records: ReturnType<ConfirmedReplyService['list']>;
@@ -600,7 +683,7 @@ export class PushService {
 
   /** Starts the native long connection (if configured & enabled) and the unanswered-card nudge sweep. */
   start(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.options.managedByHub) return;
     this.reconcileNativeConnection();
     if (!this.nudgeTimer) {
       const interval = this.options.nudgeSweepMs ?? 60_000;
@@ -678,10 +761,11 @@ export class PushService {
       : null;
     return {
       unifiedMode: this.isNativeEventConsumer(),
-      activeEventConsumer: this.isNativeEventConsumer() ? 'push-native' : legacy.enabled ? 'feishu-chat' : 'none',
+      activeEventConsumer: this.options.managedByHub ? 'none' : this.isNativeEventConsumer() ? 'push-native' : legacy.enabled ? 'feishu-chat' : 'none',
       defaultThreadId: this.defaultThreadId(),
       conflictWarning: warning,
       resolvedBaseUrl: this.effectiveBaseUrl(s),
+      managedByHub: Boolean(this.options.managedByHub),
     };
   }
 
@@ -697,7 +781,7 @@ export class PushService {
   }
 
   private reconcileNativeConnection(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.options.managedByHub) return;
     const s = this.settings();
     const shouldConnect = s.transport === 'native' && this.hasNativeCredentials(s) && (s.enabled || Boolean(this.pairing));
     if (!shouldConnect) {
@@ -1239,7 +1323,7 @@ export class PushService {
         confirmedDraftId = undefined;
       }
     }
-    this.queue.push({ record, body: card.fallback, card, settings, confirmedDraftId, research: replyableResearch });
+    this.queue.push({ record, body: card.fallback, card, settings, hostId: normalizeHostId(hostId), confirmedDraftId, research: replyableResearch });
     void this.drain();
     return record;
   }
@@ -1254,9 +1338,15 @@ export class PushService {
     replyTarget?: ResearchReplySource | MentionDraftBriefMetadata,
   ): PushRecord | null {
     const record = this.sendDecisionBrief(key, title, body, threadId, hostId, replyTarget);
+    const remoteHost = normalizeHostId(hostId);
     if (record?.result === 'queued') {
-      this.lastThreadPush.set(threadId, this.now());
-      this.cancelDoneTimer(threadId);
+      if (remoteHost) {
+        this.remoteLastThreadPush.set(remoteScopeKey(remoteHost, threadId), this.now());
+        this.cancelRemoteDoneTimer(remoteHost, threadId);
+      } else {
+        this.lastThreadPush.set(threadId, this.now());
+        this.cancelDoneTimer(threadId);
+      }
     }
     return record;
   }
@@ -1400,6 +1490,7 @@ export class PushService {
     threadId: string,
     threadTitle: string,
     answer: string,
+    hostId?: string | null,
   ): { needsDecision: boolean; controls?: CardDecisionControls } {
     const progress = parseProgress(answer);
     const tail = answer.slice(-1200);
@@ -1413,6 +1504,7 @@ export class PushService {
       kindLabel: '需要你',
       askedSummary: answer,
       openThreadId: threadId,
+      hostId: normalizeHostId(hostId),
       instruction: settings.privacyMode
         ? '已确认，请继续推进。'
         : `已确认，请按你刚才的建议继续推进。${note ? `需要你处理的事项：${clipRunes(note, 200)}` : ''}`,
@@ -1541,7 +1633,7 @@ export class PushService {
   // --- Event Subscription ---
 
   private onEvent(ev: StoredEvent): void {
-    if (!ev.threadId || this.stopped) return;
+    if (!ev.threadId || this.stopped || this.options.managedByHub) return;
     const threadId = ev.threadId;
 
     if (ev.type === 'thread.updated') {
@@ -1791,7 +1883,7 @@ export class PushService {
 
   // --- 30-Minute Agent Done Digest Window (Persona agent_digest.go) ---
 
-  private async deliverAgentDoneNative(entry: DigestEntry, key: string, settings: PushSettings): Promise<void> {
+  private async deliverAgentDoneNative(entry: PushDigestEntry, key: string, settings: PushSettings): Promise<void> {
     if (this.stopped) return;
     const now = this.now();
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'done', threadId: entry.threadId, title: entry.threadTitle, result: 'queued', reason: null };
@@ -1808,7 +1900,7 @@ export class PushService {
       return;
     }
 
-    const decision = this.agentDoneDecision(settings, key, entry.threadId, entry.threadTitle, entry.answer);
+    const decision = this.agentDoneDecision(settings, key, entry.threadId, entry.threadTitle, entry.answer, entry.hostId);
     const doneCard = () => buildAgentDoneCard({
       threadTitle: entry.threadTitle,
       agent: entry.agent,
@@ -1830,7 +1922,7 @@ export class PushService {
       try {
         const sent = await this.sendCardWithFallback(client, settings.recipient, doneCard(), stableIdempotencyKey(`done:${key}`));
         if (sent.chatId) this.saveNativeMeta({ chatId: sent.chatId });
-        if (sent.messageId) this.store.larkLink(sent.messageId, sent.chatId || null, entry.threadId, { appId: settings.appId });
+        if (sent.messageId) this.store.larkLink(sent.messageId, sent.chatId || null, entry.threadId, { appId: settings.appId, hostId: entry.hostId ?? null });
         record.result = 'sent'; record.reason = null;
       } catch (err) {
         record.result = 'failed'; record.reason = this.errorReason(err);
@@ -1867,7 +1959,7 @@ export class PushService {
         d.cardPostedAt = now;
         d.dirty = false;
         if (sent.chatId) this.saveNativeMeta({ chatId: sent.chatId });
-        if (sent.messageId) this.store.larkLink(sent.messageId, sent.chatId || null, entry.threadId, { appId: settings.appId });
+        if (sent.messageId) this.store.larkLink(sent.messageId, sent.chatId || null, entry.threadId, { appId: settings.appId, hostId: entry.hostId ?? null });
         record.result = 'sent'; record.reason = null;
         this.armDigestFlush(windowOpened, sent.messageId);
       } catch (err) {
@@ -2074,6 +2166,7 @@ export class PushService {
   private async onInteractionResolved(requestId: string, ev: StoredEvent): Promise<void> {
     this.resolvedIds.add(requestId);
     if (this.resolvedIds.size > 200) this.resolvedIds.delete(this.resolvedIds.values().next().value!);
+    this.remoteInputRequests.delete(requestId);
     const inline = this.inlineResolved.delete(requestId);
     const card = this.openCards.get(requestId);
     if (!card) return;
@@ -2095,18 +2188,588 @@ export class PushService {
     else if (decision?.cancelled || answer?.cancelled || ev.data.reason === 'ended') outcome = '已结束';
 
     const resolvedBaseUrl = this.effectiveBaseUrl(s);
+    const hostId = normalizeHostId(card.hostId);
+    const subtitle = hostId
+      ? this.remoteAgentLabel(this.remoteHostLabel(hostId, card.hostLabel), card.agent ?? 'Calli')
+      : undefined;
     const grey = buildResolvedCard({
       threadTitle: card.threadTitle,
       kindLabel: card.kind === 'approval' ? '审批' : card.kind === 'plan' ? '计划' : '提问',
       askedSummary: s.privacyMode ? '' : card.askedSummary,
       outcome,
+      ...(subtitle ? { subtitle } : {}),
       openUrl: this.signedOwnerUrl(
-        threadWebUrl(resolvedBaseUrl, card.threadId), resolvedBaseUrl, card.ownerP2p === true,
+        threadWebUrl(resolvedBaseUrl, card.threadId, hostId), resolvedBaseUrl, card.ownerP2p === true,
       ),
     });
     try {
       await client.updateCard(card.messageId, grey.json, this.abort.signal);
     } catch { /* best effort */ }
+  }
+
+  // --- Remote Host Event Consumption ---
+
+  private onRemoteEvent(item: RemoteHostEvent): void {
+    if (this.stopped || this.options.managedByHub) return;
+    const hostId = normalizeHostId(item.hostId);
+    const ev = item.event;
+    if (!hostId || !ev.threadId) return;
+    const threadId = ev.threadId;
+    const hostLabel = item.hostLabel || this.remoteHostLabel(hostId);
+    const scope = remoteScopeKey(hostId, threadId);
+
+    if (ev.type === 'thread.updated') return;
+    if (ev.type === 'approval.request' && ev.data.autoResolved === true) return;
+
+    if (ev.type === 'turn.started') {
+      this.remoteWaits.delete(scope);
+      this.cancelRemoteDoneTimer(hostId, threadId);
+      const originRef = String(ev.data.originRef ?? '');
+      const inbound = originRef ? this.inboundRoutes.get(originRef) : undefined;
+      if (inbound && normalizeHostId(inbound.hostId) === hostId) {
+        inbound.turnId = ev.turnId;
+        inbound.queueId = null;
+        if (ev.turnId) this.turnRoutes.set(ev.turnId, inbound);
+      }
+      this.remoteTurnStarts.set(scope, { turnId: ev.turnId, at: this.now() });
+      if (ev.turnId) {
+        this.remoteStartedMeta.set(remoteScopeKey(hostId, ev.turnId), ev);
+        if (this.remoteStartedMeta.size > 500) {
+          const oldest = this.remoteStartedMeta.keys().next().value;
+          if (oldest) this.remoteStartedMeta.delete(oldest);
+        }
+      }
+      return;
+    }
+
+    if (ev.type === 'approval.resolved' || ev.type === 'input.resolved') {
+      const resolvedId = String(ev.data.approvalId ?? ev.data.inputId ?? '');
+      this.remoteWaits.get(scope)?.delete(resolvedId);
+      const answeredBy = ev.data.answeredBy as { kind?: string } | undefined;
+      const gateWithoutCard = ev.type === 'approval.resolved'
+        && answeredBy?.kind === 'readonly_gate' && !this.openCards.has(resolvedId);
+      if (resolvedId && !gateWithoutCard) void this.onInteractionResolved(resolvedId, ev);
+      return;
+    }
+
+    const end = turnOutcome(ev);
+    if (end) this.remoteWaits.delete(scope);
+    if (!end && !['approval.request', 'input.request', 'agent.notice'].includes(ev.type)) return;
+    if (ev.type === 'input.request' && ev.data.auto) return;
+
+    const started = ev.turnId ? this.remoteStartedMeta.get(remoteScopeKey(hostId, ev.turnId)) : undefined;
+    if (started?.data.background || ev.data.background) return;
+    const proactive = started?.data.proactive === true || ev.data.proactive === true;
+    const origin = turnOrigin(started ?? { data: ev.data });
+    if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
+
+    const unifiedRoute = ev.turnId ? this.turnRoutes.get(ev.turnId) : undefined;
+    if (end && unifiedRoute && normalizeHostId(unifiedRoute.hostId) === hostId) {
+      unifiedRoute.finishedAt = this.now();
+      this.pruneRouteState();
+      void this.deliverRemoteUnifiedTurnEnd(hostId, hostLabel, ev, end, unifiedRoute);
+      return;
+    }
+
+    const settings = this.settings();
+    if (!settings.enabled && !unifiedRoute) return;
+
+    if (ev.type === 'approval.request' || ev.type === 'input.request') {
+      const requestId = String(ev.data.approvalId ?? ev.data.inputId ?? '');
+      const pending = this.remoteWaits.get(scope) ?? new Set<string>();
+      const already = pending.size > 0;
+      pending.add(requestId);
+      this.remoteWaits.set(scope, pending);
+      if (!settings.waiting && !unifiedRoute) return;
+      if (already && !unifiedRoute) return;
+      const attention = attentionOf({
+        waiting: true,
+        waitingReason: ev.type === 'approval.request' ? 'approval' : ev.data.kind === 'plan' ? 'plan' : 'question',
+        unread: false,
+        status: 'running',
+      });
+      const kind = attention!.kind as 'approval' | 'question' | 'plan';
+      if (ev.type === 'input.request' && requestId) {
+        this.remoteInputRequests.set(requestId, {
+          id: typeof ev.data.id === 'string' ? ev.data.id : undefined,
+          title: String(ev.data.title ?? ''),
+          kind: kind === 'plan' ? 'plan' : 'question',
+          plan: typeof ev.data.plan === 'string' ? ev.data.plan : undefined,
+          questions: Array.isArray(ev.data.questions) ? (ev.data.questions as UserInputRequest['questions']) : [],
+          dispatch: ev.data.dispatch as UserInputRequest['dispatch'],
+        });
+      }
+      if (unifiedRoute) {
+        if (!requestId || !unifiedRoute.sentRequests.has(requestId)) {
+          if (requestId) unifiedRoute.sentRequests.add(requestId);
+          void this.enqueueRemoteInteraction(hostId, hostLabel, kind, threadId, ev, requestId, unifiedRoute);
+        }
+      } else {
+        void this.enqueueRemoteInteraction(hostId, hostLabel, kind, threadId, ev, requestId);
+      }
+      return;
+    }
+
+    if (end?.outcome === 'error' && settings.failure && origin.initiator !== 'coordination') {
+      void this.enqueueRemote('failure', hostId, hostLabel, threadId, `${hostId}:${threadId}:${ev.seq}`, undefined, end.message ?? '');
+      return;
+    }
+
+    if (!proactive && end?.outcome === 'ok' && started?.data.review !== true && ev.data.quiet !== true && settings.scheduled && origin.initiator === 'schedule') {
+      void this.enqueueRemote('scheduled', hostId, hostLabel, threadId, `${hostId}:${threadId}:${ev.seq}`);
+      return;
+    }
+
+    if (ev.type === 'agent.notice' && settings.notice && !proactive) {
+      const kind: PushKind = ev.data.confirmation ? 'confirmation' : 'notice';
+      void this.enqueueRemote(kind, hostId, hostLabel, threadId, `${hostId}:${threadId}:${ev.seq}`, String(ev.data.text ?? ''));
+      return;
+    }
+
+    if (
+      end?.outcome === 'ok'
+      && settings.done !== 'off'
+      && !proactive
+      && ev.data.quiet !== true
+      && started?.data.review !== true
+      && origin.initiator !== 'schedule'
+      && origin.initiator !== 'coordination'
+    ) {
+      this.scheduleRemoteDoneCheck(hostId, hostLabel, threadId, ev, started);
+    }
+  }
+
+  private async enqueueRemoteInteraction(
+    hostId: string,
+    hostLabel: string,
+    kind: 'approval' | 'question' | 'plan',
+    threadId: string,
+    ev: StoredEvent,
+    requestId: string,
+    route?: FeishuTurnRoute,
+  ): Promise<void> {
+    if (this.stopped) return;
+    const thread = await this.fetchRemoteThread(hostId, threadId);
+    if (this.stopped) return;
+    if (requestId && this.resolvedIds.has(requestId)) return;
+    const snoozed = thread?.snoozedUntil;
+    if (snoozed && Date.parse(snoozed) > this.now() && !route) return;
+
+    const settings = this.settings();
+    if (!settings.enabled && !route) return;
+    if (!settings.waiting && !route) return;
+    const now = this.now();
+    const threadTitle = thread?.title || 'Calli';
+    const rawAgent = thread?.agent || 'Calli';
+    const agent = this.remoteAgentLabel(hostLabel, rawAgent);
+    const time = this.formatTime(now);
+    const ownerP2p = route?.ownerP2p ?? true;
+    const interactionBaseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(interactionBaseUrl, threadId, hostId), interactionBaseUrl, ownerP2p);
+
+    const key = `${hostId}:${threadId}:${ev.seq}`;
+    const record: PushRecord = { key, at: new Date(now).toISOString(), kind, threadId, title: threadTitle, result: 'queued', reason: null };
+    this.records.unshift(record);
+    this.records.splice(20);
+    if (!this.consumeHourlyBudget(now)) {
+      record.result = 'dropped'; record.reason = 'hourly_rate_limit'; this.dropped++;
+      console.warn('[push] hourly_rate_limit');
+      return;
+    }
+
+    let card: BuiltCard;
+    let askedSummary = '';
+    let nudgeTool = '';
+    if (kind === 'approval') {
+      const toolTitle = String(ev.data.title ?? '');
+      const options = Array.isArray(ev.data.options) ? (ev.data.options as PermissionOption[]) : [];
+      const toolCall = (ev.data.toolCall && typeof ev.data.toolCall === 'object' ? ev.data.toolCall : {}) as Record<string, unknown>;
+      askedSummary = settings.privacyMode ? '' : toolTitle;
+      nudgeTool = toolTitle;
+      card = buildApprovalCard({
+        approvalId: requestId,
+        threadId,
+        threadTitle,
+        agent,
+        time,
+        toolTitle,
+        options,
+        toolCall,
+        openUrl,
+        privacyMode: settings.privacyMode,
+      });
+    } else {
+      const req: UserInputRequest = this.remoteInputRequests.get(requestId) ?? {
+        id: typeof ev.data.id === 'string' ? ev.data.id : undefined,
+        title: String(ev.data.title ?? ''),
+        kind: kind === 'plan' ? 'plan' : 'question',
+        plan: typeof ev.data.plan === 'string' ? ev.data.plan : undefined,
+        questions: Array.isArray(ev.data.questions) ? (ev.data.questions as UserInputRequest['questions']) : [],
+        dispatch: ev.data.dispatch as UserInputRequest['dispatch'],
+      };
+      askedSummary = settings.privacyMode
+        ? ''
+        : (kind === 'plan' ? (req.plan ?? req.title) : (req.questions[0]?.question ?? req.title));
+      card = buildInputCard({
+        inputId: requestId,
+        threadId,
+        threadTitle,
+        agent,
+        time,
+        request: req,
+        openUrl,
+        privacyMode: settings.privacyMode,
+      });
+    }
+
+    const body = [
+      `[Calli] ${labels[kind]} · ${threadTitle}`,
+      `${agent} · ${time}`,
+      ...(openUrl ? [`打开：${openUrl}`] : []),
+    ].join('\n');
+
+    this.queue.push({
+      record,
+      body,
+      card,
+      settings,
+      hostId,
+      openCardMeta: requestId
+        ? {
+            requestId,
+            kind,
+            threadId,
+            turnId: ev.turnId,
+            hostId,
+            hostLabel,
+            agent: rawAgent,
+            threadTitle,
+            askedSummary: clipRunes(oneLine(redactSensitive(askedSummary)), 120),
+            ...(nudgeTool ? { nudgeTool: clipRunes(oneLine(nudgeTool), 60) } : {}),
+            createdAt: now,
+          }
+        : undefined,
+      ...(route ? { replyTo: { messageId: route.messageId, chatId: route.chatId, inThread: route.inThread, ownerP2p: route.ownerP2p } } : {}),
+    });
+    void this.drain();
+  }
+
+  private async enqueueRemote(
+    kind: PushKind,
+    hostId: string,
+    hostLabel: string,
+    threadId: string,
+    key: string,
+    notice?: string,
+    errorMessage?: string,
+  ): Promise<PushRecord | null> {
+    if (this.stopped) return null;
+    const settings = this.settings();
+    if (!settings.enabled) return null;
+    const thread = await this.fetchRemoteThread(hostId, threadId);
+    if (this.stopped) return null;
+    const snoozed = thread?.snoozedUntil;
+    if (kind !== 'failure' && snoozed && Date.parse(snoozed) > this.now()) return null;
+
+    const now = this.now();
+    const scope = remoteScopeKey(hostId, threadId);
+    const title = thread?.title || 'Calli';
+    const rawAgent = thread?.agent || 'Calli';
+    const agent = this.remoteAgentLabel(hostLabel, rawAgent);
+    const record: PushRecord = { key, at: new Date(now).toISOString(), kind, threadId, title, result: 'queued', reason: null };
+    this.records.unshift(record);
+    this.records.splice(20);
+    for (const [id, at] of this.remoteNotices) if (now - at >= 60_000) this.remoteNotices.delete(id);
+    this.hourly = this.hourly.filter((t) => now - t < 3_600_000);
+    const last = this.remoteNotices.get(scope);
+    const reason = kind === 'notice' && last !== undefined && now - last < 60_000
+      ? 'notice_rate_limit'
+      : this.hourly.length >= 30
+        ? 'hourly_rate_limit'
+        : null;
+    if (reason) {
+      record.result = 'dropped'; record.reason = reason; this.dropped++;
+      console.warn(`[push] ${reason}`);
+      return record;
+    }
+    this.hourly.push(now);
+    if (kind === 'notice' || kind === 'confirmation') {
+      this.remoteNotices.set(scope, now);
+      this.remoteLastThreadPush.set(scope, now);
+    }
+
+    const time = this.formatTime(now);
+    const enqueueBaseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(enqueueBaseUrl, threadId, hostId), enqueueBaseUrl);
+    const body = [
+      `[Calli] ${labels[kind]} · ${title}`,
+      `${agent} · ${time}`,
+      ...(notice !== undefined ? [`来自 agent：${notice}`] : []),
+      ...(openUrl ? [`打开：${openUrl}`] : []),
+    ].join('\n');
+
+    const card = kind === 'failure'
+      ? buildFailureCard({
+          threadTitle: title,
+          agent,
+          time,
+          nowMs: now,
+          errorMessage: errorMessage ?? '',
+          openUrl,
+          privacyMode: settings.privacyMode,
+        })
+      : buildNoticeCard({
+          title,
+          tagLabel: labels[kind],
+          subtitle: agent,
+          body: notice !== undefined ? `来自 agent：${notice}` : `${labels[kind]}。`,
+          openUrl,
+          nowMs: now,
+          urgent: kind === 'confirmation',
+        });
+
+    this.queue.push({ record, body, card, settings, hostId });
+    void this.drain();
+    return record;
+  }
+
+  private scheduleRemoteDoneCheck(
+    hostId: string,
+    hostLabel: string,
+    threadId: string,
+    ev: StoredEvent,
+    started?: StoredEvent,
+  ): void {
+    const settings = this.settings();
+    const scope = remoteScopeKey(hostId, threadId);
+    const tracked = this.remoteTurnStarts.get(scope);
+    const startMs = tracked && (!ev.turnId || !tracked.turnId || tracked.turnId === ev.turnId)
+      ? tracked.at
+      : (started?.ts ? Date.parse(started.ts) : this.now());
+    const durationMs = Math.max(0, this.now() - startMs);
+    if (settings.done === 'long' && durationMs < settings.longTurnSeconds * 1000) return;
+
+    const lastPush = this.remoteLastThreadPush.get(scope);
+    if (lastPush !== undefined && this.now() - lastPush < 3 * 60_000) return;
+
+    this.cancelRemoteDoneTimer(hostId, threadId);
+    const delayMs = settings.doneDelaySeconds * 1000;
+    const run = () => {
+      this.remoteDoneTimers.delete(scope);
+      void this.settleRemoteDone(hostId, hostLabel, threadId, ev.turnId, ev.seq, durationMs);
+    };
+    if (delayMs <= 0) {
+      run();
+      return;
+    }
+    const timer = setTimeout(run, delayMs);
+    timer.unref?.();
+    this.remoteDoneTimers.set(scope, timer);
+  }
+
+  private cancelRemoteDoneTimer(hostId: string, threadId: string): void {
+    const scope = remoteScopeKey(hostId, threadId);
+    const t = this.remoteDoneTimers.get(scope);
+    if (t) {
+      clearTimeout(t);
+      this.remoteDoneTimers.delete(scope);
+    }
+  }
+
+  private async settleRemoteDone(
+    hostId: string,
+    hostLabel: string,
+    threadId: string,
+    turnId: string | null,
+    seq: number,
+    durationMs: number,
+  ): Promise<void> {
+    if (this.stopped) return;
+    const settings = this.settings();
+    if (!settings.enabled || settings.done === 'off') return;
+    const scope = remoteScopeKey(hostId, threadId);
+    const lastPush = this.remoteLastThreadPush.get(scope);
+    if (lastPush !== undefined && this.now() - lastPush < 3 * 60_000) return;
+
+    const thread = await this.fetchRemoteThread(hostId, threadId, true);
+    if (!thread || thread.archivedAt || thread.status === 'running' || !thread.unread) return;
+    if (thread.snoozedUntil && Date.parse(thread.snoozedUntil) > this.now()) return;
+    if (isQuietNow(settings.quietHours, new Date(this.now()))) return;
+
+    const events = this.remoteEvents
+      ? await this.remoteEvents.listThreadEvents(hostId, threadId, { tail: true }).catch(() => [])
+      : [];
+    const now = this.now();
+    const answer = turnAnswer(events, turnId, 12_000);
+    const toolCount = turnToolCount(events, turnId);
+    const rawAgent = thread.agent || 'Calli';
+    const agent = this.remoteAgentLabel(hostLabel, rawAgent);
+    const title = thread.title || 'Calli';
+    const key = `${hostId}:${threadId}:${seq}`;
+
+    if (this.isNativeMode(settings)) {
+      const baseUrl = this.effectiveBaseUrl(settings);
+      const entry: PushDigestEntry = {
+        threadId,
+        hostId,
+        threadTitle: title,
+        agent,
+        durationMs,
+        answer,
+        openUrl: this.signedOwnerUrl(threadWebUrl(baseUrl, threadId, hostId), baseUrl),
+        toolCount,
+        atMs: now,
+      };
+      this.digestChain = this.digestChain
+        .catch(() => undefined)
+        .then(() => this.deliverAgentDoneNative(entry, key, settings));
+      return;
+    }
+
+    const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'done', threadId, title, result: 'queued', reason: null };
+    this.records.unshift(record);
+    this.records.splice(20);
+    if (!this.consumeHourlyBudget(now)) {
+      record.result = 'dropped'; record.reason = 'hourly_rate_limit'; this.dropped++;
+      return;
+    }
+    const time = this.formatTime(now);
+    const doneBaseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(doneBaseUrl, threadId, hostId), doneBaseUrl);
+    const decision = this.agentDoneDecision(settings, key, threadId, title, answer, hostId);
+    const card = buildAgentDoneCard({
+      threadTitle: title,
+      agent,
+      durationMs,
+      time,
+      nowMs: now,
+      answer,
+      openUrl,
+      toolCount,
+      privacyMode: settings.privacyMode,
+      canReply: false,
+      needsDecision: decision.needsDecision,
+      decision: decision.controls,
+    });
+    this.queue.push({ record, body: card.fallback, card, settings, hostId });
+    void this.drain();
+  }
+
+  private async deliverRemoteUnifiedTurnEnd(
+    hostId: string,
+    hostLabel: string,
+    ev: StoredEvent,
+    end: NonNullable<ReturnType<typeof turnOutcome>>,
+    route: FeishuTurnRoute,
+  ): Promise<void> {
+    if (route.finalSent || this.stopped) return;
+    route.finalSent = true;
+    const settings = this.settings();
+    const client = this.ensureNativeClient(settings);
+    if (!client) { route.finalSent = false; return; }
+    const thread = await this.fetchRemoteThread(hostId, route.threadId, true);
+    const now = this.now();
+    const started = ev.turnId ? this.remoteStartedMeta.get(remoteScopeKey(hostId, ev.turnId)) : undefined;
+    const startMs = started?.ts ? Date.parse(started.ts) : route.createdAt;
+    const durationMs = Math.max(0, now - (Number.isFinite(startMs) ? startMs : route.createdAt));
+    const turnBaseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(turnBaseUrl, route.threadId, hostId), turnBaseUrl, route.ownerP2p);
+    const title = thread?.title || 'Calli';
+    const agent = this.remoteAgentLabel(hostLabel, thread?.agent || 'Calli');
+    const key = `feishu-turn:${hostId}:${ev.turnId ?? route.routeId}:${ev.seq}`;
+    let card: BuiltCard;
+    let kind: PushKind = 'done';
+    if (end.outcome === 'ok') {
+      const events = this.remoteEvents
+        ? await this.remoteEvents.listThreadEvents(hostId, route.threadId, { tail: true }).catch(() => [])
+        : [];
+      const answer = turnAnswer(events, ev.turnId, 12_000) || '（没有文字回答）';
+      const decision = this.agentDoneDecision(settings, key, route.threadId, title, answer, hostId);
+      card = buildAgentDoneCard({
+        threadTitle: title,
+        agent,
+        durationMs,
+        time: this.formatTime(now),
+        nowMs: now,
+        answer,
+        openUrl,
+        toolCount: turnToolCount(events, ev.turnId),
+        privacyMode: settings.privacyMode,
+        canReply: true,
+        needsDecision: decision.needsDecision,
+        decision: decision.controls,
+      });
+    } else if (end.outcome === 'cancelled') {
+      kind = 'confirmation';
+      card = buildNoticeCard({
+        title,
+        tagLabel: '已停止',
+        subtitle: agent,
+        body: '这一轮已停止。可以直接回复这条消息继续。',
+        openUrl,
+        nowMs: now,
+      });
+    } else {
+      kind = 'failure';
+      card = buildFailureCard({
+        threadTitle: title,
+        agent,
+        time: this.formatTime(now),
+        nowMs: now,
+        errorMessage: end.message ? String(end.message).slice(0, 500) : '',
+        openUrl,
+        privacyMode: settings.privacyMode,
+      });
+    }
+
+    const record: PushRecord = { key, at: new Date(now).toISOString(), kind, threadId: route.threadId, title, result: 'queued', reason: null };
+    this.records.unshift(record);
+    this.records.splice(20);
+    const idem = stableIdempotencyKey(key);
+    for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
+      try {
+        const sent = await this.sendCardReplyWithFallback(client, route.messageId, card, idem, route.inThread);
+        const chatId = sent.chatId || route.chatId;
+        if (chatId) this.saveNativeMeta({ chatId });
+        if (sent.messageId) {
+          this.store.larkLink(sent.messageId, chatId || null, route.threadId, { appId: route.appId, hostId });
+        }
+        record.result = 'sent'; record.reason = null;
+        this.remoteLastThreadPush.set(remoteScopeKey(hostId, route.threadId), now);
+        void client.react(route.messageId, 'DONE', this.abort.signal).catch(() => undefined);
+        return;
+      } catch (err) {
+        record.result = attempt === 2 ? 'failed' : 'queued';
+        record.reason = this.errorReason(err);
+        if (attempt < 2) await this.waitRetry(attempt);
+      }
+    }
+    route.finalSent = false;
+  }
+
+  private async resolveRemoteInputRequest(hostId: string, threadId: string, inputId: string): Promise<UserInputRequest | null> {
+    const cached = this.remoteInputRequests.get(inputId);
+    if (cached) return cached;
+    if (!this.remoteEvents) return null;
+    try {
+      const events = await this.remoteEvents.listThreadEvents(hostId, threadId, { tail: true });
+      const resolved = events.some((e) => e.type === 'input.resolved' && String(e.data.inputId ?? '') === inputId);
+      if (resolved) return null;
+      const reqEvent = [...events].reverse().find((e) => e.type === 'input.request' && String(e.data.inputId ?? '') === inputId);
+      if (!reqEvent) return null;
+      const req: UserInputRequest = {
+        id: typeof reqEvent.data.id === 'string' ? reqEvent.data.id : undefined,
+        title: String(reqEvent.data.title ?? ''),
+        kind: reqEvent.data.kind === 'plan' ? 'plan' : 'question',
+        plan: typeof reqEvent.data.plan === 'string' ? reqEvent.data.plan : undefined,
+        questions: Array.isArray(reqEvent.data.questions) ? (reqEvent.data.questions as UserInputRequest['questions']) : [],
+        dispatch: reqEvent.data.dispatch as UserInputRequest['dispatch'],
+      };
+      this.remoteInputRequests.set(inputId, req);
+      return req;
+    } catch {
+      return null;
+    }
   }
 
   // --- General Enqueue & Drain ---
@@ -2500,27 +3163,32 @@ export class PushService {
               const chatId = sent.chatId || replyTo?.chatId || '';
               if (chatId) this.saveNativeMeta({ chatId });
               if (sent.messageId && record.threadId) {
-                this.store.larkLink(sent.messageId, chatId || null, record.threadId, { appId: settings.appId });
+                this.store.larkLink(sent.messageId, chatId || null, record.threadId, { appId: settings.appId, hostId: item.hostId ?? null });
               }
               if (sent.messageId && confirmedDraftId) {
                 this.confirmedReplies.attachCardMessage(confirmedDraftId, settings.appId, sent.messageId);
               }
               if (openCardMeta && sent.messageId) {
                 const ownerP2p = replyTo?.ownerP2p ?? true;
+                const openHostId = normalizeHostId(openCardMeta.hostId ?? item.hostId);
                 if (this.resolvedIds.has(openCardMeta.requestId)) {
                   const immediateBaseUrl = this.effectiveBaseUrl(settings);
+                  const subtitle = openHostId
+                    ? this.remoteAgentLabel(this.remoteHostLabel(openHostId, openCardMeta.hostLabel), openCardMeta.agent ?? 'Calli')
+                    : undefined;
                   const grey = buildResolvedCard({
                     threadTitle: openCardMeta.threadTitle,
                     kindLabel: openCardMeta.kind === 'approval' ? '审批' : openCardMeta.kind === 'plan' ? '计划' : '提问',
                     askedSummary: settings.privacyMode ? '' : openCardMeta.askedSummary,
                     outcome: '已处理',
+                    ...(subtitle ? { subtitle } : {}),
                     openUrl: this.signedOwnerUrl(
-                      threadWebUrl(immediateBaseUrl, openCardMeta.threadId), immediateBaseUrl, ownerP2p,
+                      threadWebUrl(immediateBaseUrl, openCardMeta.threadId, openHostId), immediateBaseUrl, ownerP2p,
                     ),
                   });
                   await client.updateCard(sent.messageId, grey.json, this.abort.signal).catch(() => undefined);
                 } else {
-                  this.recordOpenCard({ ...openCardMeta, messageId: sent.messageId, chatId, ownerP2p });
+                  this.recordOpenCard({ ...openCardMeta, messageId: sent.messageId, chatId, ownerP2p, ...(openHostId ? { hostId: openHostId } : {}) });
                 }
               }
               if (briefText !== undefined && (record.kind === 'morning' || record.kind === 'evening')) {
@@ -2672,6 +3340,10 @@ export class PushService {
         }
         return { toast: { type: 'info', content: '目标已不存在，该决策已失效' } };
       }
+      if (err instanceof RemoteHostOfflineError) {
+        this.store.releaseLarkCardDecision(decisionId, settings.appId, this.now());
+        return this.remoteOfflineToast(err.hostId, err.hostLabel);
+      }
       // No side effect succeeded for ordinary launch failures, so a retry is safe.
       this.store.releaseLarkCardDecision(decisionId, settings.appId, this.now());
       this.logTurnFailure('card decision action failed', err);
@@ -2713,13 +3385,51 @@ export class PushService {
     if (choice === 'cancel') return { status: 'cancelled', note: '未启动执行' };
 
     const threadId = row.targetId;
-    const thread = this.store.getThread(threadId);
-    if (!thread) throw new PermanentDecisionTargetError('decision target thread is missing');
-    if (thread.archivedAt) await this.manager.updateThread(threadId, { archived: false });
+    const hostId = normalizeHostId(typeof row.payload.hostId === 'string' ? row.payload.hostId : null);
     const storedInstruction = row.payload.instruction;
     const instruction = typeof storedInstruction === 'string' && storedInstruction.trim()
       ? storedInstruction
       : '已确认，请继续推进。';
+
+    if (hostId) {
+      if (!this.remoteHosts) throw new RemoteHostOfflineError(hostId, hostId);
+      const label = this.remoteHostLabel(hostId);
+      let remoteThread: RemoteThreadSummary;
+      try {
+        remoteThread = await this.remoteHosts.call<RemoteThreadSummary>(hostId, 'GET', `/api/threads/${encodeURIComponent(threadId)}`);
+      } catch (err) {
+        if (isRemoteNotFoundError(err)) throw new PermanentDecisionTargetError('decision target thread is missing');
+        if (isRemoteOfflineError(err)) throw new RemoteHostOfflineError(hostId, label);
+        throw err;
+      }
+      if (remoteThread.archivedAt) {
+        try {
+          await this.remoteHosts.call(hostId, 'PATCH', `/api/threads/${encodeURIComponent(threadId)}`, { archived: false });
+        } catch (err) {
+          if (isRemoteOfflineError(err)) throw new RemoteHostOfflineError(hostId, label);
+          throw err;
+        }
+      }
+      try {
+        const result = await this.remoteHosts.call<{ queued?: boolean }>(
+          hostId,
+          'POST',
+          `/api/threads/${encodeURIComponent(threadId)}/turns`,
+          { text: instruction, fromUser: true, human: true, queue: true },
+        );
+        return {
+          status: 'allowed',
+          note: result && typeof result === 'object' && result.queued ? '已排队等待运行' : '已开始运行',
+        };
+      } catch (err) {
+        if (isRemoteOfflineError(err)) throw new RemoteHostOfflineError(hostId, label);
+        throw err;
+      }
+    }
+
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new PermanentDecisionTargetError('decision target thread is missing');
+    if (thread.archivedAt) await this.manager.updateThread(threadId, { archived: false });
     const result = await this.manager.startTurn(threadId, {
       text: instruction,
       fromUser: true,
@@ -2816,10 +3526,14 @@ export class PushService {
 
     const openCard = this.openCards.get(id);
     const threadId = openCard?.threadId ?? (kind === 'resume' ? id : null);
-    const threadTitle = openCard?.threadTitle ?? (threadId ? this.store.getThread(threadId)?.title : null) ?? 'Calli';
+    const cardHostId = normalizeHostId(openCard?.hostId ?? (kind === 'resume' ? (parsed.value.host || null) : null));
+    const cardSubtitle = cardHostId
+      ? this.remoteAgentLabel(this.remoteHostLabel(cardHostId, openCard?.hostLabel), openCard?.agent ?? 'Calli')
+      : undefined;
+    const threadTitle = openCard?.threadTitle ?? (threadId && !cardHostId ? this.store.getThread(threadId)?.title : null) ?? 'Calli';
     const callbackBaseUrl = this.effectiveBaseUrl(s);
     const openUrl = this.signedOwnerUrl(
-      threadWebUrl(callbackBaseUrl, threadId), callbackBaseUrl, this.knownOwnerP2pChat(parsed.chatId),
+      threadWebUrl(callbackBaseUrl, threadId, cardHostId), callbackBaseUrl, this.knownOwnerP2pChat(parsed.chatId),
     );
 
     const greyResponse = (toastType: 'success' | 'info', toastText: string, kindLabel: string, outcome: string): CardCallbackResponse => {
@@ -2828,6 +3542,7 @@ export class PushService {
         kindLabel,
         askedSummary: s.privacyMode ? '' : (openCard?.askedSummary ?? ''),
         outcome,
+        ...(cardSubtitle ? { subtitle: cardSubtitle } : {}),
         openUrl,
       });
       return { toast: { type: toastType, content: toastText }, card: { type: 'raw', data: card.raw } };
@@ -2835,6 +3550,74 @@ export class PushService {
 
     if (kind === 'resume') {
       if (!threadId) return { toast: { type: 'error', content: '线程已过期' } };
+      if (cardHostId) {
+        if (!this.remoteHosts) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+        let remoteThread: RemoteThreadSummary;
+        try {
+          remoteThread = await this.remoteHosts.call<RemoteThreadSummary>(cardHostId, 'GET', `/api/threads/${encodeURIComponent(threadId)}`);
+        } catch (err) {
+          if (isRemoteOfflineError(err)) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+          if (isRemoteNotFoundError(err)) return { toast: { type: 'error', content: '原线程已删除' } };
+          this.logTurnFailure('remote resume lookup failed', err);
+          return this.safeActionToast();
+        }
+        const messageId = parsed.value.mid ?? '';
+        if (!messageId) {
+          try {
+            if (remoteThread.archivedAt) {
+              await this.remoteHosts.call(cardHostId, 'PATCH', `/api/threads/${encodeURIComponent(threadId)}`, { archived: false });
+            }
+          } catch (err) {
+            if (isRemoteOfflineError(err)) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+            this.logTurnFailure('remote resume without pending payload failed', err);
+            return this.safeActionToast();
+          }
+          return greyResponse('success', '已恢复', '线程', '已恢复');
+        }
+        const claim = this.store.claimLarkPending(messageId, s.appId);
+        if (claim.outcome === 'missing') {
+          return greyResponse('info', '恢复请求已过期，请重新发送消息', '线程', '请重新发送这条消息');
+        }
+        if (claim.outcome === 'already') {
+          const done = claim.status === 'done';
+          return greyResponse('info', done ? '已经处理过了' : '正在继续处理，请勿重复点击', '线程', done ? '已恢复，消息已投递' : '正在继续处理');
+        }
+        const pending = claim.pending;
+        if (pending.threadId !== threadId) {
+          this.store.releaseLarkPending(messageId, s.appId);
+          return { toast: { type: 'error', content: '恢复请求与线程不匹配' } };
+        }
+        try {
+          await this.remoteHosts.call(cardHostId, 'PATCH', `/api/threads/${encodeURIComponent(threadId)}`, { archived: false });
+        } catch (err) {
+          this.store.releaseLarkPending(messageId, s.appId);
+          if (isRemoteOfflineError(err)) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+          this.logTurnFailure('remote resume unarchive failed', err);
+          return this.safeActionToast();
+        }
+        const pendingMsg: ParsedDmMessage = {
+          messageId: pending.messageId,
+          chatId: pending.chatId,
+          chatType: pending.replyInThread ? 'group' : 'p2p',
+          threadId: pending.replyInThread ? 'pending-topic' : null,
+          senderOpenId: pending.senderOpenId,
+          parentId: null,
+          rootId: null,
+          messageType: 'text',
+          text: pending.text,
+        };
+        const route = this.createRoute(pendingMsg, threadId, cardHostId, openCard?.hostLabel);
+        route.inThread = pending.replyInThread;
+        void this.launchRoute(route, pending.text)
+          .then(() => this.store.completeLarkPending(pending.messageId, s.appId))
+          .catch(async (err) => {
+            this.dropRoute(route);
+            this.store.releaseLarkPending(pending.messageId, s.appId);
+            this.logTurnFailure('remote resume turn start failed', err);
+            await this.replySystemCard(pendingMsg, '没能继续该线程', this.safeFailureBody(), { key: 'resume-error', tone: 'warning', threadId, hostId: cardHostId });
+          });
+        return greyResponse('success', '已恢复，正在继续', '线程', '已恢复，正在继续处理');
+      }
       const thread = this.store.getThread(threadId);
       if (!thread) return { toast: { type: 'error', content: '原线程已删除' } };
       const messageId = parsed.value.mid ?? '';
@@ -2905,6 +3688,27 @@ export class PushService {
       const optionName = parsed.value.name || optionId || '已处理';
       if (!optionId) return { toast: { type: 'error', content: '缺少选项标识' } };
 
+      if (cardHostId) {
+        if (!this.remoteHosts) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+        this.inlineResolved.add(id);
+        try {
+          await this.remoteHosts.call(cardHostId, 'POST', `/api/approvals/${encodeURIComponent(id)}`, { optionId });
+          this.openCards.delete(id);
+          this.saveOpenCards();
+          return greyResponse('success', `已选择：${optionName}`, '审批', `已选择：${optionName}`);
+        } catch (err) {
+          this.inlineResolved.delete(id);
+          if (isRemoteOfflineError(err)) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+          if (isRemoteNotFoundError(err)) {
+            this.openCards.delete(id);
+            this.saveOpenCards();
+            return greyResponse('info', '已经处理过了', '审批', '已处理');
+          }
+          this.logTurnFailure('remote approval callback failed', err);
+          return this.safeActionToast();
+        }
+      }
+
       this.inlineResolved.add(id);
       try {
         const ok = this.manager.resolveApproval(id, { optionId });
@@ -2925,6 +3729,28 @@ export class PushService {
     if (kind === 'in') {
       const kindLabel = openCard?.kind === 'plan' ? '计划' : '提问';
       if (parsed.value.dismiss === '1') {
+        if (cardHostId) {
+          if (!this.remoteHosts) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+          this.inlineResolved.add(id);
+          try {
+            await this.remoteHosts.call(cardHostId, 'POST', `/api/inputs/${encodeURIComponent(id)}`, { cancelled: true });
+            this.openCards.delete(id);
+            this.saveOpenCards();
+            this.remoteInputRequests.delete(id);
+            return greyResponse('info', '已取消', kindLabel, '已取消');
+          } catch (err) {
+            this.inlineResolved.delete(id);
+            if (isRemoteOfflineError(err)) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+            if (isRemoteNotFoundError(err)) {
+              this.openCards.delete(id);
+              this.saveOpenCards();
+              this.remoteInputRequests.delete(id);
+              return greyResponse('info', '已经处理过了', kindLabel, '已结束');
+            }
+            this.logTurnFailure('remote input cancel failed', err);
+            return this.safeActionToast();
+          }
+        }
         this.inlineResolved.add(id);
         const ok = this.manager.inputs.answer(id, { cancelled: true }, true);
         this.openCards.delete(id);
@@ -2936,23 +3762,25 @@ export class PushService {
         return greyResponse('info', '已取消', kindLabel, '已取消');
       }
 
-      const pending = threadId
-        ? this.manager.pendingInputs(threadId).find((p) => p.inputId === id)
+      const pendingRequest = threadId
+        ? (cardHostId
+            ? await this.resolveRemoteInputRequest(cardHostId, threadId, id)
+            : this.manager.pendingInputs(threadId).find((p) => p.inputId === id)?.request)
         : undefined;
 
       let answerBody: { answers: Record<string, string[]> };
       let summary = '';
 
       if (parsed.value.form === '1') {
-        if (!pending) {
+        if (!pendingRequest) {
           this.openCards.delete(id);
           this.saveOpenCards();
           return greyResponse('info', '已经处理过了', kindLabel, '已处理');
         }
         const answers: Record<string, string[]> = {};
         const summaryParts: string[] = [];
-        for (let i = 0; i < pending.request.questions.length; i++) {
-          const q = pending.request.questions[i];
+        for (let i = 0; i < pendingRequest.questions.length; i++) {
+          const q = pendingRequest.questions[i];
           const sel = parsed.formValue[`q${i}`];
           const txt = typeof parsed.formValue[`t${i}`] === 'string' ? parsed.formValue[`t${i}`] as string : '';
           const trimmed = txt.trim();
@@ -2984,7 +3812,7 @@ export class PushService {
         const qid = parsed.value.qid ?? '';
         const text = typeof parsed.formValue.text === 'string' ? parsed.formValue.text.trim() : '';
         if (!text) return { toast: { type: 'warning', content: '请先输入内容' } };
-        const q = pending?.request.questions.find((item) => item.id === qid);
+        const q = pendingRequest?.questions.find((item) => item.id === qid);
         if (q?.note && !q.freeText) {
           answerBody = { answers: { [qid]: [], [q.note.id]: [text] } };
         } else {
@@ -2997,6 +3825,30 @@ export class PushService {
         if (!qid || !val) return { toast: { type: 'error', content: '无效的选项' } };
         answerBody = { answers: { [qid]: [val] } };
         summary = parsed.value.lbl || val;
+      }
+
+      if (cardHostId) {
+        if (!this.remoteHosts) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+        this.inlineResolved.add(id);
+        try {
+          await this.remoteHosts.call(cardHostId, 'POST', `/api/inputs/${encodeURIComponent(id)}`, answerBody);
+          this.openCards.delete(id);
+          this.saveOpenCards();
+          this.remoteInputRequests.delete(id);
+          const label = clipRunes(summary || '已提交', 60);
+          return greyResponse('success', `已回答：${label}`, kindLabel, `已回答：${label}`);
+        } catch (err) {
+          this.inlineResolved.delete(id);
+          if (isRemoteOfflineError(err)) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
+          if (isRemoteNotFoundError(err)) {
+            this.openCards.delete(id);
+            this.saveOpenCards();
+            this.remoteInputRequests.delete(id);
+            return greyResponse('info', '已经处理过了', kindLabel, '已处理');
+          }
+          this.logTurnFailure('remote input callback failed', err);
+          return this.safeActionToast();
+        }
       }
 
       this.inlineResolved.add(id);
@@ -3058,6 +3910,7 @@ export class PushService {
   private sweepPendingRoutes(threadId?: string): void {
     if (this.stopped) return;
     for (const route of [...this.inboundRoutes.values()]) {
+      if (normalizeHostId(route.hostId)) continue;
       if (route.turnId || !route.queueId || (threadId && route.threadId !== threadId)) continue;
       let view;
       try { view = this.manager.threadView(route.threadId); } catch { this.dropRoute(route); continue; }
@@ -3104,12 +3957,14 @@ export class PushService {
     if (this.nativeMeta().ownerP2pChatId) this.saveNativeMeta({ ownerP2pChatId: '' });
   }
 
-  private createRoute(msg: ParsedDmMessage, threadId: string): FeishuTurnRoute {
+  private createRoute(msg: ParsedDmMessage, threadId: string, hostId?: string | null, hostLabel?: string): FeishuTurnRoute {
     const appId = this.nativeAppId();
+    const normalizedHost = normalizeHostId(hostId);
     const route: FeishuTurnRoute = {
       routeId: msg.messageId,
       appId,
       threadId,
+      ...(normalizedHost ? { hostId: normalizedHost, ...(hostLabel ? { hostLabel } : {}) } : {}),
       messageId: msg.messageId,
       chatId: msg.chatId,
       inThread: msg.chatType === 'group' && Boolean(msg.threadId),
@@ -3130,11 +3985,12 @@ export class PushService {
   }
 
   /** A text answer to a question card belongs to the turn that asked it; retarget the one receipt. */
-  private bindQuestionAnswerRoute(msg: ParsedDmMessage, threadId: string, turnId: string | null): void {
-    const actualTurn = turnId ?? this.manager.activeTurnId(threadId);
+  private bindQuestionAnswerRoute(msg: ParsedDmMessage, threadId: string, turnId: string | null, hostId?: string | null, hostLabel?: string): void {
+    const normalizedHost = normalizeHostId(hostId);
+    const actualTurn = turnId ?? (normalizedHost ? null : this.manager.activeTurnId(threadId));
     let route = actualTurn ? this.turnRoutes.get(actualTurn) : undefined;
     if (!route) {
-      route = this.createRoute(msg, threadId);
+      route = this.createRoute(msg, threadId, normalizedHost, hostLabel);
       route.turnId = actualTurn;
       if (actualTurn) this.turnRoutes.set(actualTurn, route);
     }
@@ -3145,6 +4001,29 @@ export class PushService {
   }
 
   private async launchRoute(route: FeishuTurnRoute, text: string): Promise<void> {
+    const hostId = normalizeHostId(route.hostId);
+    if (hostId) {
+      if (!this.remoteHosts) throw new RemoteHostOfflineError(hostId, this.remoteHostLabel(hostId, route.hostLabel));
+      const result = await this.remoteHosts.call<{ turnId?: string; id?: string }>(
+        hostId,
+        'POST',
+        `/api/threads/${encodeURIComponent(route.threadId)}/turns`,
+        {
+          text,
+          human: true,
+          queue: true,
+          origin: { kind: 'lark' },
+          originRef: route.routeId,
+        },
+      );
+      if (result && typeof result.turnId === 'string') {
+        route.turnId = result.turnId;
+        this.turnRoutes.set(result.turnId, route);
+      } else if (result && typeof result.id === 'string') {
+        route.queueId = result.id;
+      }
+      return;
+    }
     const isRouter = this.manager.personal.router.status().threadId === route.threadId;
     const result = await this.manager.startTurn(route.threadId, {
       text,
@@ -3166,7 +4045,7 @@ export class PushService {
     msg: ParsedDmMessage,
     title: string,
     body: string,
-    opts: { key: string; tone?: 'info' | 'warning'; tag?: string; threadId?: string; action?: { label: string; value: Record<string, unknown> }; openUrl?: string } = { key: 'notice' },
+    opts: { key: string; tone?: 'info' | 'warning'; tag?: string; threadId?: string; hostId?: string | null; action?: { label: string; value: Record<string, unknown> }; openUrl?: string } = { key: 'notice' },
   ): Promise<void> {
     const s = this.settings();
     const client = this.ensureNativeClient(s);
@@ -3178,8 +4057,9 @@ export class PushService {
     if (opts.action) card.buttons(callbackButton(opts.action.label, 'primary', opts.action.value));
     const systemBaseUrl = this.effectiveBaseUrl(s);
     const ownerP2p = msg.chatType === 'p2p';
+    const hostId = normalizeHostId(opts.hostId);
     const openUrl = this.signedOwnerUrl(
-      opts.openUrl ?? (opts.threadId ? threadWebUrl(systemBaseUrl, opts.threadId) : ''),
+      opts.openUrl ?? (opts.threadId ? threadWebUrl(systemBaseUrl, opts.threadId, hostId) : ''),
       systemBaseUrl,
       ownerP2p,
     );
@@ -3194,7 +4074,7 @@ export class PushService {
         client, msg.messageId, built, idem, msg.chatType === 'group' && Boolean(msg.threadId),
       );
       if (sent.messageId && opts.threadId) {
-        this.store.larkLink(sent.messageId, sent.chatId || msg.chatId, opts.threadId, { appId: this.nativeAppId() });
+        this.store.larkLink(sent.messageId, sent.chatId || msg.chatId, opts.threadId, { appId: this.nativeAppId(), hostId });
       }
     } catch { /* best effort user-facing notice */ }
   }
@@ -3239,9 +4119,67 @@ export class PushService {
     return this.defaultThreadPromise;
   }
 
-  private async routeToThread(msg: ParsedDmMessage, threadId: string, text = msg.text): Promise<void> {
+  private async routeToThread(msg: ParsedDmMessage, threadId: string, text = msg.text, hostId?: string | null): Promise<void> {
     const appId = this.nativeAppId();
-    this.store.larkLink(msg.messageId, msg.chatId, threadId, { appId });
+    const remoteHost = normalizeHostId(hostId);
+    this.store.larkLink(msg.messageId, msg.chatId, threadId, { appId, hostId: remoteHost });
+    if (remoteHost) {
+      const label = this.remoteHostLabel(remoteHost);
+      if (!this.remoteHosts) {
+        await this.replySystemCard(msg, '目标机器当前离线', `目标机器 ${label} 当前离线，请稍后重试或到 Calli 查看。`, {
+          key: 'remote-offline', tone: 'warning', tag: '离线', threadId, hostId: remoteHost,
+        });
+        return;
+      }
+      let remoteThread: RemoteThreadSummary;
+      try {
+        remoteThread = await this.remoteHosts.call<RemoteThreadSummary>(remoteHost, 'GET', `/api/threads/${encodeURIComponent(threadId)}`);
+      } catch (err) {
+        if (isRemoteOfflineError(err)) {
+          await this.replySystemCard(msg, '目标机器当前离线', `目标机器 ${label} 当前离线，请稍后重试或到 Calli 查看。`, {
+            key: 'remote-offline', tone: 'warning', tag: '离线', threadId, hostId: remoteHost,
+          });
+          return;
+        }
+        if (isRemoteNotFoundError(err)) {
+          await this.replySystemCard(msg, '原线程已删除', '这条消息没有转投其他会话。你可以直接发消息进入默认主对话，或发送 `/new` 新开一个线程。', {
+            key: 'deleted', tone: 'warning', tag: '线程已删除',
+          });
+          return;
+        }
+        this.logTurnFailure('remote thread lookup failed', err);
+        await this.replySystemCard(msg, '没能开始这一轮', this.safeFailureBody(), { key: 'start-error', tone: 'warning', threadId, hostId: remoteHost });
+        return;
+      }
+      if (remoteThread.archivedAt) {
+        this.store.saveLarkPending({
+          messageId: msg.messageId, appId, chatId: msg.chatId, threadId,
+          senderOpenId: msg.senderOpenId, text, replyInThread: msg.chatType === 'group' && Boolean(msg.threadId),
+        });
+        await this.replySystemCard(msg, '原线程已归档', '消息已保留。恢复线程后会继续处理这一条。', {
+          key: 'archived', tone: 'warning', tag: '已归档', threadId, hostId: remoteHost,
+          action: { label: '恢复并继续', value: { a: 'resume', id: threadId, mid: msg.messageId, host: remoteHost } },
+        });
+        return;
+      }
+      const route = this.createRoute(msg, threadId, remoteHost, label);
+      const client = this.ensureNativeClient(this.settings());
+      void client?.react(msg.messageId, 'OnIt', this.abort.signal).catch(() => undefined);
+      try {
+        await this.launchRoute(route, text);
+      } catch (err) {
+        this.dropRoute(route);
+        if (isRemoteOfflineError(err)) {
+          await this.replySystemCard(msg, '目标机器当前离线', `目标机器 ${label} 当前离线，请稍后重试或到 Calli 查看。`, {
+            key: 'remote-offline', tone: 'warning', tag: '离线', threadId, hostId: remoteHost,
+          });
+          return;
+        }
+        this.logTurnFailure('remote feishu turn start failed', err);
+        await this.replySystemCard(msg, '没能开始这一轮', this.safeFailureBody(), { key: 'start-error', tone: 'warning', threadId, hostId: remoteHost });
+      }
+      return;
+    }
     const thread = this.store.getThread(threadId);
     if (!thread) {
       // A deleted target must not keep a group topic permanently bound to a dead thread.
@@ -3461,11 +4399,28 @@ export class PushService {
     for (const target of quotedTargets) {
       const openCard = [...this.openCards.values()].find(c => c.messageId === target && (c.kind === 'question' || c.kind === 'plan'));
       if (!openCard) continue;
-      const pending = this.manager.pendingInputs(openCard.threadId).find(p => p.inputId === openCard.requestId);
-      if (!pending) continue;
-      const matched = matchTextReplyToQuestion(msg.text, pending.request.questions);
+      const openHost = normalizeHostId(openCard.hostId);
+      const pendingRequest = openHost
+        ? await this.resolveRemoteInputRequest(openHost, openCard.threadId, openCard.requestId)
+        : this.manager.pendingInputs(openCard.threadId).find(p => p.inputId === openCard.requestId)?.request;
+      if (!pendingRequest) continue;
+      const matched = matchTextReplyToQuestion(msg.text, pendingRequest.questions);
       if (!matched) continue;
       try {
+        if (openHost) {
+          if (!this.remoteHosts) {
+            await this.replySystemCard(msg, '目标机器当前离线', `目标机器 ${this.remoteHostLabel(openHost, openCard.hostLabel)} 当前离线，请稍后重试或到 Calli 查看。`, {
+              key: 'remote-offline', tone: 'warning', tag: '离线', threadId: openCard.threadId, hostId: openHost,
+            });
+            return;
+          }
+          await this.remoteHosts.call(openHost, 'POST', `/api/inputs/${encodeURIComponent(openCard.requestId)}`, { answers: matched.answers });
+          this.store.larkLink(msg.messageId, msg.chatId, openCard.threadId, { appId, hostId: openHost });
+          this.remoteInputRequests.delete(openCard.requestId);
+          this.bindQuestionAnswerRoute(msg, openCard.threadId, openCard.turnId, openHost, openCard.hostLabel);
+          void client.react(msg.messageId, 'DONE', this.abort.signal).catch(() => undefined);
+          return;
+        }
         const ok = this.manager.inputs.answer(openCard.requestId, { answers: matched.answers }, true);
         if (ok) {
           this.store.larkLink(msg.messageId, msg.chatId, openCard.threadId, { appId });
@@ -3474,7 +4429,15 @@ export class PushService {
           void client.react(msg.messageId, 'DONE', this.abort.signal).catch(() => undefined);
           return;
         }
-      } catch { /* fall through to ordinary card/thread routing */ }
+      } catch (err) {
+        if (openHost && isRemoteOfflineError(err)) {
+          await this.replySystemCard(msg, '目标机器当前离线', `目标机器 ${this.remoteHostLabel(openHost, openCard.hostLabel)} 当前离线，请稍后重试或到 Calli 查看。`, {
+            key: 'remote-offline', tone: 'warning', tag: '离线', threadId: openCard.threadId, hostId: openHost,
+          });
+          return;
+        }
+        /* fall through to ordinary card/thread routing */
+      }
     }
 
     // 4.5 Custom command threads come after question-card answers and before quoted/default routes.
@@ -3497,7 +4460,7 @@ export class PushService {
         });
         return;
       }
-      await this.routeToThread(msg, link.threadId);
+      await this.routeToThread(msg, link.threadId, msg.text, link.hostId ?? null);
       return;
     }
 
@@ -3553,7 +4516,7 @@ export class PushService {
 
   /** Sweeps open interactive cards and replies with one gentle reminder for those waiting past `nudgeMinutes`. */
   async nudgeSweep(): Promise<number> {
-    if (this.stopped || this.openCards.size === 0) return 0;
+    if (this.stopped || this.options.managedByHub || this.openCards.size === 0) return 0;
     const s = this.settings();
     if (!s.enabled || !this.isNativeMode(s) || s.nudgeMinutes <= 0) return 0;
     const client = this.ensureNativeClient(s);
@@ -3567,21 +4530,35 @@ export class PushService {
 
     for (const card of sorted) {
       if (this.stopped) break;
-      const stillPending = card.kind === 'approval'
-        ? this.manager.pendingApprovals(card.threadId).some((a) => a.approvalId === card.requestId)
-        : this.manager.pendingInputs(card.threadId).some((i) => i.inputId === card.requestId);
+      const cardHostId = normalizeHostId(card.hostId);
+      let stillPending: boolean;
+      if (cardHostId) {
+        const remote = await this.fetchRemoteThread(cardHostId, card.threadId, true);
+        // If the remote host is unreachable, keep the card open rather than falsely greying it out.
+        if (!remote) continue;
+        stillPending = remote.waiting === true;
+      } else {
+        stillPending = card.kind === 'approval'
+          ? this.manager.pendingApprovals(card.threadId).some((a) => a.approvalId === card.requestId)
+          : this.manager.pendingInputs(card.threadId).some((i) => i.inputId === card.requestId);
+      }
 
       if (!stillPending) {
         this.openCards.delete(card.requestId);
         this.saveOpenCards();
+        this.remoteInputRequests.delete(card.requestId);
         const nudgeBaseUrl = this.effectiveBaseUrl(s);
+        const subtitle = cardHostId
+          ? this.remoteAgentLabel(this.remoteHostLabel(cardHostId, card.hostLabel), card.agent ?? 'Calli')
+          : undefined;
         const grey = buildResolvedCard({
           threadTitle: card.threadTitle,
           kindLabel: card.kind === 'approval' ? '审批' : card.kind === 'plan' ? '计划' : '提问',
           askedSummary: s.privacyMode ? '' : card.askedSummary,
           outcome: '已结束',
+          ...(subtitle ? { subtitle } : {}),
           openUrl: this.signedOwnerUrl(
-            threadWebUrl(nudgeBaseUrl, card.threadId), nudgeBaseUrl, card.ownerP2p === true,
+            threadWebUrl(nudgeBaseUrl, card.threadId, cardHostId), nudgeBaseUrl, card.ownerP2p === true,
           ),
         });
         await client.updateCard(card.messageId, grey.json, this.abort.signal).catch(() => undefined);
@@ -3644,6 +4621,8 @@ export class PushService {
     this.stopped = true;
     this.nativeConsumer = false;
     this.off();
+    this.offRemote?.();
+    this.offRemote = null;
     this.manager.topicSupervision.detachPush(this);
     this.queue.length = 0;
     this.abort.abort();
@@ -3653,6 +4632,10 @@ export class PushService {
     if (this.nudgeTimer) { clearInterval(this.nudgeTimer); this.nudgeTimer = null; }
     for (const timer of this.doneTimers.values()) clearTimeout(timer);
     this.doneTimers.clear();
+    for (const timer of this.remoteDoneTimers.values()) clearTimeout(timer);
+    this.remoteDoneTimers.clear();
+    this.remoteInputRequests.clear();
+    this.remoteStartedMeta.clear();
     if (this.digest.flushTimer) { clearTimeout(this.digest.flushTimer); this.digest.flushTimer = null; }
     for (const timer of this.routeSweepTimers.values()) clearTimeout(timer);
     this.routeSweepTimers.clear();

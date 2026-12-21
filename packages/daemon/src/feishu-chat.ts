@@ -57,7 +57,7 @@ export interface FeishuStatusOverlay {
   conflictWarning: string | null;
 }
 
-export interface Options { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number; now?: () => number; native?: FeishuUnifiedBridge }
+export interface Options { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number; now?: () => number; native?: FeishuUnifiedBridge; managedByHub?: boolean }
 type Inbound = { messageId: string; chatId: string; text: string; sender: string; parent: string | null };
 
 /** Pull the first message_id out of a send response, whichever envelope the CLI wrapped it in. */
@@ -190,9 +190,10 @@ export class FeishuChat {
       cli: id.cli, configured: id.configured, botReady: id.botReady, reason: id.reason,
       realtime: this.realtime, setup: { ...this.setup }, pendingOwner: this.pendingOwner,
       unifiedMode: this.yielded,
-      activeEventConsumer: (this.yielded ? 'push-native' : settings.enabled ? 'feishu-chat' : 'none') as FeishuStatusOverlay['activeEventConsumer'],
+      activeEventConsumer: (this.options.managedByHub ? 'none' : this.yielded ? 'push-native' : settings.enabled ? 'feishu-chat' : 'none') as FeishuStatusOverlay['activeEventConsumer'],
       defaultThreadId: unified?.defaultThreadId ?? null,
       conflictWarning: unified?.conflictWarning ?? null,
+      managedByHub: Boolean(this.options.managedByHub),
       records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped,
     };
   }
@@ -265,6 +266,10 @@ export class FeishuChat {
   /** Start or stop the connection to match the settings; safe to call after any change. */
   async configure(): Promise<void> {
     if (this.stopped) return;
+    if (this.options.managedByHub) {
+      this.yielded = false;
+      this.stopConsumer(); this.realtime = 'off'; this.signature = ''; return;
+    }
     const settings = this.getSettings();
     if (!settings.enabled) {
       this.yielded = false;
@@ -369,7 +374,7 @@ export class FeishuChat {
   }
 
   private async receive(message: Inbound): Promise<void> {
-    if (this.stopped || this.nativeOwnsMessages()) return;
+    if (this.stopped || this.options.managedByHub || this.nativeOwnsMessages()) return;
     const settings = this.getSettings();
     const text = message.text;
     if (!this.store.feishuSeen(message.messageId)) return;
@@ -431,7 +436,7 @@ export class FeishuChat {
   }
 
   private onEvent(ev: StoredEvent): void {
-    if (!ev.threadId || this.stopped || this.nativeOwnsMessages()) return;
+    if (!ev.threadId || this.stopped || this.options.managedByHub || this.nativeOwnsMessages()) return;
     if (ev.type === 'turn.started' && ev.turnId) {
       const originRef = String(ev.data.originRef ?? '');
       const matched = Boolean(originRef && this.awaiting.get(ev.threadId)?.includes(originRef));
@@ -494,7 +499,7 @@ export class FeishuChat {
 
   /** Sends a proactive brief to the owner and links its message_id to `threadId` so replies continue there. */
   async sendProactive(body: string, key: string, threadId: string, title: string): Promise<boolean> {
-    if (this.stopped || this.nativeOwnsMessages()) return false;
+    if (this.stopped || this.options.managedByHub || this.nativeOwnsMessages()) return false;
     const settings = this.getSettings();
     if (!settings.enabled || !settings.owner) return false;
     const record = this.record(key, 'out', threadId, title, 'failed');

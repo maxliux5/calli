@@ -101,6 +101,8 @@ const GLOBAL_EVENT_TYPES = new Set([
   'turn.started',
   'turn.done',
   'turn.error',
+  'turn.cancelled',
+  'agent.notice',
   'approval.request',
   'approval.resolved',
   'input.request',

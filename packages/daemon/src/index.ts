@@ -10,6 +10,7 @@ import { loadSupportedExternalCatalog } from './external-extensions.js';
 import { Desktop, parseDesktopSetting } from './desktop.js';
 import { createHttpServer, listenPrivate, socketHeld } from './http.js';
 import { HostRegistry } from './hosts.js';
+import { RemoteEventBridge } from './remote-events.js';
 import { RelayClient } from './relay-client.js';
 import { AgentRegistry, defaultInstances } from './agents.js';
 import { AttachmentStore } from './attachments.js';
@@ -41,6 +42,8 @@ async function main(): Promise<void> {
   adoptLegacyEnv();
   const config = loadConfig();
   const signOwnerUrl = createOwnerCardUrlSigner(config.token);
+  // Follower nodes connected to a hub stay silent on Feishu/Lark by default so only the hub owns the bot.
+  const managedByHub = Boolean(config.hub) && process.env.CALLI_NODE_STANDALONE_LARK !== '1';
 
   // Empty CALLI_WORKDIRS means "only the directory the daemon was started in".
   const workdirs = config.workdirs.length > 0 ? config.workdirs : [process.cwd()];
@@ -129,14 +132,15 @@ async function main(): Promise<void> {
   manager.personal.ledger.backfill();
   const workerReports = new WorkerReports(manager);
   workerReports.start();
-  const push = new PushService(store, manager, { signOwnerUrl });
-  push.start();
+  const push = new PushService(store, manager, { signOwnerUrl, managedByHub });
+  if (!managedByHub) push.start();
   manager.personal.supervision.attachPush(push);
   const larkResearch = new LarkResearchCoordinator(store, manager, push, code => manager.lark.noteSelfTriggerError(code));
   manager.lark.attachResearch(context => larkResearch.start(context));
   let larkEvents: LarkEvents | undefined;
   const feishu = new FeishuChat(store, manager, {
     signOwnerUrl,
+    managedByHub,
     native: {
       isActive: () => push.isNativeEventConsumer(),
       handlesAppId: appId => push.handlesAppId(appId),
@@ -144,10 +148,11 @@ async function main(): Promise<void> {
     },
   });
   push.onConsumerChange(() => {
+    if (managedByHub) return;
     void feishu.configure();
     larkEvents?.refresh();
   });
-  void feishu.configure();
+  if (!managedByHub) void feishu.configure();
   manager.personal.proactive.attachDelivery(async (run, brief, markdown) => {
     const routerId = await manager.personal.router.ensureThread();
     if (routerId && store.getThread(routerId)) {
@@ -219,20 +224,27 @@ async function main(): Promise<void> {
   const terminals = new TerminalManager({ workdirs: () => dirs.all(), shell: config.termShell ?? undefined });
   // Other machines connect out to this hub through their relay clients.
   const hosts = new HostRegistry({ file: join(config.dataDir, 'hosts.json') });
+  const remoteEvents = new RemoteEventBridge(hosts);
   push.attachConfirmedReplyHosts(hosts);
+  push.attachRemoteEvents(remoteEvents, hosts);
   larkResearch.attachHosts(hosts);
   // Collaboration can then run members on the machines the hub reaches.
   coordination.hosts = hosts;
   // Tool commands can run direct commands on connected machines through the same relay.
   borrowing.hosts = hosts;
+  if (!managedByHub) remoteEvents.start();
   // Catch-up runs need all thread-scoped sockets and runtime services to be ready.
   scheduler.start();
-  manager.lark.start();
-  larkEvents = new LarkEvents(manager.lark, {
-    // The ambient CLI profile and the native WS must not compete for the same bot events.
-    shouldSkipEvent: key => key === 'im.message.receive_v1' && push.managesCliProfile('default'),
-  });
-  larkEvents.start();
+  if (managedByHub) {
+    console.log('lark: managed by hub (local push and listeners disabled; set CALLI_NODE_STANDALONE_LARK=1 to override)');
+  } else {
+    manager.lark.start();
+    larkEvents = new LarkEvents(manager.lark, {
+      // The ambient CLI profile and the native WS must not compete for the same bot events.
+      shouldSkipEvent: key => key === 'im.message.receive_v1' && push.managesCliProfile('default'),
+    });
+    larkEvents.start();
+  }
   // Previews are served on a port of their own: the iframe needs an origin separate from the app
   // (see preview.ts). One port past the app's is the default; CALLI_PREVIEW_PORT picks another.
   const previewPort = Number(process.env.CALLI_PREVIEW_PORT) || config.port + 1;
@@ -295,6 +307,7 @@ async function main(): Promise<void> {
     // Open event streams keep the server from closing by itself; the socket goes now, so a hub
     // that looks does not take a stopped daemon for a running one.
     if (ownsSocket && config.socket) rmSync(config.socket, { force: true });
+    remoteEvents.dispose();
     hosts.dispose();
     relay?.stop();
     scheduler.dispose();
@@ -314,7 +327,7 @@ async function main(): Promise<void> {
     registry.dispose();
     machineUsage?.stop();
     workerReports.stop();
-    await larkEvents.dispose();
+    await larkEvents?.dispose();
     await manager.shutdown();
     await manager.personal.proactive.flush();
     terminals.dispose();

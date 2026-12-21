@@ -589,6 +589,7 @@ export interface FeishuLinkInfo {
   threadId: string;
   kind: FeishuLinkKind;
   at: number;
+  hostId?: string | null;
 }
 
 export interface LarkCommandSession {
@@ -1169,6 +1170,7 @@ export class Store {
     const columns = new Set((this.db.prepare('PRAGMA table_info(feishu_links)').all() as Array<{ name: string }>).map(c => c.name));
     if (!columns.has('app_id')) this.db.exec("ALTER TABLE feishu_links ADD COLUMN app_id TEXT NOT NULL DEFAULT ''");
     if (!columns.has('kind')) this.db.exec("ALTER TABLE feishu_links ADD COLUMN kind TEXT NOT NULL DEFAULT 'thread'");
+    if (!columns.has('host_id')) this.db.exec('ALTER TABLE feishu_links ADD COLUMN host_id TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS feishu_links_thread ON feishu_links (thread_id, at)');
     this.db.exec('CREATE INDEX IF NOT EXISTS feishu_links_app_at ON feishu_links (app_id, at)');
     this.db.exec('CREATE TABLE IF NOT EXISTS feishu_seen (message_id TEXT PRIMARY KEY, at INTEGER NOT NULL)');
@@ -1212,23 +1214,24 @@ export class Store {
     messageId: string,
     chatId: string | null,
     threadId: string,
-    opts: { appId?: string; kind?: FeishuLinkKind } | string = {},
+    opts: { appId?: string; kind?: FeishuLinkKind; hostId?: string | null } | string = {},
   ): void {
     this.feishuTables();
     const appId = typeof opts === 'string' ? opts : opts.appId ?? '';
     const kind = typeof opts === 'string' ? 'thread' : opts.kind ?? 'thread';
+    const hostId = typeof opts === 'string' ? null : (opts.hostId && opts.hostId !== 'local' ? opts.hostId : null);
     const now = Date.now();
-    this.db.prepare(`INSERT INTO feishu_links (message_id, chat_id, thread_id, at, app_id, kind)
-      VALUES (?, ?, ?, ?, ?, ?)
+    this.db.prepare(`INSERT INTO feishu_links (message_id, chat_id, thread_id, at, app_id, kind, host_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(message_id) DO UPDATE SET chat_id = excluded.chat_id, thread_id = excluded.thread_id,
-        at = excluded.at, app_id = excluded.app_id, kind = excluded.kind`)
-      .run(messageId, chatId, threadId, now, appId, kind);
+        at = excluded.at, app_id = excluded.app_id, kind = excluded.kind, host_id = excluded.host_id`)
+      .run(messageId, chatId, threadId, now, appId, kind, hostId);
     this.pruneFeishuLinks(appId, now);
   }
   larkLinkInfo(messageId: string, appId = ''): FeishuLinkInfo | null {
     this.feishuTables();
-    const select = (scope: string) => this.db.prepare('SELECT message_id, app_id, chat_id, thread_id, kind, at FROM feishu_links WHERE message_id = ? AND app_id = ? AND at >= ?')
-      .get(messageId, scope, Date.now() - 30 * 86_400_000) as { message_id: string; app_id: string; chat_id: string | null; thread_id: string; kind: string; at: number } | undefined;
+    const select = (scope: string) => this.db.prepare('SELECT message_id, app_id, chat_id, thread_id, kind, at, host_id FROM feishu_links WHERE message_id = ? AND app_id = ? AND at >= ?')
+      .get(messageId, scope, Date.now() - 30 * 86_400_000) as { message_id: string; app_id: string; chat_id: string | null; thread_id: string; kind: string; at: number; host_id: string | null } | undefined;
     // Rows created before app scoping have app_id=''. They remain usable by the first app that
     // references them; rows explicitly owned by another app never fall through here.
     const row = select(appId) ?? (appId ? select('') : undefined);
@@ -1236,6 +1239,7 @@ export class Store {
     return {
       messageId: row.message_id, appId: row.app_id, chatId: row.chat_id,
       threadId: row.thread_id, kind: row.kind === 'multi' ? 'multi' : 'thread', at: row.at,
+      hostId: row.host_id ?? null,
     };
   }
   larkThreadOf(messageId: string, appId = ''): string | null {

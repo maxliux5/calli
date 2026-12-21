@@ -90,11 +90,24 @@ export class RelayLink {
   private ws: WebSocket | null = null;
   private ping: NodeJS.Timeout | null = null;
   private readonly tasks = new Map<string, Task>();
+  private readonly statusListeners = new Set<(status: 'online' | 'offline') => void>();
 
   constructor(
     readonly id: string,
     private tokenHash: string,
   ) {}
+
+  /** Subscribe to online/offline transitions for this machine link. */
+  onStatusChange(listener: (status: 'online' | 'offline') => void): () => void {
+    this.statusListeners.add(listener);
+    return () => { this.statusListeners.delete(listener); };
+  }
+
+  private emitStatus(status: 'online' | 'offline'): void {
+    for (const listener of [...this.statusListeners]) {
+      try { listener(status); } catch { /* listener errors must not break the relay link */ }
+    }
+  }
 
   /** Whether `secret` is this machine's. */
   owns(secret: string): boolean {
@@ -123,9 +136,11 @@ export class RelayLink {
       if (msg.type !== 'hello' || this.ws !== ws) return;
       this.version = typeof msg.version === 'string' ? msg.version.slice(0, 40) : undefined;
       this.hostname = typeof msg.hostname === 'string' ? msg.hostname.slice(0, 120) : undefined;
+      const prev = this.status;
       this.status = 'online';
       this.code = undefined;
       this.error = undefined;
+      if (prev !== 'online') this.emitStatus('online');
       // Whatever came in while it was away is waiting for it.
       if (this.tasks.size) this.wake();
     });
@@ -284,10 +299,12 @@ export class RelayLink {
     this.ws = null;
     if (this.ping) clearInterval(this.ping);
     this.ping = null;
-    if (this.status === 'online') {
+    const wasOnline = this.status === 'online';
+    if (wasOnline) {
       this.status = 'offline';
       this.code = 'relay_lost';
       this.error = 'the machine closed its connection';
+      this.emitStatus('offline');
     }
     for (const [id, task] of this.tasks) if (!task.claimed) this.drop(id, new HttpError(502, 'this machine is not connected', { code: 'host_offline' }));
   }

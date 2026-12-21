@@ -36,6 +36,8 @@ export interface HostRegistryOptions {
 export class HostRegistry {
   private readonly entries = new Map<string, HostEntry>();
   private readonly relays = new Map<string, RelayLink>();
+  private readonly relayOff = new Map<string, () => void>();
+  private readonly statusListeners = new Set<(host: HostInfo) => void>();
   readonly relay = new RelayServer(() => this.relays.values());
   private readonly file: string | null;
 
@@ -49,7 +51,7 @@ export class HostRegistry {
           if (h && typeof h.id === 'string' && typeof h.tokenHash === 'string' && (!h.transport || h.transport === 'relay')) {
             const entry: HostEntry = { id: h.id, label: typeof h.label === 'string' && h.label ? h.label : h.id, tokenHash: h.tokenHash };
             this.entries.set(h.id, entry);
-            this.relays.set(h.id, new RelayLink(h.id, h.tokenHash));
+            this.attachRelay(entry, new RelayLink(h.id, h.tokenHash));
           } else if (h && (h.transport === 'ssh' || typeof h.target === 'string' || typeof h.socket === 'string')) {
             legacy = true;
           }
@@ -65,6 +67,18 @@ export class HostRegistry {
     return [...this.entries.values()].map((entry) => this.info(entry));
   }
 
+  /** Returns the current info for a registered host, or null if not registered. */
+  infoOf(id: string): HostInfo | null {
+    const entry = this.entries.get(id);
+    return entry ? this.info(entry) : null;
+  }
+
+  /** Subscribe to online/offline transitions across all registered machines. */
+  onStatusChange(listener: (host: HostInfo) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => { this.statusListeners.delete(listener); };
+  }
+
   /** Creates a join token without contacting the node. */
   add(input: { label?: unknown }): HostInfo & { token: string } {
     const label = typeof input?.label === 'string' ? input.label.trim().slice(0, 60) : '';
@@ -73,15 +87,21 @@ export class HostRegistry {
     const { token, hash } = newJoinToken(id);
     const entry: HostEntry = { id, label, tokenHash: hash };
     this.entries.set(id, entry);
-    this.relays.set(id, new RelayLink(id, hash));
+    this.attachRelay(entry, new RelayLink(id, hash));
     this.save();
     return { ...this.info(entry), token };
   }
 
   remove(id: string): void {
-    if (!this.entries.delete(id)) throw new HttpError(404, 'machine not found');
+    const entry = this.entries.get(id);
+    if (!entry) throw new HttpError(404, 'machine not found');
+    const info = this.info(entry);
+    this.entries.delete(id);
+    this.relayOff.get(id)?.();
+    this.relayOff.delete(id);
     this.relays.get(id)?.stop();
     this.relays.delete(id);
+    this.emitStatus({ ...info, status: 'offline' });
     this.save();
   }
 
@@ -111,6 +131,30 @@ export class HostRegistry {
     const relay = this.relays.get(id);
     if (!relay) return Promise.reject(new HttpError(404, 'machine not found'));
     return this.callRelay<T>(relay, method, path, body);
+  }
+
+  /** Opens a streaming GET response (such as `/api/stream` SSE) through the node's relay. */
+  async stream(
+    id: string,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: NodeJS.ReadableStream }> {
+    const relay = this.relays.get(id);
+    if (!relay) throw new HttpError(404, 'machine not found');
+    const up = await relay.request({ method: 'GET', path, headers: { accept: 'text/event-stream' } }, null, signal);
+    if (signal) {
+      const onAbort = () => up.body.destroy();
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+        const cleanup = () => signal.removeEventListener('abort', onAbort);
+        up.body.once('end', cleanup);
+        up.body.once('close', cleanup);
+        up.body.once('error', cleanup);
+      }
+    }
+    return { status: up.status, headers: up.headers, body: up.body };
   }
 
   /** The caller checks the desktop ticket before forwarding the WebSocket handshake. */
@@ -159,7 +203,26 @@ export class HostRegistry {
   }
 
   dispose(): void {
+    for (const off of this.relayOff.values()) off();
+    this.relayOff.clear();
     for (const relay of this.relays.values()) relay.stop();
+    this.statusListeners.clear();
+  }
+
+  private attachRelay(entry: HostEntry, relay: RelayLink): void {
+    this.relays.set(entry.id, relay);
+    const off = relay.onStatusChange(() => {
+      const current = this.entries.get(entry.id);
+      if (!current) return;
+      this.emitStatus(this.info(current));
+    });
+    this.relayOff.set(entry.id, off);
+  }
+
+  private emitStatus(host: HostInfo): void {
+    for (const listener of [...this.statusListeners]) {
+      try { listener(host); } catch { /* listener errors must not break host status propagation */ }
+    }
   }
 
   private info(entry: HostEntry): HostInfo {
