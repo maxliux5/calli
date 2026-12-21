@@ -2953,7 +2953,7 @@ export const zh = {
   'composer.removeNoteTitle': '移除注释',
   'composer.quotedImage': '图片',
   'composer.editNoteComment': '补充或编辑说明',
-  'composer.noteCommentPlaceholder': '给这张图补一句说明，回车确认…',
+  'composer.noteCommentPlaceholder': '补充一句说明，回车确认…',
   'composer.thisCollab': '已有成员',
   'composer.newMember': '新增智能体',
   'composer.createMember': '创建新成员，开始独立会话',

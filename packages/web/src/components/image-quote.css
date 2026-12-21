@@ -213,33 +213,63 @@
   object-fit: cover;
 }
 
-.note-edit-btn {
+.notes .note-strip {
+  align-items: center;
+}
+
+.notes .note-body {
+  cursor: pointer;
+  border-radius: var(--radius-xs);
+}
+
+.notes .note-body:hover:not(.editing) .note-quote {
+  color: var(--text);
+}
+
+.notes .note-body.editing {
+  cursor: text;
+}
+
+.notes .note-actions {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+}
+
+.note-edit-btn,
+.notes .quote-remove {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
   width: 24px;
   height: 24px;
+  margin: 0;
   padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--faint);
+  color: var(--muted);
   cursor: pointer;
 }
 
-.note-edit-btn:hover {
+.note-edit-btn:hover,
+.notes .quote-remove:hover {
   color: var(--text);
   background: var(--hover);
 }
 
 .note-edit-input {
+  box-sizing: border-box;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   height: 26px;
   margin-top: 2px;
   padding: 0 7px;
   border: 1px solid var(--accent);
-  border-radius: 5px;
+  border-radius: var(--radius-xs);
   background: var(--bg);
   color: var(--text);
   font: inherit;
@@ -248,9 +278,15 @@
 }
 
 @media (max-width: 720px) {
-  .note-edit-btn {
+  .note-edit-btn,
+  .notes .quote-remove {
     width: 32px;
     height: 32px;
+  }
+
+  .note-edit-input {
+    height: 32px;
+    font-size: 16px;
   }
 }
 

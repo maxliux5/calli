@@ -2950,7 +2950,7 @@ export const ja: Messages = {
   'composer.removeNoteTitle': '注釈を削除',
   'composer.quotedImage': '画像',
   'composer.editNoteComment': 'コメントを追加・編集',
-  'composer.noteCommentPlaceholder': '画像のメモを入力して Enter…',
+  'composer.noteCommentPlaceholder': 'コメントを入力して Enter…',
   'composer.thisCollab': '既存のメンバー',
   'composer.newMember': '新しいエージェント',
   'composer.createMember': '新しいメンバーとして別の会話を開始',

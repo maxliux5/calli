@@ -2954,7 +2954,7 @@ export const en: Messages = {
   'composer.removeNoteTitle': 'Remove note',
   'composer.quotedImage': 'Image',
   'composer.editNoteComment': 'Add or edit comment',
-  'composer.noteCommentPlaceholder': 'Add a note for this image, press Enter…',
+  'composer.noteCommentPlaceholder': 'Add a comment for this note, press Enter…',
   'composer.thisCollab': 'Existing members',
   'composer.newMember': 'New agent',
   'composer.createMember': 'Create a member with a separate conversation',
