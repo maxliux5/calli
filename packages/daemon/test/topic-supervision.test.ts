@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
@@ -22,6 +22,7 @@ import type {
   UserInputRequest,
 } from '../src/adapters/types.js';
 import { AttachmentStore } from '../src/attachments.js';
+import { AgyAdapter } from '../src/adapters/agy.js';
 import { BorrowingService } from '../src/borrowing.js';
 import { borrowingServer } from '../src/borrowing-server.js';
 import { CoordinationManager, coordinationServer } from '../src/coordination.js';
@@ -58,6 +59,7 @@ const CAPS: AgentCapabilities = {
 
 interface ScriptedHooks {
   onTurn?: (sessionId: string, input: TurnInput, hooks: TurnHooks, signal: AbortSignal) => Promise<TurnResult>;
+  onSilentFinish?: (action: 'request' | 'disarm') => void;
 }
 
 function makeScriptedAdapter(
@@ -66,11 +68,12 @@ function makeScriptedAdapter(
   adapterOpts: {
     capabilities?: Partial<AgentCapabilities>;
     models?: Array<{ id: string; label: string; efforts?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'>; isDefault?: boolean }>;
+    silentFinishShortCircuit?: boolean;
   } = {},
 ): AgentAdapter {
   let nextSeq = 0;
   const capabilities: AgentCapabilities = { ...CAPS, ...(adapterOpts.capabilities ?? {}) };
-  return {
+  const adapter: AgentAdapter & { silentFinishShortCircuit?: boolean } = {
     id,
     label: id,
     capabilities,
@@ -94,6 +97,8 @@ function makeScriptedAdapter(
         async cancel() {
           activeAbort?.abort();
         },
+        requestSilentFinish() { script.onSilentFinish?.('request'); },
+        cancelSilentFinish() { script.onSilentFinish?.('disarm'); },
         async close() {
           activeAbort?.abort();
         },
@@ -101,6 +106,8 @@ function makeScriptedAdapter(
     },
     resumeCommand(sessionId: string) { return `fake --resume ${sessionId}`; },
   };
+  if (adapterOpts.silentFinishShortCircuit) adapter.silentFinishShortCircuit = true;
+  return adapter;
 }
 
 async function waitFor<T>(fn: () => T | Promise<T>, timeoutMs = 6000): Promise<NonNullable<T>> {
@@ -119,11 +126,13 @@ async function setupHarness(
     extraAgent?: boolean;
     extraAgentOpts?: Parameters<typeof makeScriptedAdapter>[2];
     mainAgentOpts?: Parameters<typeof makeScriptedAdapter>[2];
+    extraAdapters?: Record<string, AgentAdapter>;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-topic-sup-'));
   const adapters = new Map<string, AgentAdapter>([['fake', makeScriptedAdapter('fake', script, opts.mainAgentOpts)]]);
   if (opts.extraAgent) adapters.set('fake-b', makeScriptedAdapter('fake-b', script, opts.extraAgentOpts));
+  for (const [id, adapter] of Object.entries(opts.extraAdapters ?? {})) adapters.set(id, adapter);
   const store = new Store(join(dir, 'data'));
   const manager = new ThreadManager(store, adapters, [dir], new AttachmentStore(dir));
   const toolsSock = join(dir, 'tools.sock');
@@ -888,6 +897,82 @@ test('continuous watch wakes main thread on branch block, deduplicates, supports
     assert.equal(h.manager.topicSupervision.view(main.id), null);
   } finally {
     await h.close();
+  }
+});
+
+test('silent supervision finish arms the adapter cancel and still ends the turn quietly without an error card', async () => {
+  const calls: string[] = [];
+  let release!: (result: TurnResult) => void;
+  let announceEntered!: () => void;
+  const entered = new Promise<void>(resolve => { announceEntered = resolve; });
+  const h = await setupHarness({
+    async onTurn() {
+      announceEntered();
+      return new Promise<TurnResult>(resolve => { release = resolve; });
+    },
+    onSilentFinish: action => calls.push(action),
+  }, { mainAgentOpts: { silentFinishShortCircuit: true } });
+  try {
+    const thread = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '静默督办 Lead' });
+    const started = await h.manager.startTurn(thread.id, { text: 'SILENT_FINISH_WIRING', fromUser: false, scheduled: true });
+    assert.ok('turnId' in started);
+    await entered;
+
+    h.manager.topicSupervision.finish(thread.id, { visibility: 'silent', summary: '安静巡检完成' });
+    h.manager.topicSupervision.finish(thread.id, { visibility: 'user', summary: '改为可见收尾' });
+    h.manager.topicSupervision.finish(thread.id, { visibility: 'silent', summary: '最终仍静默' });
+    assert.deepEqual(calls, ['request', 'disarm', 'request'], 'visible finish promotes/disarms; a later silent finish re-arms');
+
+    release({ stopReason: 'end_turn' });
+    const done = await waitFor(() => h.store.listEventsOfType(thread.id, 'turn.done')
+      .find(event => event.turnId === started.turnId));
+    assert.equal(done.data.stopReason, 'end_turn');
+    assert.equal(done.data.quiet, true);
+    assert.equal(done.data.wasCancelled, undefined);
+    assert.equal(h.store.listEventsOfType(thread.id, 'turn.error').length, 0);
+    const actions = h.store.listEventsOfType(thread.id, 'supervision.action');
+    assert.equal(actions.filter(event => event.data.action === 'finish' && event.data.visibility === 'silent').length, 2);
+  } finally {
+    release?.({ stopReason: 'cancelled' });
+    await h.close();
+  }
+});
+
+test('real related finish CLI arms fake agy cancel and stores a quiet normal turn.done', { timeout: 25_000 }, async () => {
+  const logDir = mkdtempSync(join(tmpdir(), 'calli-agy-chain-rpc-'));
+  const rpcLog = join(logDir, 'rpc.jsonl');
+  const agy = new AgyAdapter([process.execPath, join(here, 'fixtures/fake-agy.mjs')], {
+    FAKE_AGY_RPC_LOG: rpcLog,
+    FAKE_AGY_SILENT_FINISH_HOLD_MS: '3000',
+  });
+  const h = await setupHarness({}, { extraAdapters: { agy } });
+  try {
+    const thread = await h.manager.createThread({
+      agent: 'agy', cwd: h.dir, title: '真实 CLI 静默督办', permissionMode: 'ask',
+    });
+    const started = await h.manager.startTurn(thread.id, {
+      text: 'SILENT_FINISH_TAIL_ERROR', fromUser: false, scheduled: true,
+    });
+    assert.ok('turnId' in started);
+    await waitFor(() => h.store.listEventsOfType(thread.id, 'tool.start')
+      .some(event => event.data.id === 'sf-finish'));
+
+    const finished = await h.runCli(
+      ['related', 'finish', '--visibility', 'silent', '--summary', '真实 CLI 静默完成'],
+      h.borrowing.environment(thread.id)!,
+    );
+    assert.equal(finished.visibility, 'silent');
+
+    const done = await waitFor(() => h.store.listEventsOfType(thread.id, 'turn.done')
+      .find(event => event.turnId === started.turnId), 8_000);
+    assert.equal(done.data.stopReason, 'end_turn');
+    assert.equal(done.data.quiet, true);
+    assert.equal(h.store.listEventsOfType(thread.id, 'turn.error').length, 0);
+    const calls = readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    assert.equal(calls.filter(call => call.method === 'session/cancel' && call.params?._meta?.path === 'silent_finish').length, 1);
+  } finally {
+    await h.close();
+    rmSync(logDir, { recursive: true, force: true });
   }
 });
 

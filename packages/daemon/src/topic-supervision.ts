@@ -3094,6 +3094,9 @@ export class TopicSupervision {
       summary,
       at: now,
     });
+    // The finish event is durably stored at this point. Agy may now cancel its unnecessary
+    // full-context tail generation once all sibling tools and human requests have cleared.
+    this.manager.noteSupervisionFinish(owner, turnId, visibility);
     let pushed: PushRecord | null = null;
     if (visibility === 'user' && !isPureWorkerBranch(this.store.getThread(owner)) && !this.wasSupervisorPushed(owner, turnId)) {
       const listing = this.enrichRelated(owner, this.manager.forkFamilyList(owner));

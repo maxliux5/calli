@@ -84,19 +84,22 @@ test('compaction settings default safely and reject invalid values with HTTP 400
   }
 });
 
-test('idle compaction needs both limits, an unattended message and a known human timestamp', () => {
-  assert.equal(decideCompaction(decisionInput())?.trigger, 'idle-unattended');
-  assert.equal(decideCompaction(decisionInput({ lastHumanAt: now - 29 * minute })), null, '29 minutes is not idle');
-  assert.equal(decideCompaction(decisionInput({ context: context(299_999) })), null, 'token threshold is inclusive');
-  assert.equal(decideCompaction(decisionInput({ context: context(null) })), null, 'unknown context never triggers');
-  assert.equal(decideCompaction(decisionInput({ context: null })), null);
-  assert.equal(decideCompaction(decisionInput({ lastHumanAt: null })), null, 'unknown idle start stays conservative');
-  assert.equal(decideCompaction(decisionInput({ human: true })), null, 'a person speaking is not unattended delivery');
-  assert.equal(decideCompaction(decisionInput({ supportsCompact: false })), null);
-  assert.equal(decideCompaction(decisionInput({ busy: true })), null);
-  assert.equal(decideCompaction(decisionInput({ slashCommand: true })), null);
-  assert.equal(decideCompaction(decisionInput({ circuitOpen: true })), null);
-  assert.equal(decideCompaction(decisionInput({ settings: { ...DEFAULT_COMPACTION_SETTINGS, enabled: false } })), null);
+test('idle compaction needs main/lead, both limits, an unattended message and a known human timestamp', () => {
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true }))?.trigger, 'idle-unattended');
+  assert.equal(decideCompaction(decisionInput()), null, 'a one-off branch never gets idle compaction');
+  assert.equal(decideCompaction(decisionInput({ context: context(500_000) })), null,
+    'a one-off branch is excluded even above the soft-cap token threshold');
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, lastHumanAt: now - 29 * minute })), null, '29 minutes is not idle');
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, context: context(299_999) })), null, 'token threshold is inclusive');
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, context: context(null) })), null, 'unknown context never triggers');
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, context: null })), null);
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, lastHumanAt: null })), null, 'unknown idle start stays conservative');
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, human: true })), null, 'a person speaking is not unattended delivery');
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, supportsCompact: false })), null);
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, busy: true })), null);
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, slashCommand: true })), null);
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, circuitOpen: true })), null);
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, settings: { ...DEFAULT_COMPACTION_SETTINGS, enabled: false } })), null);
 });
 
 test('soft cap applies only to main/lead conversations; ordinary child threads are untouched', () => {
@@ -130,7 +133,7 @@ test('two consecutive ineffective compactions open the circuit; one effective ru
   assert.equal(state.circuitOpen, true);
   assert.equal(state.reasonCode, COMPACTION_LOOP_REASON);
   assert.equal(state.lastCompactedSeq, 11);
-  assert.equal(decideCompaction(decisionInput({ circuitOpen: governor.status(thread).circuitOpen })), null);
+  assert.equal(decideCompaction(decisionInput({ isMainOrLead: true, circuitOpen: governor.status(thread).circuitOpen })), null);
 
   governor.resetManual(thread);
   assert.equal(governor.status(thread).circuitOpen, false);
@@ -570,11 +573,14 @@ test('manager compacts before an idle unattended turn, does not reset the human 
   try {
     assert.equal(ok.manager.autoCompactTimeoutMs, AUTO_COMPACT_TIMEOUT_MS);
     seedThread(ok.store, '11111111-1111-4111-8111-111111111111', 300_000, ok.workdir);
+    ok.manager.personal.router.adopt('11111111-1111-4111-8111-111111111111');
     const humanAt = Date.now() - 31 * minute;
     ok.manager.autoCompact.noteHuman('11111111-1111-4111-8111-111111111111', humanAt);
     await ok.manager.startTurn('11111111-1111-4111-8111-111111111111', { text: 'wake up', scheduled: true });
     await waitForTurn(ok.store, '11111111-1111-4111-8111-111111111111');
-    assert.deepEqual(ok.prompts.map(text => text.startsWith('/compact') ? '/compact' : 'wake up'), ['/compact', 'wake up']);
+    assert.equal(compactPromptCount(ok), 1);
+    assert.equal(ok.prompts.length, 2);
+    assert.ok(ok.prompts.some(text => text.includes('wake up')));
     assert.equal(ok.manager.autoCompact.status('11111111-1111-4111-8111-111111111111').lastHumanAt, humanAt, 'unattended delivery leaves the idle clock alone');
     const compactTurn = ok.store.listEventsOfType('11111111-1111-4111-8111-111111111111', 'turn.started').find(event => event.data.autoCompact === true);
     assert.equal(compactTurn?.data.background, true);
@@ -587,6 +593,7 @@ test('manager compacts before an idle unattended turn, does not reset the human 
   const failed = await harness({ compact: 'error' });
   try {
     seedThread(failed.store, '22222222-2222-4222-8222-222222222222', 300_000, failed.workdir);
+    failed.manager.personal.router.adopt('22222222-2222-4222-8222-222222222222');
     failed.manager.autoCompact.noteHuman('22222222-2222-4222-8222-222222222222', Date.now() - 31 * minute);
     await failed.manager.startTurn('22222222-2222-4222-8222-222222222222', { text: 'must arrive', proactive: true });
     await waitForTurn(failed.store, '22222222-2222-4222-8222-222222222222');
@@ -625,6 +632,39 @@ test('manager applies the soft cap to the Router main thread but not an ordinary
     await h.manager.startTurn(parent, { text: 'lead', fromUser: true });
     await waitForTurn(h.store, parent);
     assert.ok(h.prompts.slice(parentStart).includes('/compact'), 'a parent with a supervised branch gets the lead soft cap');
+  } finally {
+    await h.close();
+  }
+});
+
+test('manager idle compaction skips one-off branches but runs for the main thread and supervision leads', async () => {
+  const h = await harness();
+  const ordinary = 'a0000000-0000-4000-8000-000000000001';
+  const main = 'a0000000-0000-4000-8000-000000000002';
+  const lead = 'a0000000-0000-4000-8000-000000000003';
+  const child = 'a0000000-0000-4000-8000-000000000004';
+  try {
+    for (const id of [ordinary, main, lead]) {
+      seedThread(h.store, id, 300_000, h.workdir);
+      h.manager.autoCompact.noteHuman(id, Date.now() - 31 * minute);
+    }
+    h.manager.personal.router.adopt(main);
+    h.store.createThread({ id: child, agent: 'fake', cwd: h.workdir, title: 'worker', permissionMode: 'auto_edit',
+      model: null, effort: null, forkedFrom: lead, forkGroup: lead, supervised: true });
+
+    const runIdleWake = async (id: string, text: string) => {
+      const before = compactPromptCount(h);
+      await h.manager.startTurn(id, { text, scheduled: true });
+      await waitForTurn(h.store, id);
+      return compactPromptCount(h) - before;
+    };
+
+    assert.equal(await runIdleWake(ordinary, 'wake ordinary'), 0,
+      'an idle one-off branch does not spend tokens on compaction');
+    assert.equal(await runIdleWake(main, 'wake main'), 1,
+      'the main thread still compacts at the lower idle threshold');
+    assert.equal(await runIdleWake(lead, 'wake lead'), 1,
+      'a supervision lead still compacts at the lower idle threshold');
   } finally {
     await h.close();
   }

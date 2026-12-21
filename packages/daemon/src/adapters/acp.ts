@@ -287,6 +287,18 @@ export function modelsFromConfig(configOptions: ConfigOption[] | undefined): Mod
   }));
 }
 
+/** A cancel or empty final generation caused by stopping after a successful silent finish. */
+export function isSilentFinishTailNoise(message: string): boolean {
+  const text = String(message ?? '').trim();
+  if (!text || /\b(?:cancel(?:led|ed)?|interrupt(?:ed)?|abort(?:ed)?)\b/i.test(text)) return true;
+  return /response encountered a generation error|no response returned\.?|thinking-only empty repl(?:y|ies)/i.test(text);
+}
+
+export interface AcpTurnResult extends TurnResult {
+  /** The turn was ended by the automatic silent-finish cancel, not by the user. */
+  silentFinish?: true;
+}
+
 /** A live ACP session bound to one thread. */
 export class AcpSession implements AgentSession {
   private manualCompaction = false;
@@ -307,6 +319,14 @@ export class AcpSession implements AgentSession {
   private readonly finishedTools = new Set<string>();
   /** Approval/elicitation requests waiting for a person in the prompted turn. */
   private pendingRequests = 0;
+  /** A durable silent `related finish` has armed the tail short-circuit for this turn. */
+  private silentFinishReady = false;
+  /** The automatic cancel was sent; its stop result is a normal silent turn end. */
+  private silentStopping = false;
+  /** A hub/user stop won over the automatic short-circuit and must stay a real cancellation. */
+  private externalCancel = false;
+  /** Any failed tool blocks the short-circuit until the next prompted turn. */
+  private turnToolFailed = false;
   private sessionHooks?: SessionHooks;
   /**
    * Work the agent started between prompts, e.g. Claude Code waking up when a background task
@@ -433,6 +453,7 @@ export class AcpSession implements AgentSession {
         const untrackedQuietUpdate = value.sessionUpdate === 'tool_call_update' && !this.activeTools.has(id)
           && status !== 'pending' && status !== 'in_progress';
         if (terminal) {
+          if (status === 'failed') this.turnToolFailed = true;
           this.activeTools.delete(id);
           this.finishedTools.add(id);
         } else if (!untrackedQuietUpdate) {
@@ -444,6 +465,7 @@ export class AcpSession implements AgentSession {
           });
         }
       }
+      if (terminal) this.maybeShortCircuitSilentFinish();
     }
     const modeUpdate = update as any;
     if (modeUpdate?.sessionUpdate === 'config_option_update') {
@@ -551,6 +573,7 @@ export class AcpSession implements AgentSession {
         this.scheduleBackgroundIdle();
       } else if (this.hooks === promptedHooks) {
         this.pendingRequests = Math.max(0, this.pendingRequests - 1);
+        this.scheduleSilentFinishCheck();
       }
     }
   }
@@ -590,6 +613,7 @@ export class AcpSession implements AgentSession {
         this.scheduleBackgroundIdle();
       } else if (this.hooks === promptedHooks) {
         this.pendingRequests = Math.max(0, this.pendingRequests - 1);
+        this.scheduleSilentFinishCheck();
       }
     }
   }
@@ -687,14 +711,17 @@ export class AcpSession implements AgentSession {
 
   isAlive(): boolean { return !this.peer.isClosed; }
 
-  async prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
+  async prompt(input: TurnInput, hooks: TurnHooks): Promise<AcpTurnResult> {
     this.manualCompaction = isCompaction(input.text);
     try {
-      return await (this.manualCompaction ? trackCompaction(hooks, () => this.promptInternal(input, hooks)) : this.promptInternal(input, hooks));
+      const result = this.manualCompaction
+        ? await trackCompaction(hooks, () => this.promptInternal(input, hooks))
+        : await this.promptInternal(input, hooks);
+      return result as AcpTurnResult;
     } finally { this.manualCompaction = false; }
   }
 
-  private async promptInternal(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
+  private async promptInternal(input: TurnInput, hooks: TurnHooks): Promise<AcpTurnResult> {
     const start = Date.now();
     this.nativeThinking = false;
     const emit = (sample: UsageSample) => hooks.emit({ type: 'usage.sample', data: { ...sample } });
@@ -710,6 +737,10 @@ export class AcpSession implements AgentSession {
     this.activeTools.clear();
     this.finishedTools.clear();
     this.pendingRequests = 0;
+    this.silentFinishReady = false;
+    this.silentStopping = false;
+    this.externalCancel = false;
+    this.turnToolFailed = false;
     this.hooks = hooks;
     this.activeLive = live ?? null;
     this.costBefore = this.costReading;
@@ -729,9 +760,18 @@ export class AcpSession implements AgentSession {
         ? { amount: this.costReading.amount - this.costBefore.amount, currency: this.costReading.currency, estimated: true } : undefined;
       samples = acpUsage(res, `prompt-${++this.usageId}`, cost);
       const stop = String(res?.stopReason ?? 'end_turn');
-      return { stopReason: stop === 'cancelled' ? 'cancelled' : 'end_turn' };
+      if (stop === 'cancelled') {
+        return this.silentStopping && !this.externalCancel
+          ? { stopReason: 'end_turn', silentFinish: true }
+          : { stopReason: 'cancelled' };
+      }
+      return { stopReason: 'end_turn', ...(this.silentStopping && !this.externalCancel ? { silentFinish: true as const } : {}) };
     } catch (err) {
-      return { stopReason: 'error', error: err instanceof Error ? err.message : String(err) };
+      const message = err instanceof Error ? err.message : String(err);
+      if (this.silentStopping && !this.externalCancel && isSilentFinishTailNoise(message)) {
+        return { stopReason: 'end_turn', silentFinish: true };
+      }
+      return { stopReason: 'error', error: message };
     } finally {
       submitted();
       await this.updateQueue;
@@ -745,7 +785,44 @@ export class AcpSession implements AgentSession {
       this.activeTools.clear();
       this.finishedTools.clear();
       this.pendingRequests = 0;
+      this.silentFinishReady = false;
+      this.silentStopping = false;
+      this.externalCancel = false;
+      this.turnToolFailed = false;
     }
+  }
+
+  /**
+   * Arms the short-circuit after `related finish --visibility silent` has been durably recorded.
+   * The finish tool itself is still active at this point; its terminal update calls the check.
+   */
+  requestSilentFinish(): void {
+    if (!this.hooks || this.externalCancel || this.turnToolFailed) return;
+    this.silentFinishReady = true;
+    this.maybeShortCircuitSilentFinish();
+  }
+
+  /** A later visible finish promotes this turn, so the normal final generation must continue. */
+  cancelSilentFinish(): void {
+    this.silentFinishReady = false;
+  }
+
+  private maybeShortCircuitSilentFinish(): void {
+    if (!this.silentFinishReady || this.silentStopping || this.externalCancel || this.turnToolFailed) return;
+    // Waiting for every live tool includes the finish command and any parallel sibling. A pending
+    // approval/question stays open, and its resolution re-enters this check.
+    if (!this.hooks || this.pendingRequests > 0 || this.activeTools.size > 0) return;
+    this.silentStopping = true;
+    this.peer.notify('session/cancel', {
+      sessionId: this.agentSessionId,
+      _meta: { path: 'silent_finish' },
+    });
+  }
+
+  /** Let the approval response reach the agent before a cancel notification can overtake it. */
+  private scheduleSilentFinishCheck(): void {
+    const timer = setTimeout(() => this.maybeShortCircuitSilentFinish(), 0);
+    timer.unref?.();
   }
 
   isWaitingOnlyOnSchedule(): boolean {
@@ -755,6 +832,10 @@ export class AcpSession implements AgentSession {
 
   async cancel(): Promise<void> {
     await this.submission;
+    // This is an external stop (person, queue preemption, shutdown), never the automatic silent
+    // finish notification, which is sent directly above. It must remain a real cancellation.
+    if (this.hooks) this.externalCancel = true;
+    this.silentFinishReady = false;
     this.peer.notify('session/cancel', { sessionId: this.agentSessionId });
     // An interrupted cycle may never report its cost; the turn ends with the request.
     if (!this.hooks) this.finishBackground('cancelled');

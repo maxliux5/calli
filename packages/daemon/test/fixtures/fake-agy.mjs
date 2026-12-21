@@ -93,6 +93,8 @@ if (args[0] !== 'acp') throw new Error('expected agy acp');
 const { DatabaseSync } = await import('node:sqlite');
 let conversation = 'agy-conv-1', model = 'default', effort, mode = 'default';
 let fullAccess = false, pending, waiting = false;
+/** Test hook: returns an error when a silent-finish cancel arrives before its safety conditions clear. */
+let cancelCheck = null;
 let stepIndex = 0;
 let transientThenAuthSeen = false;
 const out = obj => process.stdout.write(JSON.stringify(obj) + '\n');
@@ -195,6 +197,71 @@ function runTurn(text) {
     .split(/<calli-(?:coordination|team|tools|todo|progress)>/)[0]
     .trim();
   const isForkContinuation = text.includes('<calli-fork-anchor>');
+  // Adversarial silent-finish scenarios. The test arms requestSilentFinish when it sees the
+  // finish tool start, mirroring `calli related finish` reaching the daemon mid-tool.
+  if (body.includes('SILENT_FINISH_TAIL_ERROR')) {
+    waiting = true;
+    const finishHoldMs = Number(process.env.FAKE_AGY_SILENT_FINISH_HOLD_MS ?? 300);
+    update({ sessionUpdate: 'tool_call', toolCallId: 'sf-finish', name: 'run_command',
+      title: 'calli related finish --visibility silent', kind: 'execute', status: 'in_progress' });
+    setTimeout(() => {
+      if (!waiting) return;
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'sf-finish', status: 'completed', rawOutput: '{"visibility":"silent"}' });
+      setTimeout(() => {
+        if (!waiting) return;
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text',
+          text: '\n⚠ API error (attempt 2): UNAVAILABLE (code 503): generation failed after silent finish\n' } });
+        result({ status: 'SUCCESS' });
+      }, 500);
+    }, finishHoldMs);
+    return;
+  }
+  if (body.includes('SILENT_FINISH_SIBLING')) {
+    waiting = true;
+    let siblingDone = false;
+    cancelCheck = () => siblingDone ? null : 'sibling tool still running';
+    update({ sessionUpdate: 'tool_call', toolCallId: 'sf-finish', name: 'run_command',
+      title: 'calli related finish --visibility silent', kind: 'execute', status: 'in_progress' });
+    update({ sessionUpdate: 'tool_call', toolCallId: 'sf-sibling', name: 'run_command',
+      title: 'calli related say', kind: 'execute', status: 'in_progress' });
+    setTimeout(() => {
+      if (!waiting) return;
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'sf-finish', status: 'completed', rawOutput: '{"visibility":"silent"}' });
+    }, 20);
+    setTimeout(() => {
+      if (!waiting) return;
+      siblingDone = true;
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'sf-sibling', status: 'completed', rawOutput: 'sent' });
+      // A promoted/disarmed turn still has a normal tail; an automatic cancel skips it.
+      setTimeout(() => {
+        if (!waiting) return;
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'visible tail' } });
+        result({ status: 'SUCCESS', response: 'visible tail' });
+      }, 50);
+    }, 140);
+    return;
+  }
+  if (body.includes('SILENT_FINISH_APPROVAL')) {
+    waiting = true;
+    let approvalDone = false;
+    cancelCheck = () => approvalDone ? null : 'approval request still pending';
+    update({ sessionUpdate: 'tool_call', toolCallId: 'sf-finish', name: 'run_command',
+      title: 'calli related finish --visibility silent', kind: 'execute', status: 'in_progress' });
+    const requestId = ++approvalId;
+    const answer = new Promise(resolve => approvals.set(requestId, resolve));
+    out({ jsonrpc: '2.0', id: requestId, method: 'session/request_permission', params: {
+      sessionId: conversation,
+      toolCall: { toolCallId: 'sf-approval', title: 'Approve sibling action' },
+      options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'reject', kind: 'reject_once', name: 'Reject' }],
+    } });
+    void answer.then(res => {
+      approvalDone = res.outcome?.optionId === 'allow';
+    });
+    setTimeout(() => {
+      if (waiting) update({ sessionUpdate: 'tool_call_update', toolCallId: 'sf-finish', status: 'completed', rawOutput: '{"visibility":"silent"}' });
+    }, 20);
+    return;
+  }
   if (process.env.FAKE_AGY_SCHEDULE_WAIT && body.includes('schedule-wait')) {
     update({ sessionUpdate: 'tool_call', toolCallId: `schedule-${stepIndex++}`, title: 'Run schedule', name: 'schedule', status: 'in_progress', rawInput: { DurationSeconds: 180 } });
     waiting = true;
@@ -513,7 +580,13 @@ createInterface({ input: process.stdin }).on('line', async line => {
       }
       runTurn(text); break;
     }
-    case 'session/cancel': if (waiting) result({ status: 'ERROR', error: 'interrupted' }); break;
+    case 'session/cancel': {
+      const rejection = cancelCheck?.();
+      cancelCheck = null;
+      if (rejection) out({ jsonrpc: '2.0', id: pending, error: { code: -32000, message: rejection } });
+      else if (waiting) result({ status: 'ERROR', error: 'interrupted' });
+      break;
+    }
     default: out({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Unknown method' } });
   }
 });

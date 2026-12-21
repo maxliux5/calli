@@ -2736,6 +2736,24 @@ export class ThreadManager {
     if (turnId) this.quietTurns.delete(turnId);
   }
 
+  /**
+   * Wires a durable `related finish` into the live adapter. Only adapters that explicitly implement
+   * the safe tail cancel opt in; a later visible finish promotes the turn and disarms a pending one.
+   */
+  noteSupervisionFinish(threadId: string, turnId: string | null, visibility: 'silent' | 'user'): void {
+    if (!turnId || this.running.get(threadId)?.turnId !== turnId) return;
+    const adapter = this.adapters.get(this.getThread(threadId).agent) as AgentAdapter & {
+      silentFinishShortCircuit?: boolean;
+    } | undefined;
+    if (adapter?.silentFinishShortCircuit !== true) return;
+    const session = this.sessions.get(threadId) as (AgentSession & {
+      requestSilentFinish?(): void;
+      cancelSilentFinish?(): void;
+    }) | undefined;
+    if (visibility === 'user') session?.cancelSilentFinish?.();
+    else if (!this.running.get(threadId)?.cancelRequested) session?.requestSilentFinish?.();
+  }
+
   notice(id: string, text: unknown, confirmation = false, proactive = false): StoredEvent {
     this.getThread(id);
     if (typeof text !== 'string' || !text.trim() || [...text].length > 500) throw new HttpError(400, 'notice text must contain 1–500 characters');
@@ -4934,8 +4952,11 @@ export class ThreadManager {
     const lastHumanAt = !human && tokens !== null && tokens >= settings.idleTokens
       ? this.persistedHumanAt(thread.id)
       : null;
-    const isMainOrLead = tokens !== null && settings.mainSoftWindowTokens > 0 && tokens >= settings.mainSoftWindowTokens
-      && this.isAutoCompactMainThread(thread);
+    // Role is independent of the soft-cap threshold: idleTokens is often lower, and an idle main
+    // thread must still qualify for idle compaction there.
+    const roleMayMatter = tokens !== null && (tokens >= settings.idleTokens
+      || (settings.mainSoftWindowTokens > 0 && tokens >= settings.mainSoftWindowTokens));
+    const isMainOrLead = roleMayMatter && this.isAutoCompactMainThread(thread);
     return decideCompaction({
       now,
       settings,

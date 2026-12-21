@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { AgyAdapter, cloneAgySession, parseAgyInlineError } from '../src/adapters/agy.js';
 import type { EmittedEvent } from '../src/events.js';
-import type { TurnHooks } from '../src/adapters/types.js';
+import type { AgentSession, TurnHooks } from '../src/adapters/types.js';
 const fixture = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
 
 test('agy ACP: settings and compact stay in one process, queries do not enter the conversation, old IDs resume', async () => {
@@ -391,6 +391,138 @@ test('agy ACP: trailing inline executor/provider error chunks surface as turn er
     assert.ok(!bgEvents.some(e => e.type === 'message.delta' && String(e.data.text).includes('agent executor error')));
   } finally {
     await s.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+type SilentFinishSession = AgentSession & {
+  requestSilentFinish?(): void;
+  cancelSilentFinish?(): void;
+};
+
+test('agy silent finish: adversarial tail errors disappear only after the automatic cancel; manual cancel stays cancelled', { timeout: 20_000 }, async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-silent-tail-'));
+  const rpcLog = join(cwd, 'rpc.jsonl');
+  const adapter = new AgyAdapter([process.execPath, fixture], { FAKE_AGY_RPC_LOG: rpcLog });
+  const session = await adapter.start({ cwd }) as SilentFinishSession;
+  const requestApproval = async () => ({ optionId: 'allow' as const });
+  const run = async (arm: 'silent' | 'manual' | null) => {
+    let announce!: () => void;
+    const seen = new Promise<void>(resolve => { announce = resolve; });
+    const events: EmittedEvent[] = [];
+    const pending = session.prompt({ text: 'SILENT_FINISH_TAIL_ERROR', images: [] }, {
+      emit: ev => {
+        events.push(ev);
+        if (ev.type === 'tool.start' && ev.data.id === 'sf-finish') announce();
+      },
+      requestApproval,
+    });
+    await seen;
+    if (arm === 'silent') session.requestSilentFinish?.();
+    if (arm === 'manual') {
+      session.requestSilentFinish?.();
+      await session.cancel();
+    }
+    return { result: await pending, events };
+  };
+  try {
+    // Without the short-circuit the fake really emits a framed API error after the finish tool.
+    const baseline = await run(null);
+    assert.equal(baseline.result.stopReason, 'error');
+    assert.match(baseline.result.error ?? '', /UNAVAILABLE \(code 503\)/);
+
+    const auto = await run('silent');
+    assert.equal(auto.result.stopReason, 'end_turn');
+    assert.equal((auto.result as { silentFinish?: boolean }).silentFinish, true);
+    assert.ok(!auto.events.some(ev => ev.type === 'message.delta' && String(ev.data.text).includes('UNAVAILABLE')),
+      'the cancelled error chunk is held back');
+
+    const manual = await run('manual');
+    assert.equal(manual.result.stopReason, 'cancelled', 'a real user stop after arming is not absorbed');
+
+    const calls = readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    const silentCancels = calls.filter(call => call.method === 'session/cancel' && call.params?._meta?.path === 'silent_finish');
+    assert.equal(silentCancels.length, 1);
+    assert.equal(calls.filter(call => call.method === 'session/cancel').length, 2);
+  } finally {
+    await session.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('agy silent finish: waits for a parallel sibling tool before cancelling', { timeout: 20_000 }, async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-silent-sibling-'));
+  const rpcLog = join(cwd, 'rpc.jsonl');
+  const adapter = new AgyAdapter([process.execPath, fixture], { FAKE_AGY_RPC_LOG: rpcLog });
+  const session = await adapter.start({ cwd }) as SilentFinishSession;
+  try {
+    let announce!: () => void;
+    const seen = new Promise<void>(resolve => { announce = resolve; });
+    const pending = session.prompt({ text: 'SILENT_FINISH_SIBLING', images: [] }, {
+      emit: ev => { if (ev.type === 'tool.start' && ev.data.id === 'sf-finish') announce(); },
+      requestApproval: async () => ({ optionId: 'allow' }),
+    });
+    await seen;
+    session.requestSilentFinish?.();
+    const result = await pending;
+    // The fixture rejects an early cancel with "sibling tool still running", which would surface
+    // as stopReason: 'error' instead of this normal silent end.
+    assert.equal(result.stopReason, 'end_turn');
+    assert.equal((result as { silentFinish?: boolean }).silentFinish, true);
+
+    // A later visible finish disarms the pending cancel, so the normal tail still runs.
+    let announcePromoted!: () => void;
+    const promotedSeen = new Promise<void>(resolve => { announcePromoted = resolve; });
+    const promotedPending = session.prompt({ text: 'SILENT_FINISH_SIBLING', images: [] }, {
+      emit: ev => { if (ev.type === 'tool.start' && ev.data.id === 'sf-finish') announcePromoted(); },
+      requestApproval: async () => ({ optionId: 'allow' }),
+    });
+    await promotedSeen;
+    session.requestSilentFinish?.();
+    session.cancelSilentFinish?.();
+    const promoted = await promotedPending;
+    assert.equal(promoted.stopReason, 'end_turn');
+    assert.equal((promoted as { silentFinish?: boolean }).silentFinish, undefined);
+
+    const calls = readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    assert.equal(calls.filter(call => call.method === 'session/cancel' && call.params?._meta?.path === 'silent_finish').length, 1);
+  } finally {
+    await session.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('agy silent finish: an unresolved approval blocks the cancel until it is answered', { timeout: 20_000 }, async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'agy-silent-approval-'));
+  const adapter = new AgyAdapter([process.execPath, fixture]);
+  const session = await adapter.start({ cwd, permissionMode: 'ask' }) as SilentFinishSession;
+  let releaseApproval!: (decision: { optionId: string }) => void;
+  let announceApproval!: () => void;
+  const approvalAsked = new Promise<void>(resolve => { announceApproval = resolve; });
+  try {
+    let announceFinish!: () => void;
+    const finishSeen = new Promise<void>(resolve => { announceFinish = resolve; });
+    let settled = false;
+    const pending = session.prompt({ text: 'SILENT_FINISH_APPROVAL', images: [] }, {
+      emit: ev => { if (ev.type === 'tool.start' && ev.data.id === 'sf-finish') announceFinish(); },
+      requestApproval: () => {
+        announceApproval();
+        return new Promise(resolve => { releaseApproval = resolve; });
+      },
+    });
+    void pending.then(() => { settled = true; });
+    await finishSeen;
+    await approvalAsked;
+    session.requestSilentFinish?.();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(settled, false, 'must not cancel while the approval card is unresolved');
+    releaseApproval({ optionId: 'allow' });
+    const result = await pending;
+    assert.equal(result.stopReason, 'end_turn');
+    assert.equal((result as { silentFinish?: boolean }).silentFinish, true);
+  } finally {
+    releaseApproval?.({ optionId: 'reject' });
+    await session.close();
     rmSync(cwd, { recursive: true, force: true });
   }
 });

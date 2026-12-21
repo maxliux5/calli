@@ -1,5 +1,5 @@
 import type { WorkMode } from './types.js';
-import { AcpAdapter, type AcpSession } from './acp.js';
+import { AcpAdapter, isSilentFinishTailNoise, type AcpSession } from './acp.js';
 import type { UsageSample } from '../telemetry.js';
 import { isCompaction } from './compaction.js';
 import { AGY_AUTH_ENV, copyAgyAccount, startAgyLogin, withHostGitEnv } from './agy-account.js';
@@ -328,6 +328,8 @@ export const AGY_METADATA = {
 /** Adapter for the Antigravity CLI. `command` is the argv prefix, normally just the executable. */
 export class AgyAdapter extends AcpAdapter {
   readonly prewarm = true;
+  /** Only agy has the long-context trailing generation failure this cancel avoids. */
+  readonly silentFinishShortCircuit = true;
   readonly borrowedTools = [agyImageTool, agySearchTool, agyBrowserTool];
   readonly id = 'agy';
   readonly label = AGY_METADATA.label;
@@ -686,8 +688,13 @@ export class AgyAdapter extends AcpAdapter {
         },
       });
       if (pendingError.current && result.stopReason === 'end_turn') {
-        plan?.finish(false);
-        return { stopReason: 'error', error: pendingError.current.message };
+        const held = pendingError.current;
+        // The successful silent finish is already persisted. A known empty/generation failure in
+        // the cancelled tail must not replace that quiet result with a red API error card.
+        if (!result.silentFinish || !isSilentFinishTailNoise(held.message)) {
+          plan?.finish(false);
+          return { stopReason: 'error', error: held.message };
+        }
       }
       plan?.finish(result.stopReason === 'end_turn');
       return result;

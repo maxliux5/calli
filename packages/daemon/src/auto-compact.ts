@@ -63,6 +63,7 @@ export interface CompactionDecisionInput {
   slashCommand: boolean;
   /** True only for a message received from the person. */
   human: boolean;
+  /** True for the main conversation, Router predecessors and supervision leads, independent of token thresholds. */
   isMainOrLead: boolean;
   circuitOpen: boolean;
   /** Null when no human message is known: idle compaction stays conservative. */
@@ -171,8 +172,9 @@ export function parseCompactionSettings(input: unknown, current: CompactionSetti
 }
 
 /**
- * Both limits must be reached for idle delivery compaction. Main/lead soft-cap compaction does
- * not depend on idle time or on whether the next message is from a person.
+ * Both limits must be reached for idle delivery compaction, and it only runs for the main
+ * conversation and supervision leads. Main/lead soft-cap compaction does not depend on idle time
+ * or on whether the next message is from a person.
  */
 export function decideCompaction(input: CompactionDecisionInput): CompactionDecision | null {
   const { settings, context } = input;
@@ -184,7 +186,7 @@ export function decideCompaction(input: CompactionDecisionInput): CompactionDeci
   // A failed or inconclusive attempt must not repeatedly act on the same stale reading.
   if (input.lastCompactedSeq != null && context.seq <= input.lastCompactedSeq) return null;
 
-  if (!input.human && input.lastHumanAt !== null && Number.isFinite(input.lastHumanAt)
+  if (input.isMainOrLead && !input.human && input.lastHumanAt !== null && Number.isFinite(input.lastHumanAt)
     && input.now - input.lastHumanAt >= settings.idleMinutes * 60_000
     && tokens >= settings.idleTokens) {
     return { trigger: 'idle-unattended', targetTokens: settings.idleTokens, contextTokens: tokens, contextWindow: context.window };
