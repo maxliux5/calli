@@ -799,7 +799,11 @@ function validateFile(args: string[]): Verdict {
   return allow('只读 file 查询');
 }
 
-const HELP_VERSION_FLAGS = new Set(['--help', '-h', '--version', '-V', 'help']);
+const HELP_TRAILING_FLAGS = new Set(['--help', '-h', '--version', '-V']);
+const SHORT_HELP_DENIED_COMMANDS = new Set([
+  'mysql', 'mysqldump', 'psql', 'redis-cli', 'mongo', 'mongosh', 'sqlite3',
+  'ldapsearch', 'ping', 'nc', 'dig', 'host',
+]);
 const HELP_SUBCOMMAND_RE = /^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,40}$/;
 const HELP_COMMAND_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const HELP_DENIED_COMMANDS = new Set([
@@ -814,6 +818,13 @@ const HELP_DENIED_COMMANDS = new Set([
   'useradd', 'userdel', 'usermod', 'groupadd', 'passwd', 'visudo', 'ip', 'iptables', 'nft',
 ]);
 
+function arePureHelpSubcommands(tokens: string[], maxCount: number): boolean {
+  if (tokens.length > maxCount) return false;
+  return tokens.every((token) =>
+    !token.startsWith('-') && HELP_SUBCOMMAND_RE.test(token) && !touchesSensitivePath(token),
+  );
+}
+
 function isPureHelpOrVersionCommand(command: string, args: string[]): boolean {
   if (args.length === 0) return false;
   const lower = command.toLowerCase();
@@ -821,20 +832,16 @@ function isPureHelpOrVersionCommand(command: string, args: string[]): boolean {
   if (WRITE_COMMANDS.has(lower) || HELP_DENIED_COMMANDS.has(lower)) return false;
   if (touchesSensitivePath(command)) return false;
 
-  let sawHelpOrVersion = false;
-  let subcommandCount = 0;
-  for (const arg of args) {
-    if (HELP_VERSION_FLAGS.has(arg)) {
-      sawHelpOrVersion = true;
-      continue;
-    }
-    if (arg.startsWith('-') || !HELP_SUBCOMMAND_RE.test(arg) || touchesSensitivePath(arg)) {
-      return false;
-    }
-    subcommandCount++;
-    if (subcommandCount > 4) return false;
+  // Form (b): leading `help` subcommand followed by 0..3 pure subcommand tokens.
+  if (args[0] === 'help') {
+    return arePureHelpSubcommands(args.slice(1), 3);
   }
-  return sawHelpOrVersion;
+
+  // Form (a): trailing `--help`/`-h`/`--version`/`-V` preceded by 0..4 pure subcommand tokens.
+  const last = args[args.length - 1]!;
+  if (!HELP_TRAILING_FLAGS.has(last)) return false;
+  if ((last === '-h' || last === '-V') && SHORT_HELP_DENIED_COMMANDS.has(lower)) return false;
+  return arePureHelpSubcommands(args.slice(0, -1), 4);
 }
 
 function validateBareCommand(command: string, args: string[]): Verdict {
