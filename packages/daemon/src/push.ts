@@ -12,6 +12,7 @@ import type { FeishuLinkInfo, LarkCardDecision, Store } from './store.js';
 import { parseProgress } from './progress-report.js';
 import type { MentionDraftBriefMetadata } from './channels/lark-mention-draft.js';
 import type { ThreadManager } from './threads.js';
+import { AuthoritativeUrlIndex, guardOutboundUrls } from './url-query-guard.js';
 import {
   buildAgentDigestCard,
   buildAgentDoneCard,
@@ -334,6 +335,8 @@ type QueueItem = {
   body: string;
   card?: BuiltCard;
   settings: PushSettings;
+  /** Restrict authoritative URLs to the turn that produced this push when available. */
+  turnId?: string | null;
   hostId?: string | null;
   briefText?: string;
   openCardMeta?: Omit<OpenCardRecord, 'messageId' | 'chatId'>;
@@ -1852,7 +1855,7 @@ export class PushService {
     if (end?.outcome === 'error' && settings.failure && origin.initiator !== 'coordination') {
       if (this.manager.topicSupervision.shouldMuteRawPush(threadId, 'failure', ev)) return;
       if (this.manager.personal.supervision.shouldDeferRawPush(threadId, 'failure', ev)) return;
-      this.enqueue('failure', threadId, `${threadId}:${ev.seq}`, undefined, undefined, end.message ?? '');
+      this.enqueue('failure', threadId, `${threadId}:${ev.seq}`, undefined, undefined, end.message ?? '', ev.turnId);
       return;
     }
 
@@ -1860,7 +1863,7 @@ export class PushService {
       const snoozed = this.store.getThread(threadId)?.snoozedUntil;
       if (snoozed && Date.parse(snoozed) > this.now()) return;
       if (this.manager.topicSupervision.shouldMuteRawPush(threadId, 'scheduled', ev)) return;
-      this.enqueue('scheduled', threadId, `${threadId}:${ev.seq}`);
+      this.enqueue('scheduled', threadId, `${threadId}:${ev.seq}`, undefined, undefined, undefined, ev.turnId);
       return;
     }
 
@@ -1872,7 +1875,7 @@ export class PushService {
       if (this.manager.personal.supervision.shouldDeferRawPush(threadId, kind, ev)) return;
       this.manager.topicSupervision.noteSupervisorPushed(threadId, ev.turnId);
       this.lastThreadPush.set(threadId, this.now());
-      this.enqueue(kind, threadId, `${threadId}:${ev.seq}`, String(ev.data.text ?? ''));
+      this.enqueue(kind, threadId, `${threadId}:${ev.seq}`, String(ev.data.text ?? ''), undefined, undefined, ev.turnId);
       return;
     }
 
@@ -1992,7 +1995,7 @@ export class PushService {
       needsDecision: decision.needsDecision,
       decision: decision.controls,
     });
-    this.queue.push({ record, body: card.fallback, card, settings });
+    this.queue.push({ record, body: card.fallback, card, settings, turnId });
     void this.drain();
   }
 
@@ -2035,7 +2038,7 @@ export class PushService {
       // This card owns durable action buttons. Never store its message id in the digest window:
       // a later ordinary completion must not replace it with a digest update.
       try {
-        const sent = await this.sendCardWithFallback(client, settings.recipient, doneCard(), stableIdempotencyKey(`done:${key}`));
+        const sent = await this.sendCardWithFallback(client, settings.recipient, doneCard(), stableIdempotencyKey(`done:${key}`), entry.threadId);
         if (sent.chatId) this.saveNativeMeta({ chatId: sent.chatId });
         if (sent.messageId) this.store.larkLink(sent.messageId, sent.chatId || null, entry.threadId, { appId: settings.appId, hostId: entry.hostId ?? null });
         record.result = 'sent'; record.reason = null;
@@ -2069,7 +2072,7 @@ export class PushService {
     if (d.total === 1) {
       const card = doneCard();
       try {
-        const sent = await this.sendCardWithFallback(client, settings.recipient, card, stableIdempotencyKey(`done:${key}`));
+        const sent = await this.sendCardWithFallback(client, settings.recipient, card, stableIdempotencyKey(`done:${key}`), entry.threadId);
         d.messageId = sent.messageId;
         d.cardPostedAt = now;
         d.dirty = false;
@@ -2083,12 +2086,17 @@ export class PushService {
       return;
     }
 
-    const digestCard = buildAgentDigestCard({
+    const builtDigestCard = buildAgentDigestCard({
       entries: [...d.entries],
       total: d.total,
       privacyMode: settings.privacyMode,
       nowMs: now,
     });
+    const digestCard = this.guardOutboundPayload(
+      builtDigestCard.fallback,
+      builtDigestCard,
+      d.entries[0]?.threadId ?? null,
+    ).card ?? builtDigestCard;
 
     const mustPostFresh = !d.messageId || !d.cardPostedAt || now - d.cardPostedAt >= this.digestRenotifyMs();
     if (!mustPostFresh) {
@@ -2161,6 +2169,7 @@ export class PushService {
         settings.recipient,
         card,
         stableIdempotencyKey(`digest-flush:${windowOpened}:${d.total}`),
+        d.entries[0]?.threadId ?? null,
       );
       d.messageId = sent.messageId;
       d.cardPostedAt = this.now();
@@ -2219,6 +2228,7 @@ export class PushService {
       body,
       card,
       settings,
+      turnId: ev.turnId,
       openCardMeta: requestId
         ? {
             requestId,
@@ -2819,6 +2829,7 @@ export class PushService {
     notice?: string,
     brief?: PersonalBrief,
     errorMessage?: string,
+    turnId?: string | null,
   ): PushRecord {
     const settings = this.settings(), now = this.now();
     const thread = threadId ? this.store.getThread(threadId) : null;
@@ -2907,10 +2918,75 @@ export class PushService {
       body,
       card,
       settings,
+      turnId,
       ...(brief ? { briefText: `${brief.title}\n${brief.text}` } : {}),
     });
     void this.drain();
     return record;
+  }
+
+  private outboundUrlIndex(threadId: string | null | undefined, turnId?: string | null): AuthoritativeUrlIndex {
+    const index = new AuthoritativeUrlIndex(500);
+    if (!threadId) return index;
+    try {
+      const params: string[] = [threadId];
+      const turnClause = turnId ? ' AND turn_id = ?' : '';
+      if (turnId) params.push(turnId);
+      const rows = this.store.db.prepare(`SELECT data FROM events
+        WHERE thread_id = ?${turnClause}
+          AND type IN ('turn.started', 'tool.start', 'tool.end', 'agent.notice',
+                       'message.replace', 'input.request', 'plan.updated')
+        ORDER BY seq DESC LIMIT 400`).all(...params) as Array<{ data?: string }>;
+      for (const row of rows) if (typeof row.data === 'string') index.add(row.data);
+    } catch {
+      // URL repair is best effort and must never affect delivery.
+    }
+    return index;
+  }
+
+  /** Repairs copied truncated links in both the native card JSON and its plain-text fallback. */
+  private guardOutboundPayload(
+    body: string,
+    card: BuiltCard | undefined,
+    threadId: string | null | undefined,
+    turnId?: string | null,
+  ): { body: string; card?: BuiltCard } {
+    if (!threadId) return { body, card };
+    if (!body.includes('http') && !card?.json.includes('http')) return { body, card };
+    const index = this.outboundUrlIndex(threadId, turnId);
+    if (index.size === 0) return { body, card };
+
+    const bodyResult = guardOutboundUrls(body, index);
+    let nextCard = card;
+    let restored = card ? 0 : bodyResult.restored;
+    let ambiguous = card ? 0 : bodyResult.ambiguous;
+    if (card) {
+      const jsonResult = guardOutboundUrls(card.json, index);
+      const fallbackResult = guardOutboundUrls(card.fallback, index);
+      // JSON and fallback are two renderings of one card. Count the JSON once, and count a
+      // distinct plain body separately only when the CLI path actually uses it instead.
+      restored = jsonResult.restored + (body !== card.fallback ? bodyResult.restored : 0);
+      ambiguous = jsonResult.ambiguous + (body !== card.fallback ? bodyResult.ambiguous : 0);
+      if (jsonResult.text !== card.json || fallbackResult.text !== card.fallback) {
+        let raw = card.raw;
+        let json = jsonResult.text;
+        if (json !== card.json) {
+          try {
+            raw = JSON.parse(json) as Record<string, unknown>;
+          } catch {
+            // Keep the old raw/json pair coherent for the CLI renderer if a replacement ever
+            // produces something unexpected; the fallback may still be repaired.
+            raw = card.raw;
+            json = card.json;
+          }
+        }
+        nextCard = { raw, json, fallback: fallbackResult.text };
+      }
+    }
+    if (restored || ambiguous) {
+      console.warn(`[url-guard] push restored=${restored} ambiguous=${ambiguous}`);
+    }
+    return { body: bodyResult.text, card: nextCard };
   }
 
   private async sendCardWithFallback(
@@ -2918,7 +2994,10 @@ export class PushService {
     recipient: string,
     card: BuiltCard,
     idempotencyKey: string,
+    threadId: string | null = null,
+    turnId: string | null = null,
   ): Promise<{ messageId: string; chatId: string }> {
+    card = this.guardOutboundPayload(card.fallback, card, threadId, turnId).card ?? card;
     try {
       const sent = await client.sendMessage('open_id', recipient, 'interactive', card.json, idempotencyKey, this.abort.signal);
       this.rememberP2pChat(sent.chatId);
@@ -2946,7 +3025,10 @@ export class PushService {
     card: BuiltCard,
     idempotencyKey: string,
     inThread: boolean,
+    threadId: string | null = null,
+    turnId: string | null = null,
   ): Promise<{ messageId: string; chatId: string }> {
+    card = this.guardOutboundPayload(card.fallback, card, threadId, turnId).card ?? card;
     try {
       return await client.replyMessage(messageId, 'interactive', card.json, idempotencyKey, inThread, this.abort.signal);
     } catch (err) {
@@ -3125,7 +3207,7 @@ export class PushService {
     const idem = stableIdempotencyKey(key);
     for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
       try {
-        const sent = await this.sendCardReplyWithFallback(client, route.messageId, card, idem, route.inThread);
+        const sent = await this.sendCardReplyWithFallback(client, route.messageId, card, idem, route.inThread, route.threadId, ev.turnId);
         const chatId = sent.chatId || route.chatId;
         if (chatId) this.saveNativeMeta({ chatId });
         if (sent.messageId) {
@@ -3185,7 +3267,15 @@ export class PushService {
     try {
       while (this.queue.length && !this.stopped) {
         const item = this.queue.shift()!;
-        const { record, body, card, settings, briefText, openCardMeta, replyTo, confirmedDraftId } = item;
+        const { record, settings, briefText, openCardMeta, replyTo, confirmedDraftId } = item;
+        const guarded = this.guardOutboundPayload(
+          item.body,
+          item.card,
+          item.hostId ? null : record.threadId,
+          item.turnId,
+        );
+        const body = guarded.body;
+        const card = guarded.card;
 
         if (this.isNativeMode(settings)) {
           if (openCardMeta && this.resolvedIds.has(openCardMeta.requestId)) {
@@ -4135,6 +4225,7 @@ export class PushService {
     try {
       const sent = await this.sendCardReplyWithFallback(
         client, msg.messageId, built, idem, msg.chatType === 'group' && Boolean(msg.threadId),
+        opts.threadId ?? null,
       );
       if (sent.messageId && opts.threadId) {
         this.store.larkLink(sent.messageId, sent.chatId || msg.chatId, opts.threadId, { appId: this.nativeAppId(), hostId });

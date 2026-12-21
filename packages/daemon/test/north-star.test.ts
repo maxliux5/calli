@@ -10,6 +10,7 @@ import type { ThreadManager } from '../src/threads.js';
 import type { EventType } from '../src/events.js';
 import {
   NORTH_STAR_SINCE_KEY,
+  northStarSummary,
   readNorthStar,
   type NorthStarPushHistory,
 } from '../src/north-star.js';
@@ -70,6 +71,32 @@ function addEvent(
 function pushHistory(records: NorthStarPushHistory['records'] = [], startedAt = at(-1, 0)): NorthStarPushHistory {
   return { startedAt, records, limit: 20 };
 }
+
+test('softfail observation events are counted once per emitted episode in report, daily and summary', () => {
+  const f = fixture();
+  try {
+    addThread(f.store, 'main');
+    addThread(f.store, 'worker', { forkGroup: 'topic', forkedFrom: 'main', supervised: true });
+    addEvent(f.store, 'worker', 's1', 'softfail.signal' as EventType, { signal: 'tool_loop', reason: 'tool_loop:4_consecutive' }, at(0, 9));
+    addEvent(f.store, 'worker', 's2', 'softfail.signal' as EventType, { signal: 'zero_progress', reason: 'zero_progress:4_turns' }, at(0, 10));
+    addEvent(f.store, 'main', 's3', 'softfail.signal' as EventType, { signal: 'zero_progress', reason: 'zero_progress:4_turns' }, at(-1, 10));
+    addEvent(f.store, 'worker', 's4', 'softfail.signal' as EventType, { signal: 'unknown' }, at(0, 11));
+
+    const report = readNorthStar(f.store, { now: NOW_MS, days: 7, mainThreadId: 'main' });
+    assert.deepEqual(report.softFailures, {
+      total: 3, toolLoop: 1, zeroProgress: 2, affectedThreads: 2,
+    });
+    assert.deepEqual(report.daily.find(day => day.date === '2026-12-17')?.softFailures, {
+      total: 2, toolLoop: 1, zeroProgress: 1, affectedThreads: 1,
+    });
+    assert.deepEqual(report.daily.find(day => day.date === '2026-12-16')?.softFailures, {
+      total: 1, toolLoop: 0, zeroProgress: 1, affectedThreads: 1,
+    });
+    assert.deepEqual(northStarSummary(report).softFailures, report.softFailures);
+  } finally {
+    f.cleanup();
+  }
+});
 
 test('counts only requests and pushes that reach the person, with repeat and pending diagnostics', () => {
   const f = fixture();

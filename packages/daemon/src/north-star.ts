@@ -51,6 +51,14 @@ export interface NorthStarAvailabilityDetail extends NorthStarAvailability {
   failureReasons: Record<NorthStarFailureReason, number>;
 }
 
+/** Deduplicated observe-only soft-failure episodes persisted as `softfail.signal` events. */
+export interface NorthStarSoftFailures {
+  total: number;
+  toolLoop: number;
+  zeroProgress: number;
+  affectedThreads: number;
+}
+
 export interface NorthStarSource {
   threadId: string;
   title: string;
@@ -98,6 +106,8 @@ export interface NorthStarDay {
   partial: boolean;
   interruptions: Omit<NorthStarInterruptions, 'pendingApprovals' | 'topSources' | 'mutedChildSaved'>;
   availability: NorthStarAvailability;
+  /** Optional for older hand-built fixtures; readNorthStar always populates it. */
+  softFailures?: NorthStarSoftFailures;
 }
 
 export interface NorthStarReport {
@@ -111,6 +121,8 @@ export interface NorthStarReport {
   coverage: NorthStarCoverage;
   interruptions: NorthStarInterruptions;
   availability: NorthStarAvailabilityDetail;
+  /** Optional for older hand-built fixtures; readNorthStar always populates it. */
+  softFailures?: NorthStarSoftFailures;
   daily: NorthStarDay[];
 }
 
@@ -126,6 +138,8 @@ export interface NorthStarSummary {
   interruptions: Pick<NorthStarInterruptions,
     'total' | 'totalLowerBound' | 'pushNotices' | 'supervisorHandled' | 'pendingApprovals'>;
   availability: NorthStarAvailability;
+  /** Optional for older hand-built fixtures; northStarSummary always populates it. */
+  softFailures?: NorthStarSoftFailures;
 }
 
 export interface NorthStarPushRecord {
@@ -293,6 +307,24 @@ function availabilityOf(attempts: readonly Attempt[]): NorthStarAvailability {
     unknown: total - ok - failed - interrupted,
     rate: roundRate(ok, total),
   };
+}
+
+interface SoftFailRow {
+  threadId: string;
+  at: number;
+  signal: string;
+}
+
+function summarizeSoftFailures(rows: readonly SoftFailRow[]): NorthStarSoftFailures {
+  const threads = new Set<string>();
+  let toolLoop = 0, zeroProgress = 0;
+  for (const row of rows) {
+    if (row.signal === 'tool_loop') toolLoop++;
+    else if (row.signal === 'zero_progress') zeroProgress++;
+    else continue;
+    threads.add(row.threadId);
+  }
+  return { total: toolLoop + zeroProgress, toolLoop, zeroProgress, affectedThreads: threads.size };
 }
 
 export function classifyFailureReason(code: unknown, message: unknown): NorthStarFailureReason {
@@ -585,6 +617,20 @@ export function readNorthStar(store: Store, options: NorthStarOptions = {}): Nor
     }
   }
 
+  const softFailRows: SoftFailRow[] = [];
+  const softFailEvents = store.db.prepare(`SELECT thread_id, ts,
+      json_extract(data, '$.signal') AS signal
+    FROM events
+    WHERE type = 'softfail.signal' AND ts >= ? AND ts <= ?`).all(startIso, untilIso) as Array<{
+      thread_id: string; ts: string; signal: string | null;
+    }>;
+  for (const row of softFailEvents) {
+    const at = Date.parse(row.ts);
+    if (!Number.isFinite(at) || at > nowMs || isCopiedHistory(row.thread_id, at)) continue;
+    if (row.signal !== 'tool_loop' && row.signal !== 'zero_progress') continue;
+    softFailRows.push({ threadId: row.thread_id, at, signal: row.signal });
+  }
+
   const push = options.push ?? null;
   const pushState = pushStateFor(push, startMs);
   const pushKnown = pushState === 'complete';
@@ -658,6 +704,7 @@ export function readNorthStar(store: Store, options: NorthStarOptions = {}): Nor
       partial: dayPartial,
       interruptions: { ...core, totalLowerBound: dayPartial },
       availability: availabilityOf(dayAttempts),
+      softFailures: summarizeSoftFailures(softFailRows.filter(row => row.at >= day.start && row.at < day.end)),
     };
   }) : [];
 
@@ -680,6 +727,7 @@ export function readNorthStar(store: Store, options: NorthStarOptions = {}): Nor
     },
     interruptions,
     availability,
+    softFailures: summarizeSoftFailures(softFailRows),
     daily,
   };
 }
@@ -708,5 +756,6 @@ export function northStarSummary(report: NorthStarReport): NorthStarSummary {
       unknown: report.availability.unknown,
       rate: report.availability.rate,
     },
+    softFailures: report.softFailures,
   };
 }

@@ -13,6 +13,7 @@ import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
 import type { Store, ThreadRecord } from './store.js';
 import type { ThreadManager } from './threads.js';
+import { AuthoritativeUrlIndex, guardOutboundUrls } from './url-query-guard.js';
 import { askedText } from './util.js';
 import { findCheckout, worktreeRepoMain } from './worktrees.js';
 
@@ -375,11 +376,23 @@ export class ProjectLessons {
     const project = typeof cwdOrProject === 'string' ? await this.project(cwdOrProject) : cwdOrProject;
     const state = this.readState(project);
     const now = new Date().toISOString();
+    const urlIndex = this.sourceUrlIndex(sourceThreadId);
     let written = 0;
     let merged = 0;
     let rejected = 0;
     for (const candidate of candidates.slice(0, 3)) {
-      const text = clipLessonText(oneLine(candidate.text));
+      let text = clipLessonText(oneLine(candidate.text));
+      if (urlIndex.size > 0 && text.includes('http')) {
+        const guarded = guardOutboundUrls(text, urlIndex);
+        if (guarded.text !== text) {
+          // Restoring a business query may make the URL longer than the prose cap. Do not clip it
+          // a second time and recreate the truncated link this guard just repaired.
+          text = guarded.text;
+        }
+        if (guarded.restored || guarded.ambiguous) {
+          console.warn(`[url-guard] lessons restored=${guarded.restored} ambiguous=${guarded.ambiguous}`);
+        }
+      }
       const normalized = normalizeLessonText(text);
       if (!text || !normalized || containsSensitiveLesson(text)) {
         rejected += 1;
@@ -629,6 +642,23 @@ export class ProjectLessons {
   private append(key: string, record: ProjectLessonRecord): void {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     appendFileSync(this.fileFor(key), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  }
+
+  /** Full URLs from the accepted work's own turn context; never reads another thread's links. */
+  private sourceUrlIndex(threadId: string): AuthoritativeUrlIndex {
+    const index = new AuthoritativeUrlIndex(500);
+    if (!threadId) return index;
+    try {
+      const rows = this.store.db.prepare(`SELECT data FROM events
+        WHERE thread_id = ?
+          AND type IN ('turn.started', 'tool.start', 'tool.end', 'agent.notice',
+                       'message.replace', 'input.request', 'plan.updated')
+        ORDER BY seq DESC LIMIT 500`).all(threadId) as Array<{ data?: string }>;
+      for (const row of rows) if (typeof row.data === 'string') index.add(row.data);
+    } catch {
+      // Lessons remain writable when context cannot be read.
+    }
+    return index;
   }
 
   private readState(project: ProjectRef): LessonState {

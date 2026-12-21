@@ -54,7 +54,7 @@ import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } fr
 import { McpManager } from './mcp.js';
 import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
-import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type ApprovalAttribution, type TurnChannel, type TurnOrigin, normalizeTurnOrigin } from './events.js';
+import { coalesceToolEvents, compactDeltas, hasDiffParts, toolText, type EmittedEvent, type EventType, type StoredEvent, type ApprovalAttribution, type TurnChannel, type TurnOrigin, normalizeTurnOrigin } from './events.js';
 import { classifyReadOnlyCheckerApproval } from './readonly-checker-gate.js';
 import { classifyTurnError, ModelRecoveryStore, normalizeAttachedContext, sameConfig, type AttachedContextItem, type FailureDiagnosis, type LastGoodConfig } from './model-recovery.js';
 import { TopicSupervision, type TopicSupervisionViewBatch, type TopicWatchView } from './topic-supervision.js';
@@ -71,6 +71,7 @@ import { todoStages } from './todo-stage.js';
 import { batchShape, mergeBatches, type TurnBatch } from './turn-batch.js';
 import { buildTrace, type TurnTrace } from './trace.js';
 import { aggregateThreadStats, statsOfTrace, type ThreadStats, type TurnStatsRow } from './turn-stats.js';
+import { SoftFailTracker, SOFTFAIL_SIGNAL_EVENT_TYPE, type SoftFailToolCall } from './softfail.js';
 import { askedText } from './util.js';
 import { MessageEdits } from './message-edits.js';
 import { addWorktree, classifyWorkCategory, inferWorkCategory, firstWorkSlug, isPlaceholderBranch, pickAvailableBranch, removeWorktree, renameWorktreeBranch as renameGitWorktreeBranch, countChanges, findCheckout, initRepository, samePath, worktreeDirectoryLeaf, worktreeLeftovers, worktreeRepoMain, WORK_CATEGORIES, type Checkout, type Worktree, type WorkCategory } from './worktrees.js';
@@ -485,6 +486,12 @@ interface PendingApproval {
 
 type Listener = (event: StoredEvent) => void;
 
+interface SoftFailTurnState {
+  startData: Record<string, unknown>;
+  tools: Map<string, SoftFailToolCall & { kind?: string }>;
+  pendingRequests: Set<string>;
+}
+
 function isDirectory(path: string): boolean {
   try {
     return statSync(path).isDirectory();
@@ -603,6 +610,10 @@ export class ThreadManager {
   readonly briefs: PersonalBriefSchedule;
   private readonly quietTurns = new Set<string>();
   private readonly settlingHandovers = new Set<Promise<unknown>>();
+  /** Zero-LLM progress detector; its own state is bounded to 512 sessions and never persisted. */
+  readonly softFail = new SoftFailTracker();
+  /** Tool evidence for live turns only. Terminal events remove the entry. */
+  private readonly softFailTurns = new Map<string, SoftFailTurnState>();
 
   constructor(
     readonly store: Store,
@@ -5747,6 +5758,7 @@ export class ThreadManager {
   }
 
   private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>): StoredEvent {
+    this.collectSoftFailEvent(threadId, turnId, type, data);
     if (turnId && (type === 'turn.done' || type === 'turn.error')) this.approvalTurns.delete(turnId);
     if (type === 'turn.done' && turnId && this.quietTurns.has(turnId) && data.stopReason !== 'cancelled') data = { ...data, quiet: true };
     if (type === 'turn.started') {
@@ -5764,7 +5776,148 @@ export class ThreadManager {
     // Turn timing is computed once, when the turn ends; a deferred task keeps it off the turn's tail.
     if (turnId && (type === 'turn.done' || type === 'turn.error') && !data.imported && !data.fromTerminal) this.recordTurnStats(threadId, turnId);
     for (const l of this.listeners) l(stored);
+    if (turnId && (type === 'turn.done' || type === 'turn.error') && !data.imported && !data.fromTerminal) {
+      this.observeSoftFailTurn(threadId, turnId, type, data);
+    }
     return stored;
+  }
+
+  private softFailTurnKey(threadId: string, turnId: string): string {
+    return `${threadId}\0${turnId}`;
+  }
+
+  private collectSoftFailEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>): void {
+    if (!turnId) return;
+    const key = this.softFailTurnKey(threadId, turnId);
+    if (type === 'turn.started') {
+      const thread = this.store.getThread(threadId);
+      this.softFailTurns.set(key, {
+        // plan.completed may reset workMode before the terminal event; preserve the mode this
+        // executing turn actually started in.
+        startData: { ...data, workMode: data.workMode ?? thread?.workMode },
+        tools: new Map(),
+        pendingRequests: new Set(),
+      });
+      if (this.softFailTurns.size > 1000) {
+        const oldest = this.softFailTurns.keys().next().value;
+        if (oldest) this.softFailTurns.delete(oldest);
+      }
+      if (data.userOrigin === 'person' || data.human === true || data.fromUser === true) {
+        // A human follow-up starts a fresh work episode even if the previous one stalled.
+        this.softFail.reset(threadId);
+      }
+      return;
+    }
+    if (type === 'approval.request' || type === 'input.request') {
+      if (data.autoResolved === true || data.auto !== undefined) return;
+      const state = this.softFailTurns.get(key);
+      const id = String(data.approvalId ?? data.inputId ?? '');
+      if (state && id) state.pendingRequests.add(id);
+      return;
+    }
+    if (type === 'approval.resolved' || type === 'input.resolved') {
+      const id = String(data.approvalId ?? data.inputId ?? '');
+      this.softFailTurns.get(key)?.pendingRequests.delete(id);
+      return;
+    }
+    if (type !== 'tool.start' && type !== 'tool.update' && type !== 'tool.end') return;
+
+    let state = this.softFailTurns.get(key);
+    if (!state) {
+      state = { startData: {}, tools: new Map(), pendingRequests: new Set() };
+      this.softFailTurns.set(key, state);
+    }
+    const rawId = String(data.id ?? '');
+    const id = rawId || (type === 'tool.start' ? randomUUID() : '');
+    if (!id) return;
+    let tool = state.tools.get(id);
+    if (!tool) {
+      const kind = typeof data.kind === 'string' ? data.kind.toLowerCase() : '';
+      const name = String(data.tool ?? data.name ?? kind ?? data.title ?? 'tool');
+      tool = { name, input: data.input, kind, failed: false, fileChanges: kind === 'edit' || kind === 'write' || kind === 'create' };
+      state.tools.set(id, tool);
+    }
+    if (data.input !== undefined) tool.input = data.input;
+    const named = data.tool ?? data.name;
+    if (typeof named === 'string' && named) tool.name = named;
+    if (hasDiffParts(data.content) || (typeof data.patch === 'string' && data.patch.trim())
+      || (Array.isArray(data.files) && data.files.length > 0)) {
+      tool.fileChanges = true;
+    }
+    const status = typeof data.status === 'string' ? data.status.toLowerCase() : '';
+    if (data.isError === true || ['failed', 'error', 'cancelled', 'canceled', 'interrupted', 'denied', 'rejected'].includes(status)) {
+      tool.failed = true;
+    }
+  }
+
+  private observeSoftFailTurn(
+    threadId: string,
+    turnId: string,
+    type: 'turn.done' | 'turn.error',
+    data: Record<string, unknown>,
+  ): void {
+    const key = this.softFailTurnKey(threadId, turnId);
+    const state = this.softFailTurns.get(key);
+    if (!state) return;
+    try {
+      const thread = this.store.getThread(threadId);
+      const start = state.startData;
+      let main = false;
+      let leader = false;
+      let review = start.review === true || start.drift === true || start.checker === true;
+      try {
+        main = this.personal.router.status().threadId === threadId || this.store.isRouterThread(threadId);
+      } catch { /* classification is best effort */ }
+      if (!main) {
+        leader = this.store.listThreads().some(child => child.id !== threadId
+          && child.supervised
+          && (child.supervisedBy === threadId || child.forkedFrom === threadId || child.forkGroup === threadId))
+          || this.topicSupervision.view(threadId) !== null;
+      }
+      if (!review) {
+        try { review = this.topicSupervision.isReadOnlyChecker(threadId); } catch { /* best effort */ }
+      }
+      let waitingUser = state.pendingRequests.size > 0 || this.inputs.waitingReason(threadId) !== null;
+      if (!waitingUser) {
+        for (const approval of this.approvals.values()) {
+          if (approval.threadId === threadId && approval.turnId === turnId) { waitingUser = true; break; }
+        }
+      }
+      const stopReason = String(data.stopReason ?? '');
+      const cancelled = /cancel|interrupt|abort/i.test(stopReason);
+      const internal = start.background === true || start.autoCompact === true || start.control === true
+        || start.source === 'background' || start.voiceSummary === true
+        || data.autoCompact === true || data.control === true;
+      const result = this.softFail.observe({
+        sessionId: threadId,
+        turnId,
+        actor: main ? 'main' : leader ? 'leader' : 'worker',
+        readOnly: review,
+        planMode: thread?.workMode === 'plan' || start.workMode === 'plan',
+        researchReadonlyAuto: thread?.researchTrigger?.readonlyAuto === true,
+        review,
+        waitingUser,
+        completed: type === 'turn.done' && !cancelled,
+        error: type === 'turn.error',
+        internal,
+        tools: [...state.tools.values()],
+      });
+      for (const signal of result.signals) {
+        console.warn(`[softfail] ${threadId} ${signal.signal} ${signal.reason}`);
+        this.emitThreadEvent(threadId, turnId, SOFTFAIL_SIGNAL_EVENT_TYPE as EventType, {
+          signal: signal.signal,
+          reason: signal.reason,
+          streak: signal.streak,
+          episode: signal.episode,
+          mode: 'observe',
+          action: 'none',
+        });
+      }
+    } catch {
+      // Observation must never affect turn settlement.
+    } finally {
+      this.softFailTurns.delete(key);
+    }
   }
 
   /** Store a finished turn's timing in the background; a failed run is recomputed on the next read. */

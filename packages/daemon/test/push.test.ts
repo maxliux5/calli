@@ -492,3 +492,18 @@ test('supervised topic child branches are muted for raw pushes and roll up into 
     await h.close();
   }
 });
+
+test('outbound Feishu notice restores a truncated business URL from the same turn', async () => {
+  const h = await setup();
+  try {
+    h.push.putSettings({ enabled: true, notice: true });
+    h.emit('turn.started', { text: '原始输入 https://docs.example.com/doc?id=doc_1&spaceId=space_2&conversationId=conv_3' });
+    h.emit('agent.notice', { text: '看这个链接 https://docs.example.com/doc?id=doc_1。' });
+    await wait(() => h.sent().some(call => String(call.input ?? '').includes('spaceId=space_2')));
+    const call = h.sent().find(item => String(item.input ?? '').includes('spaceId=space_2'))!;
+    assert.match(call.input, /conversationId=conv_3/);
+    assert.match(call.input, /doc_1/);
+  } finally {
+    await h.close();
+  }
+});
