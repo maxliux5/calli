@@ -1493,10 +1493,15 @@ export function createHttpServer(deps: HttpDeps): Server {
         throw new HttpError(404, 'not found');
       }
 
-      // GET /api/threads/:id/related: the same enriched family view `calli related` prints.
+      // GET /api/threads/:id/work-items: canonical read-only background-work projection.
+      // GET /api/threads/:id/related: the same projection embedded in the enriched family view.
       // GET/POST /api/threads/:id/related/swarm and batch breaker/queue controls.
       // GET/POST /api/threads/:id/related/:childId/review: dispatch or inspect a one-shot independent reviewer.
       // GET/POST /api/threads/:id/related/:childId/drift: dispatch or inspect a read-only drift check.
+      if (sub === 'work-items' && !parts[4]) {
+        if (method === 'GET') return sendJson(res, 200, manager.topicSupervision.workItems(threadId));
+        throw new HttpError(404, 'not found');
+      }
       if (sub === 'related') {
         if (!parts[4] && method === 'GET') {
           return sendJson(res, 200, manager.topicSupervision.related(threadId));

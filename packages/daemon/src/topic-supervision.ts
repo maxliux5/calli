@@ -76,6 +76,7 @@ import {
   type ParsedDriftVerdict,
   type ThinResult,
 } from './thin-result.js';
+import { projectWorkItems, type WorkItemsSnapshot } from './work-items.js';
 
 export interface PendingQuestionOptionView {
   value: string;
@@ -178,6 +179,8 @@ interface AutoReviewWakeReason {
 export interface EnrichedRelatedListing extends Omit<RelatedThreadListing, 'threads'> {
   threads: EnrichedRelatedThreadItem[];
   watch: TopicWatchView | null;
+  /** Canonical branch/review/drift/watch inventory and counts for this owner. */
+  workItems: WorkItemsSnapshot;
 }
 
 const WATCHES_KEY = 'topicSupervision.watches';
@@ -1178,10 +1181,19 @@ export class TopicSupervision {
         driftTargetId: driftCheckerOf?.targetId ?? null,
       };
     });
+    const watch = ownerIsPureWorker ? null : this.view(owner);
+    const workItems = projectWorkItems({
+      ownerId: owner,
+      rootId: listing.rootId,
+      threads,
+      watch,
+      ownerUpdatedAt: ownerRecord?.updatedAt,
+    });
     return {
       ...listing,
       threads,
-      watch: ownerIsPureWorker ? null : this.view(owner),
+      watch,
+      workItems,
     };
   }
 
@@ -1285,6 +1297,11 @@ export class TopicSupervision {
   related(owner: string): EnrichedRelatedListing {
     this.manager.getThread(owner);
     return this.enrichRelated(owner, this.manager.forkFamilyList(owner));
+  }
+
+  /** The same projection embedded in `related()`, exposed at its own lightweight endpoint. */
+  workItems(owner: string): WorkItemsSnapshot {
+    return this.related(owner).workItems;
   }
 
   private firstTaskForReview(target: ThreadRecord): { task: string; doneWhen: string | null } {
@@ -3100,7 +3117,7 @@ export class TopicSupervision {
     let pushed: PushRecord | null = null;
     if (visibility === 'user' && !isPureWorkerBranch(this.store.getThread(owner)) && !this.wasSupervisorPushed(owner, turnId)) {
       const listing = this.enrichRelated(owner, this.manager.forkFamilyList(owner));
-      const counts = this.summarizeFamily(owner, listing.threads);
+      const counts = this.summarizeFamily(listing.workItems);
       const kind = counts.needsYou > 0 ? 'needs_user' : 'summary';
       this.noteSupervisorPushed(owner, turnId);
       pushed = this.push?.sendTopicSupervision({
@@ -3122,7 +3139,7 @@ export class TopicSupervision {
 
     if (mode === 'status') {
       const listing = this.enrichRelated(owner, this.manager.forkFamilyList(owner));
-      const counts = this.summarizeFamily(owner, listing.threads);
+      const counts = this.summarizeFamily(listing.workItems);
       return { watch: this.view(owner), counts };
     }
 
@@ -3214,19 +3231,17 @@ export class TopicSupervision {
     return true;
   }
 
-  private summarizeFamily(ownerId: string, items: EnrichedRelatedThreadItem[]) {
+  /** Three-bucket family summary used by watch status and push decisions. */
+  private summarizeFamily(workItems: WorkItemsSnapshot) {
     let needsYou = 0;
     let working = 0;
     let done = 0;
-    for (const item of items) {
-      if (item.archived || item.remote || !item.supervised || !item.canSupervise) continue;
-      if (item.supervisedBy !== ownerId) continue;
-      if (item.reviewTargetId) continue;
-      if (item.done) { done++; continue; }
-      if (item.waiting || item.lastError || item.progress?.stage === 'blocked') needsYou++;
-      else if (item.status === 'running') working++;
-      else if (item.progress?.stage === 'review') done++;
-      else working++;
+    for (const item of workItems.items) {
+      // The armed watch is reported by its own `watch` field, not as a branch.
+      if (item.kind === 'watch') continue;
+      if (item.state === 'needs_you' || item.state === 'failed') needsYou++;
+      else if (item.state === 'running') working++;
+      else done++;
     }
     return { needsYou, working, done, total: needsYou + working + done };
   }
@@ -3263,7 +3278,7 @@ export class TopicSupervision {
     if (lastFinishVisibility === 'silent') return;
 
     const listing = this.enrichRelated(owner.id, this.manager.forkFamilyList(owner.id));
-    const counts = this.summarizeFamily(owner.id, listing.threads);
+    const counts = this.summarizeFamily(listing.workItems);
     const needsUser = counts.needsYou > 0;
     if (kickedBack && !needsUser) return;
     const watch = this.watches()[owner.id];

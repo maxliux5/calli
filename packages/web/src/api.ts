@@ -381,6 +381,40 @@ export interface TopicSupervisionBranch {
   driftTargetId?: string | null;
   reviewTargetId?: string | null;
 }
+
+/** Canonical background-work kinds projected by the daemon. */
+export type WorkItemKind = 'branch' | 'review' | 'drift' | 'watch';
+export type WorkItemState = 'needs_you' | 'running' | 'failed' | 'done';
+
+export interface WorkItem {
+  id: string;
+  kind: WorkItemKind;
+  state: WorkItemState;
+  title: string;
+  tag: string | null;
+  agent: string | null;
+  hostId: string | null;
+  targetId: string | null;
+  updatedAt: string;
+  summary: string | null;
+  pendingCount: number;
+}
+
+export interface WorkItemsCounts {
+  needsYou: number;
+  running: number;
+  failed: number;
+  done: number;
+  total: number;
+}
+
+export interface WorkItemsSnapshot {
+  ownerId: string;
+  rootId: string;
+  counts: WorkItemsCounts;
+  items: WorkItem[];
+}
+
 export interface TopicSupervisionSnapshot {
   watch: TopicWatchView | null;
   threads: TopicSupervisionBranch[];
@@ -2551,6 +2585,10 @@ export class Api {
   cancelAdvanceWatch(id: string): Promise<{ advance: AdvanceView | null }> { return this.request('DELETE', `/api/threads/${id}/advance/watch`); }
   threadSupervision(id: string): Promise<TopicSupervisionSnapshot> {
     return this.request('GET', `/api/threads/${id}/supervision`);
+  }
+  /** Server-projected branch/review/drift/watch inventory. Older daemons answer 404. */
+  workItems(id: string, signal?: AbortSignal): Promise<WorkItemsSnapshot> {
+    return this.request('GET', `/api/threads/${encodeURIComponent(id)}/work-items`, undefined, { signal });
   }
   setThreadSupervision(id: string, body: { intervalMinutes?: number | null; goal?: string | null; maxAttempts?: number }): Promise<{ watch: TopicWatchView | null }> {
     return this.request('PUT', `/api/threads/${id}/supervision`, body);

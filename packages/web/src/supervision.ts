@@ -1,4 +1,4 @@
-import type { Thread } from './api';
+import type { Thread, WorkItem, WorkItemKind, WorkItemState, WorkItemsCounts, WorkItemsSnapshot } from './api';
 import { channelLabel, type Item, type SupervisionAction, type TurnGroup } from './timeline';
 
 export type SupervisionAnswerEntry = Extract<SupervisionAction, { action: 'answer' }>;
@@ -532,6 +532,143 @@ export interface TopicFamilyBuckets {
   needsYou: Thread[];
   working: Thread[];
   done: Thread[];
+}
+
+/** The three numbers the compact dock actually shows. Failed work joins Needs You, as before. */
+export interface DockWorkItemCounts {
+  needsYou: number;
+  working: number;
+  done: number;
+  failed: number;
+  total: number;
+  source: 'local' | 'server';
+}
+
+const WORK_ITEM_KINDS = new Set<WorkItemKind>(['branch', 'review', 'drift', 'watch']);
+const WORK_ITEM_STATES = new Set<WorkItemState>(['needs_you', 'running', 'failed', 'done']);
+
+function nonNegativeInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function nullableText(value: unknown): string | null {
+  return typeof value === 'string' && value ? value : null;
+}
+
+/** Recomputes counts only when an older/partial response does not carry a complete count object. */
+export function deriveWorkItemsCounts(items: readonly WorkItem[]): WorkItemsCounts {
+  const counts: WorkItemsCounts = { needsYou: 0, running: 0, failed: 0, done: 0, total: items.length };
+  for (const item of items) {
+    if (item.state === 'needs_you') counts.needsYou++;
+    else if (item.state === 'running') counts.running++;
+    else if (item.state === 'failed') counts.failed++;
+    else counts.done++;
+  }
+  return counts;
+}
+
+/**
+ * Tolerant wire parsing for the additive endpoint. Malformed rows are skipped rather than
+ * breaking the dock; a null result means the caller should keep its local aggregation.
+ */
+export function parseWorkItemsSnapshot(raw: unknown): WorkItemsSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.ownerId !== 'string' || !Array.isArray(value.items)) return null;
+
+  const items: WorkItem[] = [];
+  const seen = new Set<string>();
+  for (const entry of value.items) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const row = entry as Record<string, unknown>;
+    if (typeof row.id !== 'string' || typeof row.title !== 'string' || typeof row.updatedAt !== 'string') continue;
+    if (typeof row.kind !== 'string' || !WORK_ITEM_KINDS.has(row.kind as WorkItemKind)) continue;
+    if (typeof row.state !== 'string' || !WORK_ITEM_STATES.has(row.state as WorkItemState)) continue;
+    const key = `${row.kind}:${row.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({
+      id: row.id,
+      kind: row.kind as WorkItemKind,
+      state: row.state as WorkItemState,
+      title: row.title,
+      tag: nullableText(row.tag),
+      agent: nullableText(row.agent),
+      hostId: nullableText(row.hostId),
+      targetId: nullableText(row.targetId),
+      updatedAt: row.updatedAt,
+      summary: nullableText(row.summary),
+      pendingCount: nonNegativeInt(row.pendingCount) ?? 0,
+    });
+  }
+
+  const rawCounts = value.counts && typeof value.counts === 'object' && !Array.isArray(value.counts)
+    ? value.counts as Record<string, unknown>
+    : null;
+  const needsYou = rawCounts ? nonNegativeInt(rawCounts.needsYou) : null;
+  const running = rawCounts ? nonNegativeInt(rawCounts.running) : null;
+  const failed = rawCounts ? nonNegativeInt(rawCounts.failed) : null;
+  const done = rawCounts ? nonNegativeInt(rawCounts.done) : null;
+  const total = rawCounts ? nonNegativeInt(rawCounts.total) : null;
+  const counts = needsYou !== null && running !== null && failed !== null && done !== null && total !== null
+    ? { needsYou, running, failed, done, total }
+    : deriveWorkItemsCounts(items);
+
+  return {
+    ownerId: value.ownerId,
+    rootId: typeof value.rootId === 'string' ? value.rootId : value.ownerId,
+    counts,
+    items,
+  };
+}
+
+/**
+ * Maps the full server inventory onto the dock's existing three buckets. The armed watch keeps
+ * its own independent pill, so it is removed from these counts instead of adding a fourth entry
+ * or changing the compact row. Failed branches appear under Needs You, matching local behavior.
+ */
+export function dockCountsFromWorkItems(snapshot: WorkItemsSnapshot): DockWorkItemCounts {
+  const counts: WorkItemsCounts = { ...snapshot.counts };
+  for (const item of snapshot.items) {
+    if (item.kind !== 'watch') continue;
+    if (item.state === 'needs_you') counts.needsYou = Math.max(0, counts.needsYou - 1);
+    else if (item.state === 'running') counts.running = Math.max(0, counts.running - 1);
+    else if (item.state === 'failed') counts.failed = Math.max(0, counts.failed - 1);
+    else counts.done = Math.max(0, counts.done - 1);
+  }
+  const needsYou = counts.needsYou + counts.failed;
+  return {
+    needsYou,
+    working: counts.running,
+    done: counts.done,
+    failed: counts.failed,
+    total: needsYou + counts.running + counts.done,
+    source: 'server',
+  };
+}
+
+export function localDockCounts(buckets: TopicFamilyBuckets): DockWorkItemCounts {
+  return {
+    needsYou: buckets.needsYou.length,
+    working: buckets.working.length,
+    done: buckets.done.length,
+    failed: 0,
+    total: buckets.total,
+    source: 'local',
+  };
+}
+
+/** Server counts when available; otherwise the unchanged zero-request local derivation. */
+export function topicFamilyCountView(
+  buckets: TopicFamilyBuckets,
+  workItems?: WorkItemsSnapshot | null,
+): DockWorkItemCounts {
+  return workItems ? dockCountsFromWorkItems(workItems) : localDockCounts(buckets);
+}
+
+/** Old daemons do not have the route. Other request errors also keep the last good/local view. */
+export function isMissingWorkItemsEndpoint(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { status?: unknown }).status === 404);
 }
 
 /**

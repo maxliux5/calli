@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
-import type { AgentInfo, Api, Thread, TopicPendingRequest, TopicSupervisionBranch } from '../api';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { AgentInfo, Api, Thread, TopicPendingRequest, TopicSupervisionBranch, WorkItem, WorkItemsSnapshot } from '../api';
 import { t } from '../i18n';
 import { folderName } from '../paths';
 import {
   BRANCH_COLLAPSE_MIN,
+  isMissingWorkItemsEndpoint,
   isPureWorkerBranch,
   markDoneSeen,
+  parseWorkItemsSnapshot,
   readSeenDoneMap,
   topicFamilyBuckets,
+  topicFamilyCountView,
   unseenDoneThreads,
   type PatrolTurnMeta,
   type SupervisionActionCounts,
@@ -56,6 +59,42 @@ function branchTagLabel(entry: { tag?: string | null; forkKind?: string | null; 
 type LiveThreadSummary = Pick<Thread, 'id' | 'title'> & Partial<Thread>;
 
 type DispatchTone = 'waiting' | 'running' | 'done' | 'error' | 'idle';
+
+/** One popover row: a server work item when projected, otherwise a plain local thread. */
+interface DockRow {
+  key: string;
+  item?: WorkItem;
+  thread?: Thread;
+}
+
+function workItemDispatchState(item: WorkItem): { text: string; tone: DispatchTone } {
+  if (item.state === 'needs_you') return { text: t('supervise.statusBlocked'), tone: 'waiting' };
+  if (item.state === 'failed') return { text: t('supervise.statusError'), tone: 'error' };
+  if (item.state === 'running') return { text: t('supervise.statusRunning'), tone: 'running' };
+  return { text: t('supervise.statusDone'), tone: 'done' };
+}
+
+function dockRowState(row: DockRow): { text: string; tone: DispatchTone; reason: { text: string; tone: 'warn' | 'error' } | null } {
+  // Branch rows keep the richer live progress note. Checker rows use the projected state because
+  // the target thread they point at may be done while its review/drift run is still active.
+  if (row.thread && (!row.item || row.item.kind === 'branch')) return dispatchStateOf(row.thread);
+  if (row.item) return { ...workItemDispatchState(row.item), reason: null };
+  return dispatchStateOf(row.thread);
+}
+
+function dockRowTitle(row: DockRow): string {
+  return row.thread?.title || row.item?.title || row.key;
+}
+
+function dockRowTag(row: DockRow): string | null {
+  if (row.item?.tag) return row.item.tag;
+  if (row.thread) return branchTagLabel({ tag: row.thread.forkTag, forkKind: row.thread.forkKind });
+  return null;
+}
+
+function dockRowTarget(row: DockRow): string {
+  return row.thread?.id || row.item?.targetId || row.item?.id || row.key;
+}
 
 function dispatchStateOf(thread: Partial<Thread> | undefined): {
   text: string;
@@ -621,13 +660,15 @@ export function SupervisionTurnHeader({
 
 function BranchListPopover({
   heading,
-  threads,
+  rows,
+  count = rows.length,
   agentsById,
   supervising,
   onSelect,
 }: {
   heading: string;
-  threads: Thread[];
+  rows: DockRow[];
+  count?: number;
   agentsById: ReadonlyMap<string, AgentInfo>;
   supervising: boolean;
   onSelect: (id: string) => void;
@@ -636,28 +677,32 @@ function BranchListPopover({
     <div className="tsup-pop">
       <div className="tsup-pop-head">
         <span>{heading}</span>
-        <span>{threads.length}</span>
+        <span>{count}</span>
       </div>
-      {threads.length === 0 ? (
+      {rows.length === 0 ? (
         <div className="tsup-pop-empty">{t('supervise.bucketEmpty')}</div>
       ) : (
-        threads.map((branch) => {
-          const st = dispatchStateOf(branch);
-          const tag = branchTagLabel({ tag: branch.forkTag, forkKind: branch.forkKind });
+        rows.map((row) => {
+          const branch = row.thread;
+          const st = dockRowState(row);
+          const title = dockRowTitle(row);
+          const tag = dockRowTag(row);
           const meta = branchMetaParts(branch, agentsById);
+          const targetId = dockRowTarget(row);
           return (
-            <div className="tsup-branch-entry" key={branch.id}>
+            <div className="tsup-branch-entry" key={row.key}>
               <button
                 type="button"
                 className="tsup-branch-card"
-                onClick={() => onSelect(branch.id)}
+                title={row.item?.summary ?? undefined}
+                onClick={() => onSelect(targetId)}
               >
                 <span className="tsup-branch-lead" aria-hidden="true">
                   {meta.icon ? <AgentMark path={meta.icon} size={14} /> : <IconFork size={13} />}
                 </span>
                 <span className="tsup-branch-main">
                   <span className="tsup-branch-top">
-                    <span className="tsup-branch-title">{branch.title}</span>
+                    <span className="tsup-branch-title">{title}</span>
                     {tag && <span className="tsup-branch-tag">{tag}</span>}
                     {supervising && st.tone !== 'done' && (
                       <span className="tsup-sup-chip">
@@ -676,11 +721,13 @@ function BranchListPopover({
                   <IconExternal size={13} />
                 </span>
               </button>
-              <ThinResultCard
-                result={branch.thinResult}
-                drift={branch.drift}
-                onOpenChecker={onSelect}
-              />
+              {(!row.item || row.item.kind === 'branch') && branch && (
+                <ThinResultCard
+                  result={branch.thinResult}
+                  drift={branch.drift}
+                  onOpenChecker={onSelect}
+                />
+              )}
             </div>
           );
         })
@@ -691,14 +738,16 @@ function BranchListPopover({
 
 function DoneBranchListPopover({
   heading,
-  threads,
+  rows,
+  count,
   unseen,
   agentsById,
   onMarkSeen,
   onSelect,
 }: {
   heading: string;
-  threads: Thread[];
+  rows: DockRow[];
+  count?: number;
   unseen: Thread[];
   agentsById: ReadonlyMap<string, AgentInfo>;
   onMarkSeen: (items: Thread[]) => void;
@@ -711,7 +760,8 @@ function DoneBranchListPopover({
   return (
     <BranchListPopover
       heading={heading}
-      threads={threads}
+      rows={rows}
+      count={count}
       agentsById={agentsById}
       supervising={false}
       onSelect={onSelect}
@@ -727,7 +777,8 @@ function DoneBranchListPopover({
 function NeedsYouPopover({
   api,
   ownerId,
-  threads,
+  rows,
+  count = rows.length,
   agentsById,
   onSelect,
   onRefresh,
@@ -735,19 +786,25 @@ function NeedsYouPopover({
 }: {
   api: Api;
   ownerId: string;
-  threads: Thread[];
+  rows: DockRow[];
+  /** Canonical server count; can include review/drift items that have no pending card. */
+  count?: number;
   agentsById: ReadonlyMap<string, AgentInfo>;
   onSelect: (id: string) => void;
   onRefresh: () => unknown;
   onError: (error: unknown) => void;
 }) {
-  const [state, setState] = useState<'loading' | 'ready' | 'error'>(() => (threads.length ? 'loading' : 'ready'));
+  const pendingTargets = rows.filter((row): row is DockRow & { thread: Thread } =>
+    Boolean(row.thread) && (!row.item || row.item.kind === 'branch'));
+  const pendingTargetCount = pendingTargets.length;
+  const pendingTargetKey = pendingTargets.map((row) => row.thread.id).join('|');
+  const [state, setState] = useState<'loading' | 'ready' | 'error'>(() => (pendingTargetCount ? 'loading' : 'ready'));
   const [details, setDetails] = useState<Map<string, TopicSupervisionBranch>>(new Map());
   const [busyId, setBusyId] = useState<string | null>(null);
   const [handled, setHandled] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
-    if (!threads.length) {
+    if (!pendingTargetCount) {
       setState('ready');
       return;
     }
@@ -765,7 +822,7 @@ function NeedsYouPopover({
       },
     );
     return () => { alive = false; };
-  }, [api, ownerId, threads.length]);
+  }, [api, ownerId, pendingTargetKey]);
 
   const act = useCallback(async (requestId: string, fn: () => Promise<void>) => {
     setBusyId(requestId);
@@ -782,14 +839,16 @@ function NeedsYouPopover({
 
   // First actionable pending request receives 1 / 2 / 3 keyboard shortcuts while the tray is open.
   const firstPending = useMemo(() => {
-    for (const branch of threads) {
+    for (const branchRow of pendingTargets) {
+      const branch = branchRow.thread;
       const list = details.get(branch.id)?.pending ?? [];
       for (const req of list) {
         if (!handled.has(req.requestId)) return { branch, req };
       }
     }
     return null;
-  }, [details, handled, threads]);
+    // `rows` is memoized by the dock and stays stable across this popover's local state updates.
+  }, [details, handled, rows]);
 
   useEffect(() => {
     if (!firstPending || busyId) return;
@@ -916,32 +975,38 @@ function NeedsYouPopover({
     <div className="tsup-pop">
       <div className="tsup-pop-head">
         <span>{t('supervise.bucketNeedsYou')}</span>
-        <span>{threads.length}</span>
+        <span>{count}</span>
       </div>
-      {threads.length === 0 ? (
+      {rows.length === 0 ? (
         <div className="tsup-pop-empty">{t('supervise.bucketEmpty')}</div>
       ) : (
         <>
           {state === 'loading' && <div className="tsup-pop-status">{t('supervise.loadingPending')}</div>}
           {state === 'error' && <div className="tsup-pop-status warn">{t('supervise.loadPendingFailed')}</div>}
-          {threads.map((branch) => {
-            const st = dispatchStateOf(branch);
-            const tag = branchTagLabel({ tag: branch.forkTag, forkKind: branch.forkKind });
+          {rows.map((row) => {
+            const branch = row.thread;
+            const st = dockRowState(row);
+            const title = dockRowTitle(row);
+            const tag = dockRowTag(row);
             const meta = branchMetaParts(branch, agentsById);
-            const pending = details.get(branch.id)?.pending ?? [];
+            const targetId = dockRowTarget(row);
+            const pending = branch && (!row.item || row.item.kind === 'branch')
+              ? details.get(branch.id)?.pending ?? []
+              : [];
             return (
-              <div key={branch.id} className="tsup-needs-wrap">
+              <div key={row.key} className="tsup-needs-wrap">
                 <button
                   type="button"
                   className="tsup-branch-card"
-                  onClick={() => onSelect(branch.id)}
+                  title={row.item?.summary ?? undefined}
+                  onClick={() => onSelect(targetId)}
                 >
                   <span className="tsup-branch-lead" aria-hidden="true">
                     {meta.icon ? <AgentMark path={meta.icon} size={14} /> : <IconFork size={13} />}
                   </span>
                   <span className="tsup-branch-main">
                     <span className="tsup-branch-top">
-                      <span className="tsup-branch-title">{branch.title}</span>
+                      <span className="tsup-branch-title">{title}</span>
                       {tag && <span className="tsup-branch-tag">{tag}</span>}
                     </span>
                     <span className={`tsup-branch-sub is-${st.tone}`}>
@@ -954,7 +1019,7 @@ function NeedsYouPopover({
                     <IconExternal size={13} />
                   </span>
                 </button>
-                {pending.map((req) => renderPending(branch, req))}
+                {branch && pending.map((req) => renderPending(branch, req))}
               </div>
             );
           })}
@@ -996,9 +1061,80 @@ export function TopicSupervisionDock({
   const unseenDone = useMemo(() => unseenDoneThreads(buckets.done, seenDone), [buckets.done, seenDone]);
   const isPureWorker = isPureWorkerBranch(thread);
   const watch = !isPureWorker && thread.supervision?.active ? thread.supervision : null;
+  const [projection, setProjection] = useState<{ ownerId: string; snapshot: WorkItemsSnapshot } | null>(null);
+  const unsupportedRef = useRef(false);
+  const familyRevision = useMemo(() => [
+    ...buckets.needsYou,
+    ...buckets.working,
+    ...buckets.done,
+  ].map((item) => [
+    item.id,
+    item.status,
+    item.waiting ? 'waiting' : '',
+    item.waitingReason ?? '',
+    item.doneAt ?? '',
+    item.report?.stage ?? '',
+    item.reviewStatus ?? item.review?.status ?? '',
+    item.drift?.status ?? '',
+    item.autoReview?.status ?? '',
+    item.updatedAt,
+  ].join(':')).join('|'), [buckets]);
 
-  if (isPureWorker || (buckets.total === 0 && !watch)) return null;
-  if (suppressNeeds && !watch && buckets.working.length === 0 && buckets.done.length === 0) return null;
+  // The server projection is an optional enhancement: local buckets render immediately and a
+  // missing/old endpoint never becomes a visible error or blocks the dock.
+  useEffect(() => {
+    if (isPureWorker || buckets.total === 0 || unsupportedRef.current) return;
+    if (typeof api.workItems !== 'function') {
+      unsupportedRef.current = true;
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void api.workItems(thread.id, controller.signal).then((raw) => {
+        const snapshot = parseWorkItemsSnapshot(raw);
+        if (snapshot && snapshot.ownerId === thread.id) setProjection({ ownerId: thread.id, snapshot });
+      }, (error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (isMissingWorkItemsEndpoint(error)) unsupportedRef.current = true;
+        // Keep the last good projection or the local fallback for transient failures.
+      });
+    }, 120);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [api, thread.id, buckets.total, familyRevision, isPureWorker]);
+
+  const activeProjection = buckets.total > 0 && projection?.ownerId === thread.id ? projection.snapshot : null;
+  const counts = topicFamilyCountView(buckets, activeProjection);
+  const rows = useMemo(() => {
+    if (!activeProjection) {
+      return {
+        needsYou: buckets.needsYou.map((branch) => ({ key: branch.id, thread: branch })),
+        working: buckets.working.map((branch) => ({ key: branch.id, thread: branch })),
+        done: buckets.done.map((branch) => ({ key: branch.id, thread: branch })),
+      };
+    }
+    const byId = new Map(threads.map((item) => [item.id, item]));
+    const next: { needsYou: DockRow[]; working: DockRow[]; done: DockRow[] } = {
+      needsYou: [], working: [], done: [],
+    };
+    for (const item of activeProjection.items) {
+      if (item.kind === 'watch') continue;
+      const bucket = item.state === 'needs_you' || item.state === 'failed'
+        ? 'needsYou'
+        : item.state === 'running' ? 'working' : 'done';
+      next[bucket].push({
+        key: item.id,
+        item,
+        thread: item.targetId ? byId.get(item.targetId) : undefined,
+      });
+    }
+    return next;
+  }, [activeProjection, buckets, threads]);
+
+  if (isPureWorker || (counts.total === 0 && !watch)) return null;
+  if (suppressNeeds && !watch && counts.working === 0 && counts.done === 0) return null;
 
   const stopWatch = async (close: () => void) => {
     setStopping(true);
@@ -1020,8 +1156,8 @@ export function TopicSupervisionDock({
     onOpenThread(id);
   };
 
-  const hasRunning = buckets.working.some((b) => b.status === 'running');
-  const showBuckets = buckets.total > 0 && (buckets.working.length > 0 || buckets.done.length > 0 || !suppressNeeds);
+  const hasRunning = rows.working.some((row) => row.thread?.status === 'running');
+  const showBuckets = counts.total > 0 && (counts.working > 0 || counts.done > 0 || !suppressNeeds);
 
   const watchControl = watch ? (
     <Popover
@@ -1074,11 +1210,11 @@ export function TopicSupervisionDock({
             label={t('supervise.bucketNeedsYou')}
             placement="above"
             align="start"
-            triggerClassName={`tsup-dock-pill is-needs${buckets.needsYou.length > 0 ? ' attention' : ''}`}
+            triggerClassName={`tsup-dock-pill is-needs${counts.needsYou > 0 ? ' attention' : ''}`}
             trigger={
               <span>
-                {buckets.needsYou.length > 0
-                  ? t('supervise.pillNeedsYouCount', buckets.needsYou.length)
+                {counts.needsYou > 0
+                  ? t('supervise.pillNeedsYouCount', counts.needsYou)
                   : t('supervise.pillNeedsYou')}
               </span>
             }
@@ -1087,7 +1223,8 @@ export function TopicSupervisionDock({
               <NeedsYouPopover
                 api={api}
                 ownerId={thread.id}
-                threads={buckets.needsYou}
+                rows={rows.needsYou}
+                count={counts.needsYou}
                 agentsById={agentsById}
                 onSelect={(id) => { close(); onOpenThread(id); }}
                 onRefresh={onRefresh}
@@ -1107,8 +1244,8 @@ export function TopicSupervisionDock({
                   <span className="tsup-dock-dot running" aria-hidden="true" />
                 )}
                 <span>
-                  {buckets.working.length > 0
-                    ? t('supervise.pillWorkingCount', buckets.working.length)
+                  {counts.working > 0
+                    ? t('supervise.pillWorkingCount', counts.working)
                     : t('supervise.pillWorking')}
                 </span>
               </>
@@ -1117,7 +1254,8 @@ export function TopicSupervisionDock({
             {(close) => (
               <BranchListPopover
                 heading={t('supervise.bucketWorking')}
-                threads={buckets.working}
+                rows={rows.working}
+                count={counts.working}
                 agentsById={agentsById}
                 supervising={Boolean(watch)}
                 onSelect={(id) => { close(); onOpenThread(id); }}
@@ -1132,10 +1270,10 @@ export function TopicSupervisionDock({
             triggerClassName={`tsup-dock-pill is-done${unseenDone.length > 0 ? ' is-unseen' : ''}`}
             trigger={
               <>
-                {buckets.done.length > 0 && <IconCheck size={12} />}
+                {counts.done > 0 && <IconCheck size={12} />}
                 <span>
-                  {buckets.done.length > 0
-                    ? t('supervise.pillDoneCount', buckets.done.length)
+                  {counts.done > 0
+                    ? t('supervise.pillDoneCount', counts.done)
                     : t('supervise.pillDone')}
                 </span>
               </>
@@ -1144,7 +1282,8 @@ export function TopicSupervisionDock({
             {(close) => (
               <DoneBranchListPopover
                 heading={t('supervise.bucketDone')}
-                threads={buckets.done}
+                rows={rows.done}
+                count={counts.done}
                 unseen={unseenDone}
                 agentsById={agentsById}
                 onMarkSeen={(items) => setSeenDone(markDoneSeen(items))}
