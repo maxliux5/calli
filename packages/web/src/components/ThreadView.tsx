@@ -751,7 +751,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           }
           const g = entry.group;
           const model = entry.model;
-          const rounds = model.foldable || model.processItems.length > 0 ? [{
+          const rounds = model.foldable || model.processItems.length > 0 || Boolean(model.summary) ? [{
             key: g.items[0]?.key || g.turnId,
             turnId: g.turnId,
             label: supervisionWakeLabel(g.items),

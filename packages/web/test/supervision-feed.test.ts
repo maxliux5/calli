@@ -9,6 +9,7 @@ import {
   effectiveSupervisorId,
   groupSupervisionItems,
   isDuplicateErrorEcho,
+  latestSupervisionStamp,
   patrolTurnMeta,
   planSupervisionTimeline,
   silentSupervisionTurn,
@@ -334,6 +335,24 @@ function doneWork(turnId: string): Item {
   return { kind: 'work', key: `work-${turnId}`, turnId, done: true } as Item;
 }
 
+function actionsItem(turnId: string, text: string, at?: string): Item {
+  return { kind: 'actions', key: `actions-${turnId}-${text.length}`, turnId, text, ...(at ? { at } : {}) };
+}
+
+function silentFinishItem(turnId: string, summary: string, at: string): Item {
+  return {
+    kind: 'supervision', key: `finish-${turnId}-${at}`, turnId,
+    data: { action: 'finish', visibility: 'silent', summary, at },
+  };
+}
+
+function branchItem(turnId: string, at: string): Item {
+  return {
+    kind: 'supervision', key: `branch-${turnId}`, turnId,
+    data: { action: 'branch', targetId: `child-${turnId}`, targetTitle: '分支 B', tag: '续接', wake: 'continued', at },
+  };
+}
+
 test('duplicate provider error echoes hide only when no substantial analysis follows', () => {
   const turnId = 'err-1';
   const error: Item = { kind: 'error', key: 'error-1', turnId, message: 'API Error: 502 Bad Gateway' };
@@ -406,6 +425,171 @@ test('completed background turns fold, but live work, pending requests, errors a
   assert.equal(promoted.foldable, false);
   assert.equal(promoted.processKeys.has(userFinish.key), false);
   assert.ok(groupSupervisionItems(promotedItems).some((entry) => entry.kind === 'item' && entry.item.key === userFinish.key));
+});
+
+test('silent finish hides the completed closing answer and action row while keeping its summary', () => {
+  const turnId = 'silent-closing';
+  const closing = '常规巡检（静默模式）：未发现新增阻塞，等待后台 watch 唤醒。';
+  const finish = silentFinishItem(turnId, '三轮检查正常，无新增阻塞', '2026-12-21T08:39:00.000Z');
+  const answer = assistantItem(turnId, closing);
+  const actions = actionsItem(turnId, closing, '2026-12-21T08:39:05.000Z');
+  const items = [wakeUser(turnId), doneWork(turnId), finish, answer, actions];
+  const model = supervisionTurnModel(items);
+
+  assert.equal(model.foldable, true);
+  assert.equal(model.hasVisibleAnswer, false);
+  assert.ok(model.hiddenAssistantKeys.has(answer.key));
+  assert.ok(model.hiddenActionKeys.has(actions.key));
+  assert.equal(model.summary, '三轮检查正常，无新增阻塞');
+  const visible = visibleSupervisionItems(items, model);
+  assert.equal(visible.some((it) => it.key === answer.key || it.key === actions.key), false);
+});
+
+test('empty silent finish summary falls back to the folded closing answer text', () => {
+  const turnId = 'silent-empty-summary';
+  const first = '第一轮收尾：分支正常。';
+  const second = '补充：等待下一轮 watch。';
+  const finish = silentFinishItem(turnId, '   ', '2026-12-21T08:44:00.000Z');
+  const firstAnswer = assistantItem(turnId, first);
+  const emptyAnswer = assistantItem(turnId, '');
+  const secondAnswer = assistantItem(turnId, second);
+  const items = [wakeUser(turnId), finish, firstAnswer, emptyAnswer, secondAnswer];
+  const model = supervisionTurnModel(items);
+
+  assert.equal(model.foldable, true);
+  assert.equal(model.summary, `${first}\n${second}`);
+  assert.ok(model.hiddenAssistantKeys.has(firstAnswer.key));
+  assert.ok(model.hiddenAssistantKeys.has(emptyAnswer.key));
+  assert.ok(model.hiddenAssistantKeys.has(secondAnswer.key));
+});
+
+test('three real silent patrol turns merge into one background disclosure with the latest timestamp', () => {
+  const turns: Item[] = [];
+  const summaries = ['08:39 巡检正常', '08:44 已代答一次审批', '08:50 巡检正常'];
+  const minutes = [39, 44, 50];
+  const closing = (round: number) => `常规巡检（静默模式）第 ${round} 轮：等待后台 watch 唤醒。`;
+  for (const [index, id] of ['patrol-1', 'patrol-2', 'patrol-3'].entries()) {
+    turns.push(wakeUser(id));
+    turns.push(doneWork(id));
+    if (index === 1) turns.push(answerItem(`answer-${id}`, id, 'child-1', '分支 A', 1));
+    turns.push(silentFinishItem(id, summaries[index]!, `2026-12-21T08:${minutes[index]!}:00.000Z`));
+    const text = closing(index + 1);
+    turns.push(assistantItem(id, text));
+    turns.push(actionsItem(id, text, `2026-12-21T08:${minutes[index]!}:05.000Z`));
+  }
+
+  const plan = planSupervisionTimeline(groupByTurn(turns));
+  assert.equal(plan.length, 1);
+  const entry = plan[0]!;
+  assert.equal(entry.kind, 'background');
+  if (entry.kind !== 'background') return;
+  assert.equal(entry.turns.length, 3);
+  assert.equal(entry.models.length, 3);
+  assert.deepEqual(combineSupervisionCounts(entry.models), { say: 0, answer: 1, accept: 0, stop: 0 });
+  assert.equal(latestSupervisionStamp(entry.models), '2026-12-21T08:50:05.000Z');
+  for (const model of entry.models) {
+    assert.equal(model.foldable, true);
+    assert.equal(model.hasVisibleAnswer, false);
+  }
+
+  const rounds = entry.turns.map((group, index) => {
+    const model = entry.models[index]!;
+    return {
+      key: group.items[0]?.key || group.turnId,
+      turnId: group.turnId,
+      label: '督办巡检',
+      at: model.at,
+      summary: model.summary,
+      items: model.processItems,
+    };
+  });
+  const html = renderToStaticMarkup(createElement(SupervisionTurnHeader, {
+    turnId: entry.turns[0]!.turnId,
+    source: null,
+    sourceLabel: '',
+    rounds,
+    counts: combineSupervisionCounts(entry.models),
+    at: latestSupervisionStamp(entry.models),
+    renderItems: () => null,
+  }));
+  assert.match(html, /后台跟进 3 轮/);
+  assert.match(html, /代答 1 项/);
+  assert.match(html, /08:50/);
+  assert.equal((html.match(/class="tsup-process-toggle"/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /tsup-process-timeline/);
+  assert.doesNotMatch(html, /常规巡检（静默模式）/);
+  assert.doesNotMatch(html, /08:39 巡检正常/);
+});
+
+test('silent turn with a branch card keeps the card visible and still offers its summary disclosure without work items', () => {
+  const turnId = 'silent-branch';
+  const closing = '已接续分支，等待后台验证。';
+  const branch = branchItem(turnId, '2026-12-21T09:00:00.000Z');
+  const finish = silentFinishItem(turnId, '已派发续接分支并完成交接', '2026-12-21T09:00:01.000Z');
+  const answer = assistantItem(turnId, closing);
+  const actions = actionsItem(turnId, closing);
+  const items = [wakeUser(turnId), finish, branch, answer, actions];
+  const model = supervisionTurnModel(items);
+
+  assert.equal(model.foldable, false);
+  assert.equal(model.processItems.length, 0);
+  assert.ok(model.summary, 'summary alone must create an expandable round in ThreadView');
+  assert.equal(model.summary, '已派发续接分支并完成交接');
+  assert.ok(model.hiddenAssistantKeys.has(answer.key));
+  assert.ok(model.hiddenActionKeys.has(actions.key));
+  assert.equal(model.processKeys.has(branch.key), false);
+  const visible = visibleSupervisionItems(items, model);
+  assert.ok(visible.some((it) => it.key === branch.key));
+  assert.equal(visible.some((it) => it.key === answer.key || it.key === actions.key), false);
+});
+
+test('silent hiding never applies to streaming output, blockers, user promotion or ordinary conclusions', () => {
+  const closing = '巡检收尾正文必须保留。';
+  const assertFullyVisible = (turnId: string, extra: Item[], finish = true) => {
+    const answer = assistantItem(turnId, closing);
+    const actions = actionsItem(turnId, closing);
+    const items = [
+      wakeUser(turnId),
+      ...(finish ? [silentFinishItem(turnId, '静默完成', '2026-12-21T09:10:00.000Z')] : []),
+      ...extra,
+      answer,
+      actions,
+    ];
+    const model = supervisionTurnModel(items);
+    assert.equal(model.foldable, false, `${turnId} must not fold`);
+    assert.equal(model.hiddenAssistantKeys.has(answer.key), false, `${turnId} assistant must stay visible`);
+    assert.equal(model.hiddenActionKeys.has(actions.key), false, `${turnId} actions must stay visible`);
+    const visible = visibleSupervisionItems(items, model);
+    for (const item of [...extra, answer, actions]) {
+      assert.ok(visible.some((it) => it.key === item.key), `${turnId}: ${item.kind} must stay visible`);
+    }
+  };
+
+  const streaming = assistantItem('streaming', '正在输出收尾', false);
+  assertFullyVisible('streaming', [streaming]);
+
+  assertFullyVisible('with-error', [{ kind: 'error', key: 'error-guard', turnId: 'with-error', message: 'boom' }]);
+  const pendingApproval: Item = {
+    kind: 'approval', key: 'approval-guard', turnId: 'with-approval', approvalId: 'ap-guard', title: 'npm test',
+    options: [], decision: null, diffs: [], command: 'npm test',
+  };
+  assertFullyVisible('with-approval', [pendingApproval]);
+  const pendingInput: Item = {
+    kind: 'input', key: 'input-guard', turnId: 'with-input', inputId: 'in-guard', title: '选择方案', questions: [], answer: null,
+  };
+  assertFullyVisible('with-input', [pendingInput]);
+  const waiting: Item = {
+    kind: 'waiting', key: 'waiting-guard', turnId: 'with-waiting',
+    startedAt: '2026-12-21T09:10:00.000Z', phase: 'response',
+  };
+  assertFullyVisible('with-waiting', [waiting]);
+
+  const userFinish: Item = {
+    kind: 'supervision', key: 'finish-user-guard', turnId: 'user-promoted',
+    data: { action: 'finish', visibility: 'user', summary: '需要你拍板', at: '2026-12-21T09:11:00.000Z' },
+  };
+  assertFullyVisible('user-promoted', [userFinish]);
+  assertFullyVisible('ordinary-short', [], false);
 });
 
 test('consecutive pure background turns merge, while a substantive answer starts its own visible turn', () => {
@@ -546,16 +730,15 @@ test('bottom watch control is an independent compact icon pill, with a short lab
   assert.doesNotMatch(suppressed, /class="tsup-dock-pill(?:\s|")/, 'no status segment when the entire bucket row is suppressed');
 });
 
-test('P0-1: every unhandled visible item blocks whole-turn background folding', () => {
+test('P0-1: every remaining unhandled visible item blocks whole-turn background folding', () => {
+  // Completed closing text and action rows are handled by the explicit silent-turn hiding above.
   const kinds = [
     'fork', 'changes', 'plan', 'proposal', 'notice', 'agent-warning', 'voice-recap',
-    'handover-summary', 'model-switch', 'quota-resume', 'turn-retry', 'actions', 'assistant',
+    'handover-summary', 'model-switch', 'quota-resume', 'turn-retry',
   ];
   for (const kind of kinds) {
     const turnId = `visible-${kind}`;
-    const extra = kind === 'assistant'
-      ? assistantItem(turnId, '这是需要保留的正式结论。')
-      : { kind, key: `extra-${kind}`, turnId, ...(kind === 'proposal' || kind === 'plan' ? { done: true } : {}) } as Item;
+    const extra = { kind, key: `extra-${kind}`, turnId, ...(kind === 'proposal' || kind === 'plan' ? { done: true } : {}) } as Item;
     const finish: Item = {
       kind: 'supervision', key: `finish-${kind}`, turnId,
       data: { action: 'finish', visibility: 'silent', summary: '后台完成', at: '2026-12-18T14:05:00.000Z' },
@@ -627,6 +810,24 @@ test('P1-4: all actions are hidden only when every assistant message is an error
   ];
   const model = supervisionTurnModel([wakeUser(turnId), ...errors, first, second, ...actions]);
   assert.deepEqual([...model.hiddenActionKeys].sort(), ['act-1', 'act-2']);
+});
+
+test('an empty assistant item does not prevent error-echo action hiding', () => {
+  const turnId = 'echo-empty-assistant';
+  const text = 'API Error: 502 Bad Gateway';
+  const echo = assistantItem(turnId, text);
+  const empty = assistantItem(turnId, '');
+  const actions = actionsItem(turnId, text);
+  const model = supervisionTurnModel([
+    wakeUser(turnId),
+    { kind: 'error', key: 'err-empty', turnId, message: '502 Bad Gateway' },
+    echo,
+    empty,
+    actions,
+  ]);
+  assert.ok(model.hiddenAssistantKeys.has(echo.key));
+  assert.equal(model.hiddenAssistantKeys.has(empty.key), false);
+  assert.ok(model.hiddenActionKeys.has(actions.key));
 });
 
 test('P1-1: a visible answer suppresses duplicate user-finish summary and process summary', () => {

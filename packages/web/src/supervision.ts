@@ -290,12 +290,18 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
     };
   }
 
-  const hiddenAssistants = items.filter((it): it is Extract<Item, { kind: 'assistant' }> =>
-    it.kind === 'assistant' && isDuplicateErrorEcho(items, it));
+  const blocker = supervisionTurnHasBlocker(items);
+  const silent = blocker ? null : silentSupervisionTurn(items);
+  const hiddenAssistants = items.filter((it): it is Extract<Item, { kind: 'assistant' }> => {
+    if (it.kind !== 'assistant') return false;
+    return silent !== null ? it.done : isDuplicateErrorEcho(items, it);
+  });
   const hiddenAssistantKeys = new Set(hiddenAssistants.map((it) => it.key));
-  const assistantCount = items.filter((it) => it.kind === 'assistant' && it.text.trim()).length;
-  const allAssistantsAreEchoes = assistantCount > 0 && hiddenAssistantKeys.size === assistantCount;
-  const hiddenActionKeys = new Set(items.filter((it) => it.kind === 'actions' && allAssistantsAreEchoes).map((it) => it.key));
+  const nonEmptyAssistants = items.filter((it) => it.kind === 'assistant' && it.text.trim());
+  const allNonEmptyAssistantsHidden = nonEmptyAssistants.length > 0
+    && nonEmptyAssistants.every((it) => hiddenAssistantKeys.has(it.key));
+  const hiddenActionKeys = new Set(items.filter((it) =>
+    it.kind === 'actions' && (silent !== null || allNonEmptyAssistantsHidden)).map((it) => it.key));
   const hasVisibleAnswer = items.some((it) =>
     it.kind === 'assistant' && Boolean(it.text.trim()) && !hiddenAssistantKeys.has(it.key));
 
@@ -309,7 +315,6 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
     return !(it.kind === 'supervision' && it.data.action === 'finish');
   });
 
-  const blocker = supervisionTurnHasBlocker(items);
   const settled = items.some((it) =>
     it.kind === 'actions'
     || (it.kind === 'assistant' && it.done)
@@ -317,12 +322,17 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
     || it.kind === 'stopped'
     || (it.kind === 'supervision' && it.data.action === 'finish'));
   const foldable = settled && !blocker && !hasUnhandledVisibleItem
-    && (Boolean(silentSupervisionTurn(items)) || !hasVisibleAnswer);
+    && (silent !== null || !hasVisibleAnswer);
   const source = foldable ? null : patrolTurnMeta(items);
   const at = latestStamp(items);
   const finish = [...items].reverse().find((it): it is Extract<Item, { kind: 'supervision' }> & { data: Extract<SupervisionAction, { action: 'finish' }> } =>
     it.kind === 'supervision' && it.data.action === 'finish' && Boolean(it.data.summary?.trim()));
-  const summary = hasVisibleAnswer ? '' : finish?.data.summary?.trim() || '';
+  const hiddenAnswerText = items
+    .filter((it): it is Extract<Item, { kind: 'assistant' }> => it.kind === 'assistant' && hiddenAssistantKeys.has(it.key))
+    .map((it) => it.text.trim())
+    .filter(Boolean)
+    .join('\n');
+  const summary = hasVisibleAnswer ? '' : finish?.data.summary?.trim() || hiddenAnswerText;
 
   return {
     wake: true,
