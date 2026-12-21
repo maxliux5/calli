@@ -2118,7 +2118,20 @@ export function createHttpServer(deps: HttpDeps): Server {
       const body = await readJson(req);
       const decision: ApprovalDecision = body.cancel ? { cancelled: true } : { optionId: String(body.optionId ?? '') };
       if (!('cancelled' in decision) && !decision.optionId) throw new HttpError(400, 'optionId is required');
-      if (!manager.resolveApproval(parts[2], decision)) throw new HttpError(404, 'approval not found or already resolved');
+      let switchPermissionMode: 'auto_edit' | 'full_access' | undefined;
+      if (body.switchPermissionMode !== undefined && body.switchPermissionMode !== null) {
+        if (body.switchPermissionMode !== 'auto_edit' && body.switchPermissionMode !== 'full_access') {
+          throw new HttpError(400, 'switchPermissionMode must be auto_edit or full_access');
+        }
+        if ('cancelled' in decision) {
+          throw new HttpError(400, 'switchPermissionMode cannot be used with cancel');
+        }
+        switchPermissionMode = body.switchPermissionMode;
+      }
+      const ok = switchPermissionMode
+        ? manager.resolveApprovalWithPermissionUpgrade(parts[2], decision, switchPermissionMode)
+        : manager.resolveApproval(parts[2], decision);
+      if (!ok) throw new HttpError(404, 'approval not found or already resolved');
       res.writeHead(204).end();
       return;
     }

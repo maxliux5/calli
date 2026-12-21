@@ -3,7 +3,8 @@ import { t } from '../i18n';
 import type { AgentInfo, Api, UserInputAnswer, UserQuestion } from '../api';
 import { shortenPaths } from '../paths';
 import type { Item } from '../timeline';
-import { approvalContent } from '../approval';
+import { approvalContent, approvalUpgradeModes, type ApprovalUpgradeMode } from '../approval';
+import { Dialog } from './Dialog';
 import { DispatchSheet } from './DispatchSheet';
 import { AutoRecommendRequest } from './AutoRecommendStatus';
 import { DiffView, optionLabel, Stats } from './ThreadView';
@@ -26,8 +27,11 @@ interface Props {
   /** Supplied by full app surfaces so inline dispatch prompts can browse agents and live models. */
   api?: Api;
   agents?: readonly AgentInfo[];
+  /** Current thread permission mode and the target agent's supported modes, for one-tap upgrades. */
+  permissionMode?: string;
+  supportedPermissionModes?: readonly string[];
   onAnswer: (id: string, answer: UserInputAnswer) => Promise<void> | void;
-  onDecide: (approvalId: string, optionId: string | null) => Promise<void> | void;
+  onDecide: (approvalId: string, optionId: string | null, switchPermissionMode?: ApprovalUpgradeMode) => Promise<void> | void;
   /** Goes ahead with the plan: sends the go-ahead message, in execute mode. Missing while a turn runs. */
   onExecutePlan?: () => Promise<void> | void;
   /** Sends the plan back with what must change, putting the thread in plan mode again. */
@@ -409,21 +413,29 @@ function HubPlanSheet({ onExecutePlan, onRejectPlan, onSkipPlan }: Pick<Props, '
 }
 
 /** A command or file change the agent wants to run past the user first. */
-function ApprovalSheet({ item, roots, onDecide }: { item: Extract<Item, { kind: 'approval' }>; roots: string[]; onDecide: Props['onDecide'] }) {
+function ApprovalSheet({ item, roots, permissionMode, supportedPermissionModes, onDecide }: {
+  item: Extract<Item, { kind: 'approval' }>;
+  roots: string[];
+  permissionMode?: string;
+  supportedPermissionModes?: readonly string[];
+  onDecide: Props['onDecide'];
+}) {
   const [showDiff, setShowDiff] = useState(false);
+  const [confirmFullAccess, setConfirmFullAccess] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const submitting = useRef(false);
   const reject = item.options.find((o) => o.kind === 'reject_once') ?? item.options.find((o) => o.kind.startsWith('reject'));
   const primary = item.options.find((o) => o.kind === 'allow_once');
+  const upgradeModes = primary ? approvalUpgradeModes(permissionMode, supportedPermissionModes) : [];
   const content = approvalContent(item.title, item.command, t('sheet.approval.commandTitle'), t('sheet.approval.defaultTitle'));
-  const submit = async (optionId: string | null) => {
+  const submit = async (optionId: string | null, switchPermissionMode?: ApprovalUpgradeMode) => {
     if (submitting.current) return;
     submitting.current = true;
     setBusy(true);
     setError('');
     try {
-      await onDecide(item.approvalId, optionId);
+      await onDecide(item.approvalId, optionId, switchPermissionMode);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       submitting.current = false;
@@ -469,6 +481,22 @@ function ApprovalSheet({ item, roots, onDecide }: { item: Extract<Item, { kind: 
                 onClick={() => void submit(o.optionId)}
               />
             ))}
+            {primary && upgradeModes.includes('auto_edit') && (
+              <OptionRow
+                name={t('sheet.approval.allowAndAutoEdit')}
+                description={t('sheet.approval.allowAndAutoEditDesc')}
+                disabled={busy}
+                onClick={() => void submit(primary.optionId, 'auto_edit')}
+              />
+            )}
+            {primary && upgradeModes.includes('full_access') && (
+              <OptionRow
+                name={t('sheet.approval.allowAndFullAccess')}
+                description={t('sheet.approval.allowAndFullAccessDesc')}
+                disabled={busy}
+                onClick={() => setConfirmFullAccess(true)}
+              />
+            )}
           </div>
         </div>
         <div className="sheet-approval-footer" aria-busy={busy}>
@@ -488,6 +516,18 @@ function ApprovalSheet({ item, roots, onDecide }: { item: Extract<Item, { kind: 
           {error && <SheetError error={error} />}
         </div>
       </Sheet>
+      {confirmFullAccess && primary && (
+        <Dialog
+          title={t('sheet.approval.fullAccessConfirmTitle')}
+          message={t('sheet.approval.fullAccessConfirmMessage')}
+          confirmLabel={t('sheet.approval.fullAccessConfirmAction')}
+          onCancel={() => setConfirmFullAccess(false)}
+          onConfirm={() => {
+            setConfirmFullAccess(false);
+            void submit(primary.optionId, 'full_access');
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -517,5 +557,13 @@ export function ActionSheet(props: Props) {
   }
   if (target.kind === 'plan-approval') return <PlanApprovalSheet item={target.item} onAnswer={props.onAnswer} api={props.api} />;
   if (target.kind === 'hub-plan') return <HubPlanSheet onExecutePlan={props.onExecutePlan} onRejectPlan={props.onRejectPlan} onSkipPlan={props.onSkipPlan} />;
-  return <ApprovalSheet item={target.item} roots={props.roots} onDecide={props.onDecide} />;
+  return (
+    <ApprovalSheet
+      item={target.item}
+      roots={props.roots}
+      permissionMode={props.permissionMode}
+      supportedPermissionModes={props.supportedPermissionModes}
+      onDecide={props.onDecide}
+    />
+  );
 }

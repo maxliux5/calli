@@ -1889,6 +1889,13 @@ export const en: Messages = {
   'sheet.approval.reject': 'Reject',
   // The daemon words "always allow" scopes with this prefix, which the row need not repeat.
   'sheet.approval.allowPrefix': '允许，',
+  'sheet.approval.allowAndAutoEdit': 'Allow and switch to “Approve for me”',
+  'sheet.approval.allowAndAutoEditDesc': 'Allow this action and auto-approve routine edits going forward',
+  'sheet.approval.allowAndFullAccess': 'Allow and switch to “Full access”',
+  'sheet.approval.allowAndFullAccessDesc': 'Allow this action and stop asking for subsequent actions',
+  'sheet.approval.fullAccessConfirmTitle': 'Allow and switch to “Full access”?',
+  'sheet.approval.fullAccessConfirmMessage': 'After allowing this action, this thread will run subsequent actions without asking each time.',
+  'sheet.approval.fullAccessConfirmAction': 'Switch and allow',
   'trace.answered': (parts: string[]) => `Answered · ${parts.join('; ')}`,
   'trace.autoRecommended': (parts: string[]) => `Auto-selected the recommendation · ${parts.join('; ')}. Reply directly to change it.`,
   'trace.autoRecommendedManual': (parts: string[]) => `Recommendation applied manually · ${parts.join('; ')}. Reply directly to change it.`,

@@ -418,6 +418,7 @@ export function pageButton(label: string, url: string, style: ButtonStyle = 'def
 export function overflow(
   base: Record<string, unknown>,
   items: Array<{ label: string; value: Record<string, unknown> }>,
+  confirm?: { title: string; text: string },
 ): CardButton | null {
   const options = items
     .filter((item) => item.label.trim())
@@ -426,12 +427,16 @@ export function overflow(
       value: new URLSearchParams(Object.entries(item.value).map(([k, v]) => [k, String(v)])).toString(),
     }));
   if (!options.length) return null;
-  return {
+  const menu: CardButton = {
     tag: 'overflow',
     width: 'default',
     options,
     behaviors: [{ type: 'callback', value: { ...base, _menu: '1' } }],
   };
+  if (confirm) {
+    menu.confirm = { title: plainText(confirm.title), text: plainText(confirm.text) };
+  }
+  return menu;
 }
 
 function isOpenUrlButton(button: CardButton | null | undefined): boolean {
@@ -1063,6 +1068,19 @@ function optionLabel(opt: PermissionOption): string {
   }
 }
 
+export type ApprovalUpgradeMode = 'auto_edit' | 'full_access';
+
+const APPROVAL_UPGRADE_COPY: Record<ApprovalUpgradeMode, { label: string; confirm: { title: string; text: string } }> = {
+  auto_edit: {
+    label: '允许并切为「帮我批准」',
+    confirm: { title: '允许并切为「帮我批准」？', text: '本次放行后，该线程将切为自动批准文件编辑。' },
+  },
+  full_access: {
+    label: '允许并切为「全部权限」',
+    confirm: { title: '允许并切为「全部权限」？', text: '本次放行后，该线程后续操作将不再逐次询问。' },
+  },
+};
+
 export function buildApprovalCard(opts: {
   approvalId: string;
   threadId: string;
@@ -1074,6 +1092,7 @@ export function buildApprovalCard(opts: {
   toolCall: Record<string, unknown>;
   openUrl: string;
   privacyMode: boolean;
+  upgradeModes?: ApprovalUpgradeMode[];
 }): BuiltCard {
   const title = opts.threadTitle || 'Calli';
   const summary = opts.privacyMode ? `等你批准 · ${title}` : `等你批准 · ${opts.toolTitle || title}`;
@@ -1121,11 +1140,29 @@ export function buildApprovalCard(opts: {
         : undefined;
       return callbackButton(optionLabel(opt), style, value, confirm);
     });
-    if (extra.length) {
-      buttons.push(overflow(
-        { a: 'ap', id: opts.approvalId },
-        extra.map((opt) => ({ label: optionLabel(opt), value: { opt: opt.optionId, name: optionLabel(opt) } })),
-      ) as CardButton);
+    const allowOnce = all.find((opt) => opt.kind === 'allow_once');
+    const upgradeOrder: ApprovalUpgradeMode[] = ['auto_edit', 'full_access'];
+    const upgradeModes = allowOnce && opts.upgradeModes?.length
+      ? upgradeOrder.filter((mode) => opts.upgradeModes!.includes(mode))
+      : [];
+    const overflowItems = [
+      ...extra.map((opt) => ({ label: optionLabel(opt), value: { opt: opt.optionId, name: optionLabel(opt) } })),
+      ...upgradeModes.map((mode) => ({
+        label: APPROVAL_UPGRADE_COPY[mode].label,
+        value: { opt: allowOnce!.optionId, mode, name: APPROVAL_UPGRADE_COPY[mode].label },
+      })),
+    ];
+    if (overflowItems.length) {
+      // Feishu Card 2.0 defines `confirm` at the `overflow` component level (not per option).
+      const overflowConfirm = upgradeModes.length === 0
+        ? undefined
+        : extra.length > 0
+          ? { title: '确认执行所选审批操作？', text: '如选择升权选项，本次放行后该线程将切换到对应权限档位。' }
+          : upgradeModes.length === 1
+            ? APPROVAL_UPGRADE_COPY[upgradeModes[0]!].confirm
+            : { title: '允许并切换权限？', text: '本次放行后，该线程将切换到所选权限档位。' };
+      const menu = overflow({ a: 'ap', id: opts.approvalId }, overflowItems, overflowConfirm);
+      if (menu) buttons.push(menu);
     }
     if (buttons.length) card.buttons(...buttons);
     const open = pageButton('打开会话', opts.openUrl, 'default');

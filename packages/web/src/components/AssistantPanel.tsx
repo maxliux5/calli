@@ -731,8 +731,14 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
 
       {waiting[0] && <ActionSheet key={waiting[0].item.key} target={waiting[0]} index={1} total={waiting.length}
         roots={thread ? [thread.cwd, thread.cwdReal] : []} api={api} agents={agents}
+        permissionMode={thread?.permissionMode}
+        supportedPermissionModes={thread ? agents.find(a => a.id === thread.agent)?.capabilities.permissionModes : undefined}
         onAnswer={async (id, answer) => { if (threadId) { await api.answerInput(id, answer); await api.thread(threadId).then(setThread).catch(() => undefined); } }}
-        onDecide={async (id, option) => { if (threadId) await api.decide(id, option === null ? { cancel: true } : { optionId: option }); }}
+        onDecide={async (id, option, switchPermissionMode) => {
+          if (!threadId) return;
+          await api.decide(id, option === null ? { cancel: true } : (switchPermissionMode ? { optionId: option, switchPermissionMode } : { optionId: option }));
+          if (switchPermissionMode) await api.thread(threadId).then(setThread).catch(() => undefined);
+        }}
         onRejectPlan={() => { if (threadId) onOpenThread(threadId, null); }} onSkipPlan={() => { if (threadId) onOpenThread(threadId, null); }} />}
     </div>
 

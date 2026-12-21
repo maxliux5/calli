@@ -92,7 +92,14 @@ export interface ReadOnlyGateAttribution {
   reason?: string;
 }
 
-export type ApprovalAttribution = SupervisorAttribution | ReadOnlyGateAttribution;
+/** Attribution when a thread already upgraded to full_access auto-approves a late same-turn request. */
+export interface PermissionModeAttribution {
+  kind: 'permission_mode';
+  mode: 'full_access';
+  reason?: string;
+}
+
+export type ApprovalAttribution = SupervisorAttribution | ReadOnlyGateAttribution | PermissionModeAttribution;
 
 /** Structured origin for turns started by an internal channel rather than a person. */
 export type TurnPart = { kind: 'person'; text: string } | { kind: 'lark' | 'worker' | 'meeting-prep'; count: number };

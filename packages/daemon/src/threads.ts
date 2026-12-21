@@ -4763,21 +4763,98 @@ export class ThreadManager {
     return this.inputs.listPending(threadId);
   }
 
+  /** Returns the permission modes supported by an agent adapter, synchronously. */
+  agentPermissionModes(agentId: string): readonly PermissionMode[] {
+    return this.adapters.get(agentId)?.capabilities.permissionModes ?? [];
+  }
+
+  /**
+   * Answers a pending approval, optionally upgrading the thread's permission mode in one action.
+   * Ordering prevents deadlocks on ACP/Codex sessions blocked inside requestPermission:
+   * 1) persist upgraded permissionMode and disarm readonlyAuto, emit thread.updated;
+   * 2) immediately resolve the pending approval so the adapter can unblock;
+   * 3) asynchronously apply session.setPermissionMode with a timeout and never reject the approval.
+   */
+  resolveApprovalWithPermissionUpgrade(
+    approvalId: string,
+    decision: ApprovalDecision,
+    switchPermissionMode?: 'auto_edit' | 'full_access',
+    answeredBy?: ApprovalAttribution,
+  ): boolean {
+    if (switchPermissionMode !== undefined) {
+      if (switchPermissionMode !== 'auto_edit' && switchPermissionMode !== 'full_access') {
+        throw new HttpError(400, `invalid switchPermissionMode: ${String(switchPermissionMode)}`);
+      }
+      if ('cancelled' in decision) {
+        throw new HttpError(400, 'switchPermissionMode cannot be used when cancelling an approval');
+      }
+    }
+    const p = this.approvals.get(approvalId);
+    if (!p) return false;
+    if (!('cancelled' in decision) && !p.optionIds.includes(decision.optionId)) {
+      throw new HttpError(400, `not one of the offered options: ${decision.optionId}`);
+    }
+
+    let liveUpgrade: { threadId: string; mode: 'auto_edit' | 'full_access' } | null = null;
+    if (switchPermissionMode !== undefined) {
+      const thread = this.store.getThread(p.threadId);
+      if (!thread) throw new HttpError(404, 'thread not found');
+      const mode = this.validatePermissionMode(thread.agent, switchPermissionMode) as 'auto_edit' | 'full_access';
+      const rank: Record<string, number> = { ask: 0, auto_edit: 1, full_access: 2 };
+      const shouldUpgrade = (rank[mode] ?? -1) > (rank[thread.permissionMode] ?? -1);
+      if (shouldUpgrade) {
+        const patch: Parameters<Store['updateThread']>[1] = { permissionMode: mode };
+        if (thread.researchTrigger?.readonlyAuto === true) {
+          const { readonlyAuto: _readonlyAuto, ...researchTrigger } = thread.researchTrigger;
+          patch.researchTrigger = researchTrigger;
+        }
+        this.store.updateThread(thread.id, patch);
+        this.emitThreadEvent(thread.id, null, 'thread.updated', {});
+        liveUpgrade = { threadId: thread.id, mode };
+      }
+    }
+
+    this.approvals.delete(approvalId);
+    this.personal.supervision.clearFallbackTimer(approvalId);
+    p.resolve(decision, answeredBy);
+
+    if (liveUpgrade) {
+      const session = this.sessions.get(liveUpgrade.threadId);
+      if (session?.setPermissionMode) {
+        void this.applyLivePermissionUpgrade(liveUpgrade.threadId, session, liveUpgrade.mode);
+      }
+    }
+    return true;
+  }
+
+  private async applyLivePermissionUpgrade(
+    threadId: string,
+    session: AgentSession,
+    mode: 'auto_edit' | 'full_access',
+  ): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => session.setPermissionMode?.(mode)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('setPermissionMode timed out')), 5_000);
+          timer.unref?.();
+        }),
+      ]);
+    } catch (err) {
+      console.warn(`[threads] live permission upgrade failed for ${threadId} -> ${mode}:`, err instanceof Error ? err.message : String(err));
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   /**
    * Answers a pending approval. Returns false if there is none with this id.
    * An option the agent did not offer is an error: agents treat unknown ids as a refusal,
    * which would silently turn a mistyped "allow" into "deny".
    */
   resolveApproval(approvalId: string, decision: ApprovalDecision, answeredBy?: ApprovalAttribution): boolean {
-    const p = this.approvals.get(approvalId);
-    if (!p) return false;
-    if (!('cancelled' in decision) && !p.optionIds.includes(decision.optionId)) {
-      throw new HttpError(400, `not one of the offered options: ${decision.optionId}`);
-    }
-    this.approvals.delete(approvalId);
-    this.personal.supervision.clearFallbackTimer(approvalId);
-    p.resolve(decision, answeredBy);
-    return true;
+    return this.resolveApprovalWithPermissionUpgrade(approvalId, decision, undefined, answeredBy);
   }
 
   private cancelApprovals(threadId: string, turnId?: string): void {
@@ -5603,6 +5680,26 @@ export class ThreadManager {
             answeredBy: { kind: 'readonly_gate', reason: gated.reason },
           });
           return Promise.resolve(decision);
+        }
+        const liveThread = this.store.getThread(threadId);
+        if (liveThread && liveThread.permissionMode === 'full_access' && liveThread.researchTrigger?.readonlyAuto !== true) {
+          const allowOnce = req.options.find((item) => item.kind === 'allow_once');
+          if (allowOnce) {
+            const decision: ApprovalDecision = { optionId: allowOnce.optionId };
+            this.emitThreadEvent(threadId, turnId, 'approval.request', {
+              approvalId,
+              title: req.title,
+              options: req.options,
+              toolCall: req.toolCall,
+              autoResolved: true,
+            });
+            this.emitThreadEvent(threadId, turnId, 'approval.resolved', {
+              approvalId,
+              decision,
+              answeredBy: { kind: 'permission_mode', mode: 'full_access', reason: 'same_turn_full_access' },
+            });
+            return Promise.resolve(decision);
+          }
         }
         return new Promise<ApprovalDecision>((resolve) => {
           this.approvals.set(approvalId, {

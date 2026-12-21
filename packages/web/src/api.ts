@@ -2298,11 +2298,18 @@ export class Api {
     return this.request('POST', `/api/threads/${threadId}/cancel`);
   }
 
-  async decide(approvalId: string, decision: { optionId: string } | { cancel: true }): Promise<void> {
+  async decide(
+    approvalId: string,
+    decision: { optionId: string; switchPermissionMode?: 'auto_edit' | 'full_access' } | { cancel: true },
+    switchPermissionMode?: 'auto_edit' | 'full_access',
+  ): Promise<void> {
+    const body = !('cancel' in decision) && switchPermissionMode
+      ? { ...decision, switchPermissionMode }
+      : decision;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
-      await this.request('POST', `/api/approvals/${approvalId}`, decision, { signal: controller.signal });
+      await this.request('POST', `/api/approvals/${approvalId}`, body, { signal: controller.signal });
     } catch (e) {
       if (controller.signal.aborted) throw new Error(t('sheet.approval.timeout'));
       throw e;

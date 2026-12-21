@@ -1942,9 +1942,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (selectedId) api.sendQueuedNow(selectedId, queuedId).then(refreshThreads).catch(handleError);
   };
 
-  const decide = async (approvalId: string, optionId: string | null) => {
+  const decide = async (approvalId: string, optionId: string | null, switchPermissionMode?: 'auto_edit' | 'full_access') => {
     const id = selectedId;
-    const body = optionId === null ? { cancel: true as const } : { optionId };
+    const body = optionId === null ? { cancel: true as const } : (switchPermissionMode ? { optionId, switchPermissionMode } : { optionId });
     const reconcile = async () => {
       if (!id || api.demo) return false;
       const page = await refreshHistoryPage(api, id);
@@ -3465,6 +3465,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             index={1}
             total={waiting.length}
             roots={threadRoots} api={api} agents={agents}
+            permissionMode={selected.permissionMode}
+            supportedPermissionModes={agents.find(a => a.id === selected.agent)?.capabilities.permissionModes}
             onAnswer={(id, answer) => api.answerInput(id, answer)}
             onDecide={decide}
             // The daemon has put the thread back in execute mode when the plan arrived; the call

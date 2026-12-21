@@ -1887,6 +1887,13 @@ export const ja: Messages = {
   'sheet.approval.reject': '拒否',
   // The daemon words "always allow" scopes with this prefix, which the row need not repeat.
   'sheet.approval.allowPrefix': '允许，',
+  'sheet.approval.allowAndAutoEdit': '許可して「自動承認」に切替',
+  'sheet.approval.allowAndAutoEditDesc': '今回の操作を許可し、以降の通常の編集を自動承認します',
+  'sheet.approval.allowAndFullAccess': '許可して「フルアクセス」に切替',
+  'sheet.approval.allowAndFullAccessDesc': '今回の操作を許可し、以降は都度確認せず実行します',
+  'sheet.approval.fullAccessConfirmTitle': '許可して「フルアクセス」に切り替えますか？',
+  'sheet.approval.fullAccessConfirmMessage': '今回の操作を許可すると、このスレッドでは以降の操作を都度確認せず実行します。',
+  'sheet.approval.fullAccessConfirmAction': '切り替えて許可',
   'trace.answered': (parts: string[]) => `回答済み · ${parts.join('；')}`,
   'trace.autoRecommended': (parts: string[]) => `おすすめを自動選択 · ${parts.join('；')}。そのまま返信して変更できます。`,
   'trace.autoRecommendedManual': (parts: string[]) => `おすすめを手動で適用 · ${parts.join('；')}。そのまま返信して変更できます。`,

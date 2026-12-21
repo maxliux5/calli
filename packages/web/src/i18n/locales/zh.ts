@@ -1890,6 +1890,13 @@ export const zh = {
   'sheet.approval.reject': '拒绝',
   // The daemon words "always allow" scopes with this prefix, which the row need not repeat.
   'sheet.approval.allowPrefix': '允许，',
+  'sheet.approval.allowAndAutoEdit': '允许并切为「帮我批准」',
+  'sheet.approval.allowAndAutoEditDesc': '放行本次操作，后续常规修改自动批准',
+  'sheet.approval.allowAndFullAccess': '允许并切为「全部权限」',
+  'sheet.approval.allowAndFullAccessDesc': '放行本次操作，后续操作不再逐次询问',
+  'sheet.approval.fullAccessConfirmTitle': '允许并切为「全部权限」？',
+  'sheet.approval.fullAccessConfirmMessage': '本次放行后，该线程后续操作将不再逐次询问。',
+  'sheet.approval.fullAccessConfirmAction': '切换并允许',
   'trace.answered': (parts: string[]) => `已回答 · ${parts.join('；')}`,
   'trace.autoRecommended': (parts: string[]) => `已自动采用推荐 · ${parts.join('；')}。直接回复即可改选。`,
   'trace.autoRecommendedManual': (parts: string[]) => `已按推荐采用（手动点击） · ${parts.join('；')}。直接回复即可改选。`,

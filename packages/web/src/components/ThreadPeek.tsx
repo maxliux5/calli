@@ -350,10 +350,14 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
       persistentDelegate={!api.demo ? { api, thread } : undefined} />}
     {thread && waiting[0] && <ActionSheet key={waiting[0].item.key} target={waiting[0]} index={1} total={waiting.length}
       roots={[thread.cwd, thread.cwdReal]} api={api} agents={agents}
+      permissionMode={thread.permissionMode}
+      supportedPermissionModes={caps?.permissionModes}
       onAnswer={async (id, answer) => { await api.answerInput(id, answer); await refresh(); }}
-      onDecide={async (id, option) => {
+      onDecide={async (id, option, switchPermissionMode) => {
         let failure: unknown;
-        try { await api.decide(id, option === null ? { cancel: true } : { optionId: option }); } catch (error) { failure = error; }
+        try {
+          await api.decide(id, option === null ? { cancel: true } : (switchPermissionMode ? { optionId: option, switchPermissionMode } : { optionId: option }));
+        } catch (error) { failure = error; }
         const page = await refreshHistoryPage(api, thread.id);
         setEvents(previous => mergeHistoryPage(previous, page));
         if (!page.events.some(event => event.type === 'approval.resolved' && event.data.approvalId === id)) throw failure ?? new Error(t('sheet.approval.syncError'));

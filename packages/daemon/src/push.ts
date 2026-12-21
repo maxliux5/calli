@@ -34,6 +34,7 @@ import {
   resolveEffectiveBaseUrl,
   threadWebUrl,
   toCliCard as renderCliCard,
+  type ApprovalUpgradeMode,
   type BuiltCard,
   type CardDecisionControls,
   type DigestEntry,
@@ -363,6 +364,17 @@ const isRemoteOfflineError = (err: unknown): boolean => {
   }
   return false;
 };
+const computeApprovalUpgradeModes = (
+  currentMode: unknown,
+  supportedModes: readonly string[] | undefined,
+): ApprovalUpgradeMode[] => {
+  if (!supportedModes?.length) return [];
+  const out: ApprovalUpgradeMode[] = [];
+  if (currentMode === 'ask' && supportedModes.includes('auto_edit')) out.push('auto_edit');
+  if (currentMode !== 'full_access' && supportedModes.includes('full_access')) out.push('full_access');
+  return out;
+};
+
 const isRemoteNotFoundError = (err: unknown): boolean =>
   err instanceof HttpError && err.status === 404 && err.message !== 'machine not found';
 
@@ -446,6 +458,7 @@ export class PushService {
   private readonly remoteNotices = new Map<string, number>();
   private readonly remoteInputRequests = new Map<string, UserInputRequest>();
   private readonly remoteStartedMeta = new Map<string, StoredEvent>();
+  private readonly remoteAgentModesCache = new Map<string, { expiresAt: number; modes: Map<string, readonly string[]> }>();
   /** Inbound message id -> exact reply destination, retained until restart for duplicate events. */
   private readonly inboundRoutes = new Map<string, FeishuTurnRoute>();
   private readonly turnRoutes = new Map<string, FeishuTurnRoute>();
@@ -614,13 +627,14 @@ export class PushService {
     ev: StoredEvent,
     requestId: string,
     cachedRequest?: UserInputRequest,
+    upgradeModes?: ApprovalUpgradeMode[],
   ): { card: BuiltCard; askedSummary: string; nudgeTool: string } {
     if (kind === 'approval') {
       const toolTitle = String(ev.data.title ?? '');
       const options = Array.isArray(ev.data.options) ? (ev.data.options as PermissionOption[]) : [];
       const toolCall = (ev.data.toolCall && typeof ev.data.toolCall === 'object' ? ev.data.toolCall : {}) as Record<string, unknown>;
       return {
-        card: buildApprovalCard({ approvalId: requestId, threadId, threadTitle, agent, time, toolTitle, options, toolCall, openUrl, privacyMode }),
+        card: buildApprovalCard({ approvalId: requestId, threadId, threadTitle, agent, time, toolTitle, options, toolCall, openUrl, privacyMode, upgradeModes }),
         askedSummary: privacyMode ? '' : toolTitle,
         nudgeTool: toolTitle,
       };
@@ -643,6 +657,32 @@ export class PushService {
   private remoteOfflineToast(hostId: string, fallback?: string): CardCallbackResponse {
     const label = this.remoteHostLabel(hostId, fallback);
     return { toast: { type: 'warning', content: `目标机器 ${label} 当前离线，请稍后重试或到 Calli 查看` } };
+  }
+
+  private async remoteApprovalUpgradeModes(hostId: string, thread: RemoteThreadSummary | null): Promise<ApprovalUpgradeMode[]> {
+    if (!thread || !this.remoteHosts) return [];
+    const current = thread.permissionMode;
+    if (current === 'full_access') return [];
+    const now = this.now();
+    let entry = this.remoteAgentModesCache.get(hostId);
+    if (!entry || entry.expiresAt <= now) {
+      try {
+        const agents = await this.remoteHosts.call<Array<{ id: string; capabilities?: { permissionModes?: string[] } }>>(hostId, 'GET', '/api/agents');
+        const modes = new Map<string, readonly string[]>();
+        if (Array.isArray(agents)) {
+          for (const item of agents) {
+            if (item?.id && Array.isArray(item.capabilities?.permissionModes)) {
+              modes.set(item.id, item.capabilities.permissionModes);
+            }
+          }
+        }
+        entry = { expiresAt: now + 60_000, modes };
+        this.remoteAgentModesCache.set(hostId, entry);
+      } catch {
+        return [];
+      }
+    }
+    return computeApprovalUpgradeModes(current, entry.modes.get(thread.agent));
   }
 
   private async fetchRemoteThread(hostId: string, threadId: string, fresh = false): Promise<RemoteThreadSummary | null> {
@@ -1742,7 +1782,7 @@ export class PushService {
       this.manager.topicSupervision.clearFallbackTimer(resolvedId);
       const answeredBy = ev.data.answeredBy as { kind?: string } | undefined;
       const gateWithoutCard = ev.type === 'approval.resolved'
-        && answeredBy?.kind === 'readonly_gate' && !this.openCards.has(resolvedId);
+        && (answeredBy?.kind === 'readonly_gate' || answeredBy?.kind === 'permission_mode') && !this.openCards.has(resolvedId);
       // Gate events have no Feishu card. Recording their ids would only evict real resolutions.
       if (resolvedId && !gateWithoutCard) void this.onInteractionResolved(resolvedId, ev);
       return;
@@ -2161,8 +2201,11 @@ export class PushService {
       return;
     }
 
+    const upgradeModes = kind === 'approval' && thread
+      ? computeApprovalUpgradeModes(thread.permissionMode, this.manager.agentPermissionModes?.(thread.agent))
+      : [];
     const { card, askedSummary, nudgeTool } = this.buildInteractionCard(
-      kind, threadId, threadTitle, agent, time, openUrl, settings.privacyMode, ev, requestId,
+      kind, threadId, threadTitle, agent, time, openUrl, settings.privacyMode, ev, requestId, undefined, upgradeModes,
     );
 
     const body = [
@@ -2219,6 +2262,7 @@ export class PushService {
     let outcome = '已在网页端处理';
     if (answeredBy?.kind === 'supervisor') outcome = '已由主对话代处理';
     else if (answeredBy?.kind === 'readonly_gate') outcome = '已由只读规则自动处理';
+    else if (answeredBy?.kind === 'permission_mode') outcome = '已按全部权限自动处理';
     else if (decision?.cancelled || answer?.cancelled || ev.data.reason === 'ended') outcome = '已结束';
 
     const resolvedBaseUrl = this.effectiveBaseUrl(s);
@@ -2279,7 +2323,7 @@ export class PushService {
       this.remoteWaits.get(scope)?.delete(resolvedId);
       const answeredBy = ev.data.answeredBy as { kind?: string } | undefined;
       const gateWithoutCard = ev.type === 'approval.resolved'
-        && answeredBy?.kind === 'readonly_gate' && !this.openCards.has(resolvedId);
+        && (answeredBy?.kind === 'readonly_gate' || answeredBy?.kind === 'permission_mode') && !this.openCards.has(resolvedId);
       if (resolvedId && !gateWithoutCard) void this.onInteractionResolved(resolvedId, ev);
       return;
     }
@@ -2409,8 +2453,11 @@ export class PushService {
       return;
     }
 
+    const upgradeModes = kind === 'approval' && thread
+      ? await this.remoteApprovalUpgradeModes(hostId, thread)
+      : [];
     const { card, askedSummary, nudgeTool } = this.buildInteractionCard(
-      kind, threadId, threadTitle, agent, time, openUrl, settings.privacyMode, ev, requestId, this.remoteInputRequests.get(requestId),
+      kind, threadId, threadTitle, agent, time, openUrl, settings.privacyMode, ev, requestId, this.remoteInputRequests.get(requestId), upgradeModes,
     );
 
     const body = [
@@ -3685,16 +3732,30 @@ export class PushService {
     if (kind === 'ap') {
       const optionId = parsed.value.opt ?? '';
       const optionName = parsed.value.name || optionId || '已处理';
+      const rawMode = parsed.value.mode;
+      let switchPermissionMode: ApprovalUpgradeMode | undefined;
+      if (rawMode !== undefined && rawMode !== '') {
+        if (rawMode !== 'auto_edit' && rawMode !== 'full_access') {
+          return { toast: { type: 'error', content: '无效的权限档位' } };
+        }
+        switchPermissionMode = rawMode;
+      }
       if (!optionId) return { toast: { type: 'error', content: '缺少选项标识' } };
+      const outcomeText = switchPermissionMode === 'full_access'
+        ? '已允许 · 已切为全部权限'
+        : switchPermissionMode === 'auto_edit'
+          ? '已允许 · 已切为帮我批准'
+          : `已选择：${optionName}`;
 
       if (cardHostId) {
         if (!this.remoteHosts) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
         this.inlineResolved.add(id);
         try {
-          await this.remoteHosts.call(cardHostId, 'POST', `/api/approvals/${encodeURIComponent(id)}`, { optionId });
+          const payload = switchPermissionMode ? { optionId, switchPermissionMode } : { optionId };
+          await this.remoteHosts.call(cardHostId, 'POST', `/api/approvals/${encodeURIComponent(id)}`, payload);
           this.openCards.delete(id);
           this.saveOpenCards();
-          return greyResponse('success', `已选择：${optionName}`, '审批', `已选择：${optionName}`);
+          return greyResponse('success', outcomeText, '审批', outcomeText);
         } catch (err) {
           this.inlineResolved.delete(id);
           if (isRemoteOfflineError(err)) return this.remoteOfflineToast(cardHostId, openCard?.hostLabel);
@@ -3710,14 +3771,16 @@ export class PushService {
 
       this.inlineResolved.add(id);
       try {
-        const ok = this.manager.resolveApproval(id, { optionId });
+        const ok = switchPermissionMode
+          ? this.manager.resolveApprovalWithPermissionUpgrade(id, { optionId }, switchPermissionMode)
+          : this.manager.resolveApproval(id, { optionId });
         this.openCards.delete(id);
         this.saveOpenCards();
         if (!ok) {
           this.inlineResolved.delete(id);
           return greyResponse('info', '已经处理过了', '审批', '已处理');
         }
-        return greyResponse('success', `已选择：${optionName}`, '审批', `已选择：${optionName}`);
+        return greyResponse('success', outcomeText, '审批', outcomeText);
       } catch (err) {
         this.inlineResolved.delete(id);
         this.logTurnFailure('approval callback failed', err);
