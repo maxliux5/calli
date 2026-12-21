@@ -4,6 +4,7 @@ import type {
   LarkCliProfile, NativePushStatus, PushConnectionStatus, PushQuietHours, PushSettings, PushStatus,
 } from '../api';
 import { LARK_DEFAULT_DOMAIN, LARK_PLATFORMS, larkDomainForBrand } from '../api';
+import { isManagedByHub } from '../global-hub';
 import { copyText } from '../clipboard';
 import { useIsCompact } from '../hooks';
 import { t } from '../i18n';
@@ -15,6 +16,7 @@ import { Popover } from './Popover';
 import { IconCheck, IconChevron, IconClock, IconCopy, IconFolder, IconLock } from './icons';
 import { ConfirmedReplySettings } from './ConfirmedReplySettings';
 import { LarkCommandThreadsSection } from './LarkCommandThreadsSection';
+import { LarkHubNotice } from './LarkHubNotice';
 import { LarkMentionDraftSettings } from './LarkMentionDraftSettings';
 import { LarkSelfTriggerSettings } from './LarkSelfTriggerSettings';
 import './push-settings.css';
@@ -92,7 +94,9 @@ function CopyButton({ text }: { text: string }) {
   );
 }
 
-export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; agents?: AgentInfo[]; onClose?: () => void }) {
+export { LarkHubNotice };
+
+export function LarkUnifiedSettings({ api, agents: agentsProp, remoteHostLabel }: { api: Api; agents?: AgentInfo[]; remoteHostLabel?: string | null; onClose?: () => void }) {
   const compact = useIsCompact();
   const [value, setValue] = useState<PushSettings | null>(null);
   const [connection, setConnection] = useState<PushConnectionStatus | null>(null);
@@ -167,8 +171,9 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
   useEffect(() => { void api.chatStatus(true).then(setLegacy).catch(() => undefined); }, [api]);
 
   const native = connection?.native;
-  const registerWaiting = native?.register.state === 'waiting';
-  const pairingActive = Boolean(native?.pairing);
+  const managedByHub = isManagedByHub(connection, legacy);
+  const registerWaiting = !managedByHub && native?.register.state === 'waiting';
+  const pairingActive = !managedByHub && Boolean(native?.pairing);
   const currentOrigin = usableWebOrigin(typeof window === 'undefined' ? '' : window.location.origin);
   const showUseCurrentAddress = Boolean(value && currentOrigin && value.baseUrl.replace(/\/+$/, '') !== currentOrigin);
   const addressPlaceholder = !value?.baseUrl.trim() && connection?.resolvedBaseUrl
@@ -195,7 +200,7 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
 
   // A pairing code can land while this page is open; keep the single owner area current.
   useEffect(() => {
-    if (native?.paired || !native?.configured) return;
+    if (managedByHub || native?.paired || !native?.configured) return;
     const timer = window.setInterval(() => {
       void api.pushConnection().then(async next => {
         setConnection(next);
@@ -206,10 +211,10 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
       }).catch(() => undefined);
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [api, applyPush, native?.configured, native?.paired, pushDirty]);
+  }, [api, applyPush, managedByHub, native?.configured, native?.paired, pushDirty]);
 
   // Legacy identity setup only polls while its authorization link or owner offer is active.
-  const legacyWaiting = legacy?.setup.state === 'waiting' || Boolean(!chat?.owner && legacy?.configured);
+  const legacyWaiting = !managedByHub && (legacy?.setup.state === 'waiting' || Boolean(!chat?.owner && legacy?.configured));
   useEffect(() => {
     if (!legacyWaiting) return;
     const timer = window.setInterval(() => {
@@ -513,14 +518,15 @@ export function LarkUnifiedSettings({ api, agents: agentsProp }: { api: Api; age
       actions={
         <>
           <span role="status">{savedNotice && !dirty ? t('settings.saved') : ''}</span>
-          <button type="button" className="primary" disabled={!value || busy || !dirty} onClick={() => void save()}>
+          <button type="button" className="primary" disabled={!value || busy || !dirty || managedByHub} onClick={() => void save()}>
             {t(busy ? 'general.saving' : 'personal.save')}
           </button>
         </>
       }
     >
+      <LarkHubNotice managedByHub={managedByHub} remoteHostLabel={remoteHostLabel} />
       {!value && !error && <div className="push-loading" role="status">{t('common.loading')}</div>}
-      {value && (
+      {value && !managedByHub && (
         <>
           {/* Connection & pairing card */}
           <div className="push-card" data-testid="push-connection-card">

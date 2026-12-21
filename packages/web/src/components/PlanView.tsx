@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { Api, PersonalPlan, PlanRange, PlanTodo } from '../api';
+import type { Api, HostInfo, PersonalPlan, PlanRange, PlanTodo } from '../api';
+import { todoThreadHostLabel } from '../global-hub';
 import { PLAN_RANGE_KEY, PLAN_RANGES, PLAN_SHOWN, planIsEmpty, planWhenOptions, readPlanRange } from '../plan';
 import { formatDateTime, t } from '../i18n';
 
@@ -7,9 +8,10 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 interface Props {
   api: Api;
+  hosts?: HostInfo[];
   refreshKey: number;
   onOpenTodo: (id: string) => void;
-  onOpenThread: (id: string) => void;
+  onOpenThread: (id: string, hostId?: string | null) => void;
 }
 
 /** One section's rows: five, then the rest one tap away. */
@@ -26,7 +28,7 @@ function Rows<T>({ items, row }: { items: readonly T[]; row: (item: T) => React.
  * What lies ahead in hours, today, this week or this month. Each range keeps its last reading while a
  * newer one loads, so switching back and refreshing never empties the panel; unknown is never zero.
  */
-export function PlanView({ api, refreshKey, onOpenTodo, onOpenThread }: Props) {
+export function PlanView({ api, hosts = [], refreshKey, onOpenTodo, onOpenThread }: Props) {
   const [range, setRange] = useState<PlanRange>(() => readPlanRange(localStorage.getItem(PLAN_RANGE_KEY)));
   const [plans, setPlans] = useState<Partial<Record<PlanRange, PersonalPlan>>>({});
   const [errors, setErrors] = useState<Partial<Record<PlanRange, string>>>({});
@@ -77,10 +79,13 @@ export function PlanView({ api, refreshKey, onOpenTodo, onOpenThread }: Props) {
       </div>}
       {plan.needsYou.length > 0 && <div className="plan-group">
         <h4 className="warn">{t('horizon.needsYou')}</h4>
-        <ul className="plan-list"><Rows items={plan.needsYou} row={item => <li key={item.id}><button onClick={() => onOpenThread(item.id)}>
-          <span className="plan-text">{item.title}</span>
-          {item.line && <span className="plan-meta"><span>{item.line}</span></span>}
-        </button></li>} /></ul>
+        <ul className="plan-list"><Rows items={plan.needsYou} row={item => {
+          const hostBadge = todoThreadHostLabel(item, hosts);
+          return <li key={`${item.hostId ?? ''}:${item.id}`}><button onClick={() => onOpenThread(item.id, item.hostId)}>
+            <span className="plan-text">{item.title}</span>
+            {(item.line || hostBadge) && <span className="plan-meta">{hostBadge && <span className="plan-host-tag">{hostBadge}</span>}{item.line && <span>{item.line}</span>}</span>}
+          </button></li>;
+        }} /></ul>
       </div>}
       {plan.urgent.length > 0 && <div className="plan-group"><h4 className="warn">{t('horizon.urgent')}</h4><ul className="plan-list"><Rows items={plan.urgent} row={todoRow} /></ul></div>}
       {plan.due.length > 0 && <div className="plan-group"><h4>{t('horizon.due')}</h4><ul className="plan-list"><Rows items={plan.due} row={todoRow} /></ul></div>}

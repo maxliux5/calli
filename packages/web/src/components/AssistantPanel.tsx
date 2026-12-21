@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { ApiError, type AgentInfo, type ModelOption, type Api, type PersonalSettings, type ProactiveAction, type ProactiveRun, type SuperagentTriageItem, type SuperagentTriageView, type Thread, type Todo } from '../api';
+import { ApiError, type AgentInfo, type HostInfo, type ModelOption, type Api, type PersonalSettings, type ProactiveAction, type ProactiveRun, type SuperagentTriageItem, type SuperagentTriageView, type Thread, type Todo } from '../api';
 import { historyPage, mergeHistory, peekCachedPage, prependHistory, watchHistory } from '../history';
 import { createOptimisticThreadId, createOptimisticTurn, isOptimisticThreadId, maxEventSeq, mergeOptimisticEvents, useOptimisticTurns } from '../optimistic';
 import { cachedRouterThreadId, rememberRouterThreadId } from '../history-cache';
@@ -36,13 +36,14 @@ interface Props {
   threads: Thread[];
   threadsKnown: boolean;
   agents: AgentInfo[];
+  hosts?: HostInfo[];
   personal: PersonalSettings | null;
   personalError: string;
   refreshKey: number;
   onReload: () => void;
   onPersonalChange: (value: PersonalSettings) => void;
   onPersonalRetry: () => void;
-  onOpenThread: (id: string) => void;
+  onOpenThread: (id: string, hostId?: string | null) => void;
   onOpenPlans: () => void;
   onConfigure: () => void;
   openFinds?: boolean;
@@ -70,7 +71,7 @@ interface Props {
 }
 
 /** The assistant's home: the conversation itself, with everything else one drawer away. */
-export function AssistantHome({ api, todos, loading, error, threads, threadsKnown, agents, personal, personalError, refreshKey, onReload, onPersonalChange, onPersonalRetry, onOpenThread, onOpenPlans, onConfigure, openFinds, onFindsOpened, onSpreadChange, revealTodoId, onRevealTodo, setupNeeded, onExplore, path, onPathChange, focusSignal, headerSlot, topLead, initialThreadId, noteSignal, onNoteConsumed, onNotesChange, onOpenFile }: Props) {
+export function AssistantHome({ api, todos, loading, error, threads, threadsKnown, agents, hosts = [], personal, personalError, refreshKey, onReload, onPersonalChange, onPersonalRetry, onOpenThread, onOpenPlans, onConfigure, openFinds, onFindsOpened, onSpreadChange, revealTodoId, onRevealTodo, setupNeeded, onExplore, path, onPathChange, focusSignal, headerSlot, topLead, initialThreadId, noteSignal, onNoteConsumed, onNotesChange, onOpenFile }: Props) {
   const wide = useMinWidth(1200);
   const agentLabel = useCallback((id: string) => agents.find(agent => agent.id === id)?.label ?? id, [agents]);
 
@@ -469,12 +470,12 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
       .catch(e => { shelvingIds.current.delete(item.id); setError(message(e)); loadTriage(); })
       .finally(() => setShelving(({ [item.id]: _done, ...rest }) => rest));
   };
-  const openNeed = (id: string) => {
+  const openNeed = (id: string, hostId?: string | null) => {
     const target = needTarget(id, runs);
-    if (target.kind === 'thread') { void api.recordThreadOpen(target.id, 'assistant-link').catch(() => undefined); onOpenThread(target.id); return; }
+    if (target.kind === 'thread') { void api.recordThreadOpen(target.id, 'assistant-link').catch(() => undefined); onOpenThread(target.id, hostId); return; }
     if (target.kind === 'ask') {
       if (target.run.kind === 'dispatch' || target.run.kind === 'investigate') { openDrawer(null); setTrayOpen(true); setOpenAsk(target.run.id); return; }
-      if (target.run.threadId) { void api.recordThreadOpen(target.run.threadId, 'assistant-link').catch(() => undefined); onOpenThread(target.run.threadId); return; }
+      if (target.run.threadId) { void api.recordThreadOpen(target.run.threadId, 'assistant-link').catch(() => undefined); onOpenThread(target.run.threadId, hostId); return; }
     }
     loadRuns(); loadTriage(); onReload();
   };
@@ -519,7 +520,8 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
                 setTrayOpen(false);
                 if (item.threadId) {
                   void api.recordThreadOpen(item.threadId, 'assistant-link').catch(() => undefined);
-                  openPreview(item.threadId);
+                  if (item.hostId && item.hostId !== 'local' && item.hostId !== api.host) onOpenThread(item.threadId, item.hostId);
+                  else openPreview(item.threadId);
                 } else {
                   setRevealTodo(item.id);
                   openDrawer('desk');
@@ -635,7 +637,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   useEffect(() => () => { onNotesChangeRef.current?.('assistant-home', []); }, []);
 
   const composer = <div className="chat-composer">
-    <PendingDecisionBar api={api} excludeThreadId={threadId ?? undefined} onChanged={refresh} onOpenThread={id => { if (id !== threadId) onOpenThread(id); }} />
+    <PendingDecisionBar api={api} excludeThreadId={threadId ?? undefined} onChanged={refresh} onOpenThread={id => { if (id !== threadId) onOpenThread(id, null); }} />
     {askCards}
     <Composer attachBlocked={null} attachmentsBlocked={threadId ? undefined : t('desk.chatAttachFirst')} restore={restore}
       note={assistantImageQuotes.note}
@@ -686,14 +688,14 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
           readingPosition.capture();
         }}>
           <div className="chat-reading">
-            {threadError && <p className="chat-error" role="alert">{threadError} {threadId && <button className="ghost" onClick={() => onOpenThread(threadId)}>{t('threadPeek.open')}</button>}</p>}
+            {threadError && <p className="chat-error" role="alert">{threadError} {threadId && <button className="ghost" onClick={() => onOpenThread(threadId, null)}>{t('threadPeek.open')}</button>}</p>}
             {(!routerReady || (!loaded && !threadError)) && <ConversationSkeleton />}
             {/* After an agent switch the earlier talk is one tap away, at the top where it would have been. */}
             {(() => {
               const earlierId = thread?.forkedFrom ?? thread?.handover?.sourceId;
               if (!loaded || cursor !== null || !earlierId) return null;
               const earlierAgent = threads.find((x) => x.id === earlierId)?.agent ?? thread?.handover?.agent;
-              return <button className="chat-earlier" onClick={() => onOpenThread(earlierId)}>{t('desk.earlierWith', earlierAgent ? agentLabel(earlierAgent) : t('desk.title'))}</button>;
+              return <button className="chat-earlier" onClick={() => onOpenThread(earlierId, null)}>{t('desk.earlierWith', earlierAgent ? agentLabel(earlierAgent) : t('desk.title'))}</button>;
             })()}
             {loaded && threadId && <ThreadView historyApi={api} historyThreadId={threadId} historyTitle={thread?.title}
               threads={threads} onOpenThread={openPreview}
@@ -731,12 +733,12 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
         roots={thread ? [thread.cwd, thread.cwdReal] : []} api={api} agents={agents}
         onAnswer={async (id, answer) => { if (threadId) { await api.answerInput(id, answer); await api.thread(threadId).then(setThread).catch(() => undefined); } }}
         onDecide={async (id, option) => { if (threadId) await api.decide(id, option === null ? { cancel: true } : { optionId: option }); }}
-        onRejectPlan={() => { if (threadId) onOpenThread(threadId); }} onSkipPlan={() => { if (threadId) onOpenThread(threadId); }} />}
+        onRejectPlan={() => { if (threadId) onOpenThread(threadId, null); }} onSkipPlan={() => { if (threadId) onOpenThread(threadId, null); }} />}
     </div>
 
     {previewId && <ThreadPeek key={previewId} side api={api} initial={previewId} agents={agents}
       draftKey={previewId} returnFocus={null} onClose={() => setPreviewId(null)}
-      onOpen={() => onOpenThread(previewId)} onChange={onReload}
+      onOpen={() => onOpenThread(previewId, null)} onChange={onReload}
       noteSignal={noteSignal} onNoteConsumed={onNoteConsumed} onNotesChange={onNotesChange}
       onOpenFile={onOpenFile ? openPeekFile : undefined} />}
     {drawer && <aside className={`chat-drawer${wide ? ' side' : ' over'}`} ref={drawerRef} role="dialog" aria-modal={overlay || undefined} aria-label={t('desk.drawerLabel')}>
@@ -748,7 +750,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
         <button className="icon-btn" onClick={() => openDrawer(null)} title={t('common.close')} aria-label={t('common.close')}><IconClose size={17} /></button>
       </header>
       <div className="chat-drawer-body">
-        {drawer === 'desk' && <DeskPage api={api} todos={todos} loading={loading} error={error} threads={threads} agents={agents}
+        {drawer === 'desk' && <DeskPage api={api} hosts={hosts} todos={todos} loading={loading} error={error} threads={threads} agents={agents}
           personal={personal} personalError={personalError} refreshKey={refreshKey} onReload={onReload}
           onPersonalChange={onPersonalChange} onPersonalRetry={onPersonalRetry} onOpenThread={onOpenThread} onOpenPlans={onOpenPlans}
           openFinds={openFinds} onFindsOpened={onFindsOpened} onSpreadChange={onSpreadChange}
@@ -756,7 +758,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
           setupNeeded={setupNeeded} onExplore={onExplore}
           onChat={() => { openDrawer(null); focusComposer(); }} />}
         {drawer === 'sessions' && <ul className="chat-sessions">
-          {sessions.map(item => <li key={item.id}><button onClick={() => onOpenThread(item.id)}>
+          {sessions.map(item => <li key={item.id}><button onClick={() => onOpenThread(item.id, null)}>
             <span className="chat-session-title">{item.title || agentLabel(item.agent)}</span>
             <span className="chat-session-meta">
               <span className={item.status === 'error' ? 'err' : item.status === 'running' ? 'run' : undefined}>{t(`status.${item.status}`)}</span>
@@ -766,7 +768,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
           </button></li>)}
           {!sessions.length && <li className="chat-drawer-empty">{t('desk.sessionsEmpty')}</li>}
         </ul>}
-        {drawer === 'matters' && <PlanView api={api} refreshKey={refreshKey} onOpenThread={openNeed} onOpenTodo={id => { setRevealTodo(id); openDrawer('desk'); }} />}
+        {drawer === 'matters' && <PlanView api={api} hosts={hosts} refreshKey={refreshKey} onOpenThread={openNeed} onOpenTodo={id => { setRevealTodo(id); openDrawer('desk'); }} />}
         {drawer === 'matters' && <h4 className="chat-drawer-sub">{t('horizon.allMatters')}</h4>}
         {drawer === 'matters' && <ul className="chat-sessions">
           {(todos.filter(todo => !todo.done)).map(todo => <li key={todo.id}><button onClick={() => { setRevealTodo(todo.id); openDrawer('desk'); }}>

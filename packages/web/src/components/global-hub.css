@@ -1,0 +1,24 @@
+/* Neutral short host badges for remote threads shown inside hub-bound plans and assistant views. */
+.todo-chip-host,
+.desk-thread-host,
+.plan-host-tag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+}
+
+.todo-chip-host {
+  margin-left: 2px;
+}
+
+.desk-thread-host {
+  margin-left: 4px;
+}

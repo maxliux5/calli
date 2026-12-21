@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { ApiError, type AgentInfo, type Api, type PersonalSettings, type PetStatus, type Thread, type Todo, type TodoNote, type TodoSubscription } from '../api';
+import { ApiError, type AgentInfo, type Api, type HostInfo, type PersonalSettings, type PetStatus, type Thread, type Todo, type TodoNote, type TodoSubscription } from '../api';
+import { todoThreadHostLabel } from '../global-hub';
 import { buildDesk, byPeriod, dueLabel, LANES, needsPerson, NEXT_STEP, noteSections, pinUntil, QUADRANTS, safeSourceUrl, sourceLabel, tilt, whyHere, type DeskTodo, type Lane, type Pile } from '../desk';
 import { formatDate, formatDateTime, t } from '../i18n';
 import { DialogSurface } from './Dialog';
@@ -26,7 +27,8 @@ interface Props {
   onReload: () => void;
   onPersonalChange: (value: PersonalSettings) => void;
   onPersonalRetry: () => void;
-  onOpenThread: (id: string) => void;
+  hosts?: HostInfo[];
+  onOpenThread: (id: string, hostId?: string | null) => void;
   /** A pile is spread out: the companion steps back while it is. */
   onSpreadChange?: (open: boolean) => void;
   /** A matter her conversation named, to spread here wherever the person tapped it from. */
@@ -51,7 +53,7 @@ const rotation = (id: string) => ({ '--desk-tilt': `${tilt(id)}deg` } as CSSProp
 
 /** The same plans, laid out as a personal desk. Only an open pile fetches its continuation note. */
 export function DeskPage(props: Props) {
-  const { api, todos, loading, error, threads, agents, personal, personalError, refreshKey, onReload, onPersonalChange, onPersonalRetry, onOpenThread, onOpenPlans, openFinds, onFindsOpened, onSpreadChange, revealTodoId, onRevealTodo, onChat } = props;
+  const { api, todos, loading, error, threads, agents, hosts = [], personal, personalError, refreshKey, onReload, onPersonalChange, onPersonalRetry, onOpenThread, onOpenPlans, openFinds, onFindsOpened, onSpreadChange, revealTodoId, onRevealTodo, onChat } = props;
   const [now, setNow] = useState(() => new Date());
   useEffect(() => { const timer = setInterval(() => setNow(new Date()), 60_000); return () => clearInterval(timer); }, []);
   const desk = useMemo(() => buildDesk(todos, now), [todos, now]);
@@ -129,7 +131,7 @@ export function DeskPage(props: Props) {
     setBusy(true); setActionError('');
     try {
       const thread = await api.delegateTodo(request.id!, request.cwd);
-      setPendingDelegate(null); onReload(); onOpenThread(thread.id);
+      setPendingDelegate(null); onReload(); onOpenThread(thread.id, null);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.message === 'personal agent is not configured') {
         setPendingDelegate(request); setSettingsOpen(true); if (!personal) onPersonalRetry();
@@ -198,7 +200,7 @@ export function DeskPage(props: Props) {
       {selected && personalError && <p className="desk-action-error" role="alert">{personalError} <button className="ghost" onClick={onPersonalRetry}>{t('common.retry')}</button></p>}
       {open.id === 'inbox' ? <div className="desk-fan">{desk.inbox.length ? desk.inbox.map(todo => <article className="desk-card" key={todo.id} style={rotation(todo.id)}><span className="desk-card-kind">{t('desk.addProposal')}</span><h3>{todo.text}</h3><Suggestion todo={todo} now={now} />{todo.proposals?.filter(proposal => proposal.kind === 'add').map(proposal => <Proposal key={proposal.id} todo={todo} proposal={proposal} busy={busy} onResolve={resolve} />)}</article>) : <p className="desk-empty">{t('desk.noFinds')}</p>}</div>
         : open.id === 'later' ? <div className="desk-fan desk-later-fan">{laterPiles.map(pileCard)}</div>
-        : selected ? <MatterCards api={api} pile={selected} busy={busy} proactive={proactive} onChange={(todo, done) => void act(() => api.updateTodo(todo.id, { done }))} onUnsubscribe={(todo, { kind, ref }) => void act(() => api.updateTodo(todo.id, { unsubscribe: [{ kind, ref }] }))} onResolve={resolve} onOpenThread={onOpenThread} /> : <p className="desk-empty">{t('desk.solved')}</p>}
+        : selected ? <MatterCards api={api} hosts={hosts} pile={selected} busy={busy} proactive={proactive} onChange={(todo, done) => void act(() => api.updateTodo(todo.id, { done }))} onUnsubscribe={(todo, { kind, ref }) => void act(() => api.updateTodo(todo.id, { unsubscribe: [{ kind, ref }] }))} onResolve={resolve} onOpenThread={onOpenThread} /> : <p className="desk-empty">{t('desk.solved')}</p>}
     </Spread>}
     {linkRequest && createPortal(<TodoThreadPicker todos={todos} threads={threads} todoId={linkRequest.id} busy={busy} onClose={() => setLinkRequest(null)} onPick={threadId => void act(async () => { await api.linkTodo(linkRequest.id!, threadId); setLinkRequest(null); })} />, document.body)}
   </div>;
@@ -299,7 +301,7 @@ function Subscriptions({ list, busy, onUnsubscribe }: { list: TodoSubscription[]
   </div>;
 }
 
-function MatterCards({ api, pile, busy, proactive, onChange, onUnsubscribe, onResolve, onOpenThread }: { api: Api; pile: Pile; busy: boolean; proactive: ProactiveState; onChange: (todo: Todo, done: boolean) => void; onUnsubscribe: (todo: Todo, item: TodoSubscription) => void; onResolve: (todo: DeskTodo, proposal: NonNullable<Todo['proposals']>[number], action: 'accept' | 'dismiss') => void; onOpenThread: (id: string) => void }) {
+function MatterCards({ api, hosts = [], pile, busy, proactive, onChange, onUnsubscribe, onResolve, onOpenThread }: { api: Api; hosts?: HostInfo[]; pile: Pile; busy: boolean; proactive: ProactiveState; onChange: (todo: Todo, done: boolean) => void; onUnsubscribe: (todo: Todo, item: TodoSubscription) => void; onResolve: (todo: DeskTodo, proposal: NonNullable<Todo['proposals']>[number], action: 'accept' | 'dismiss') => void; onOpenThread: (id: string, hostId?: string | null) => void }) {
   const { todo } = pile;
   const [note, setNote] = useState<TodoNote | null>(null);
   const [error, setError] = useState('');
@@ -329,7 +331,10 @@ function MatterCards({ api, pile, busy, proactive, onChange, onUnsubscribe, onRe
     </article>
     {materials.map(runCard)}
     {pile.children.length > 0 && <article className="desk-card" style={rotation(todo.id + 'steps')}><span className="desk-card-kind">{t('desk.checklist')}</span><ul className="desk-checklist">{pile.children.map(child => <li key={child.id}><button role="checkbox" aria-checked={child.done} disabled={busy} onClick={() => onChange(child, !child.done)}><span className="desk-checkbox">{child.done && <IconCheck size={13} />}</span><span>{child.text}</span></button></li>)}</ul></article>}
-    {todo.threads.map(thread => <article className="desk-card desk-thread-card" key={thread.id} style={rotation(thread.id)}><span className="desk-card-kind"><IconSideChat size={14} />{t('desk.conversations')}</span><button className="desk-thread-link" onClick={() => onOpenThread(thread.id)}><h3>{thread.title}</h3><IconExternal size={17} /></button><p className="desk-thread-status">{t(`status.${thread.status}`)}</p></article>)}
+    {todo.threads.map(thread => {
+      const hostBadge = todoThreadHostLabel(thread, hosts);
+      return <article className="desk-card desk-thread-card" key={`${thread.hostId ?? ''}:${thread.id}`} style={rotation(thread.id)}><span className="desk-card-kind"><IconSideChat size={14} />{t('desk.conversations')}{hostBadge && <span className="desk-thread-host">{hostBadge}</span>}</span><button className="desk-thread-link" title={hostBadge ? t('todos.openThreadOnHost', thread.title, hostBadge) : t('todos.openThread', thread.title)} onClick={() => onOpenThread(thread.id, thread.hostId)}><h3>{thread.title}</h3><IconExternal size={17} /></button><p className="desk-thread-status">{t(`status.${thread.status}`)}</p></article>;
+    })}
     {todo.proposals?.map(proposal => <article className="desk-card" key={proposal.id} style={rotation(proposal.id)}><span className="desk-card-kind">{t(proposal.kind === 'done' ? 'desk.doneProposal' : 'desk.addProposal')}</span><Proposal todo={todo} proposal={proposal} busy={busy} onResolve={onResolve} /></article>)}
     <article className="desk-card desk-time-card" style={rotation(todo.id + 'time')}><span className="desk-card-kind">{t('desk.timing')}</span>{todo.followUpPaused && <p className="personal-warning">{t('personal.paused')}</p>}<dl><div><dt>{t('desk.created')}</dt><dd>{formatDate(todo.createdAt, { month: 'short', day: 'numeric' })}</dd></div>{todo.dueAt && <div><dt>{t('desk.due')}</dt><dd className={pile.overdue ? 'personal-warning' : ''}>{formatDateTime(todo.dueAt, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</dd></div>}{todo.followUpAt && <div><dt>{t('desk.followUp')}</dt><dd>{formatDateTime(todo.followUpAt, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</dd></div>}{todo.waitingOn && <div><dt>{t('desk.waitingOn')}</dt><dd>{todo.waitingOn}</dd></div>}</dl></article>
   </div>;

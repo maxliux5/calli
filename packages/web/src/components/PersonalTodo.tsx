@@ -17,7 +17,7 @@ export function TodoMetadata({ todo }: { todo: Todo }) {
 }
 
 /** Notes are fetched only while expanded; a revision change invalidates the open view. */
-export function TodoDetails({ api, todo, onReload, onOpenThread }: { api: Api; todo: Todo; onReload: () => void; onOpenThread: (id: string) => void }) {
+export function TodoDetails({ api, todo, onReload, onOpenThread }: { api: Api; todo: Todo; onReload: () => void; onOpenThread: (id: string, hostId?: string | null) => void }) {
   const [note, setNote] = useState<TodoNote | null>(null);
   const [error, setError] = useState('');
   const [saveError, setSaveError] = useState('');
@@ -52,7 +52,7 @@ export function TodoDetails({ api, todo, onReload, onOpenThread }: { api: Api; t
     {error && <p role="alert">{error} <button className="ghost" onClick={() => setRetry(n => n + 1)}>{t('common.retry')}</button></p>}
     {note && <>{note.text.trim() ? sections.map((section, i) => <div className="todo-note-section" key={i}>{section.title && <strong>{section.title}</strong>}<span>{section.lines.join('\n').trim()}</span></div>) : null}
     </>}
-    <div className="todo-note-source">{note && !note.text.trim() && <>{t('personal.noNote')} · </>}{note?.text.trim() && note.updatedAt && <>{t('personal.updated', personalTime(note.updatedAt))}{source && <> · <button className="text-btn" onClick={() => onOpenThread(source.id)}>{source.title}</button></>} · </>}
+    <div className="todo-note-source">{note && !note.text.trim() && <>{t('personal.noNote')} · </>}{note?.text.trim() && note.updatedAt && <>{t('personal.updated', personalTime(note.updatedAt))}{source && <> · <button className="text-btn" onClick={() => onOpenThread(source.id, source.hostId)}>{source.title}</button></>} · </>}
       <Popover label={t(todo.followUpAt ? 'personal.changeFollowUp' : 'personal.setFollowUp')} triggerClassName="text-btn" trigger={t(todo.followUpAt ? 'personal.changeFollowUp' : 'personal.setFollowUp')} disabled={busy} placement="below">
         {close => <>{(['later', 'tomorrow', 'threeDays', 'monday', 'clear'] as const).map(preset => <button key={preset} className="pop-item compact" role="menuitem" onClick={() => void followUp(preset, close)}>{t(`personal.${preset}`)}</button>)}</>}
       </Popover>
@@ -60,7 +60,7 @@ export function TodoDetails({ api, todo, onReload, onOpenThread }: { api: Api; t
   </div>;
 }
 
-export function Wishes({ api, count, threads, onOpenThread }: { api: Api; count: number; threads: Thread[]; onOpenThread: (id: string) => void }) {
+export function Wishes({ api, count, threads, onOpenThread }: { api: Api; count: number; threads: Thread[]; onOpenThread: (id: string, hostId?: string | null) => void }) {
   const [expanded, setExpanded] = useState(false);
   const [value, setValue] = useState<Wish[] | null>(null);
   const [error, setError] = useState('');

@@ -35,6 +35,7 @@ import './components/image-strip.css';
 import './components/html-preview.css';
 import './components/message-origin.css';
 import './components/model-recovery-card.css';
+import './components/global-hub.css';
 
 // The language was settled when the i18n module loaded; the page says so for fonts, screen readers and spell check.
 document.documentElement.lang = localeTag();

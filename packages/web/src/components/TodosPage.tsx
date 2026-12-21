@@ -11,7 +11,8 @@ import {
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { ApiError, type AgentInfo, type PersonalSettings, type Api, type Thread, type Todo, type TodoSummaryStatus } from '../api';
+import { ApiError, type AgentInfo, type HostInfo, type PersonalSettings, type Api, type Thread, type Todo, type TodoSummaryStatus, type TodoThread } from '../api';
+import { todoThreadHostLabel } from '../global-hub';
 import { buildTodoBoard, indentPlace, linkableThreads, moveTodo, openRows, outdentPlace, type TodoNode, type TodoPlace } from '../todos';
 import { Dialog } from './Dialog';
 import { Menu, type MenuEntry } from './Menu';
@@ -21,6 +22,7 @@ import { t } from '../i18n';
 
 interface Props {
   agents: AgentInfo[];
+  hosts?: HostInfo[];
   personal: PersonalSettings | null;
   personalError: string;
   onPersonalChange: (value: PersonalSettings) => void;
@@ -35,8 +37,8 @@ interface Props {
   onReload: () => void;
   /** Shows a change at once, before the server has it: a move, a deletion. */
   onChange: (todos: Todo[]) => void;
-  /** Opens a linked thread, which takes the page's place. */
-  onOpenThread: (id: string) => void;
+  /** Opens a linked thread, switching machines when `hostId` points elsewhere. */
+  onOpenThread: (id: string, hostId?: string | null) => void;
   onError: (e: unknown) => void;
 }
 
@@ -160,7 +162,7 @@ function TodoEditor({
  * can be struck through and linked to threads, so the work happening in threads and the plan it
  * serves stay side by side.
  */
-export function TodosPage({ agents, personal, personalError, onPersonalChange, onPersonalRetry, api, todos, threads, refreshKey, onReload, onChange, onOpenThread, onError }: Props) {
+export function TodosPage({ agents, hosts = [], personal, personalError, onPersonalChange, onPersonalRetry, api, todos, threads, refreshKey, onReload, onChange, onOpenThread, onError }: Props) {
   const [adding, setAdding] = useState('');
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -185,7 +187,7 @@ export function TodosPage({ agents, personal, personalError, onPersonalChange, o
   };
   const summarize = async (configured = false) => {
     if (summarizing) return;
-    if (summary?.running && summary.threadId) { onOpenThread(summary.threadId); return; }
+    if (summary?.running && summary.threadId) { onOpenThread(summary.threadId, null); return; }
     if (!configured && personal && !personal.agent) { setPendingSummary(true); setSettingsOpen(true); return; }
     setSummarizing(true);
     try {
@@ -206,7 +208,7 @@ export function TodosPage({ agents, personal, personalError, onPersonalChange, o
     let id = request.id;
     try {
       if (!id) { const created = await api.createTodo(request.text!); id = created.id; setAdding(''); onReload(); }
-      const thread = await api.delegateTodo(id, request.cwd); setPendingDelegate(null); onReload(); onOpenThread(thread.id);
+      const thread = await api.delegateTodo(id, request.cwd); setPendingDelegate(null); onReload(); onOpenThread(thread.id, null);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.message === 'personal agent is not configured') { setPendingDelegate({ ...request, id }); setSettingsOpen(true); }
       else onError(e);
@@ -425,22 +427,27 @@ export function TodosPage({ agents, personal, personalError, onPersonalChange, o
     ];
   };
 
-  const chip = (todo: Todo, thread: Thread) => (
-    <span key={thread.id} className={`todo-chip${thread.archivedAt ? ' archived' : ''}`}>
-      <span className={`todo-chip-dot ${thread.status}${thread.waiting ? ' waiting' : ''}`} />
-      <button type="button" className="todo-chip-name" title={t('todos.openThread', thread.title)} onClick={() => onOpenThread(thread.id)}>
-        {thread.title || thread.cwd}
-      </button>
-      <button
-        type="button"
-        className="todo-chip-unlink"
-        aria-label={t('todos.unlink')}
-        onClick={() => void act(() => api.unlinkTodo(todo.id, thread.id))}
-      >
-        <IconClose size={11} />
-      </button>
-    </span>
-  );
+  const chip = (todo: Todo, thread: TodoThread) => {
+    const hostBadge = todoThreadHostLabel(thread, hosts);
+    const label = thread.title || thread.cwd;
+    return (
+      <span key={`${thread.hostId ?? ''}:${thread.id}`} className={`todo-chip${thread.archivedAt ? ' archived' : ''}`}>
+        <span className={`todo-chip-dot ${thread.status}${thread.waiting ? ' waiting' : ''}`} />
+        <button type="button" className="todo-chip-name" title={hostBadge ? t('todos.openThreadOnHost', label, hostBadge) : t('todos.openThread', label)} onClick={() => onOpenThread(thread.id, thread.hostId)}>
+          {label}
+        </button>
+        {hostBadge && <span className="todo-chip-host" data-testid="todo-chip-host">{hostBadge}</span>}
+        <button
+          type="button"
+          className="todo-chip-unlink"
+          aria-label={t('todos.unlink')}
+          onClick={() => void act(() => api.unlinkTodo(todo.id, thread.id))}
+        >
+          <IconClose size={11} />
+        </button>
+      </span>
+    );
+  };
 
   const row = (todo: TodoNode, isChild: boolean) => {
     const editingThis = editing?.id === todo.id;

@@ -100,6 +100,12 @@ import { ExploreDialog } from './components/ExploreDialog';
 import { needsExplore, exploreSummary } from './personal-explore';
 import { Pet, PetBustImage, PetPortrait, usePetBust } from './components/Pet';
 import { PersonalSettingsDialog } from './components/PersonalSettingsDialog';
+import {
+  ACTIVITY_HASH, AGENTS_HASH, DESK_HASH, EXTENSIONS_HASH, MACHINES_HASH, MCP_HASH, OBSERVABILITY_HASH,
+  SCHEDULES_HASH, SKILLS_HASH, TEAMS_HASH, TODOS_HASH,
+  isThreadHash, larkSettingsAlias, quotaAccount, resolveCrossHostJump, threadHostHash, useGlobalHubData, viewForHash,
+  type MainView,
+} from './global-hub';
 import { buildDesk } from './desk';
 import { SkillsPage } from './components/SkillsPage';
 import { SchedulesPage } from './components/SchedulesPage';
@@ -121,7 +127,7 @@ import { createThreadFeed } from './extensions/thread-feed';
 import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
 import { cachedAgents, cachedDraft, cachedModels, cachedPet, rememberAgents, rememberDraft, rememberModels, rememberPetBust, rememberPetStatus, type BesideDraft } from './host-cache';
 import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, projectDir, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
-import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
+import { enabledViews, extensionHash, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
 import { ThreadView } from './components/ThreadView';
@@ -177,62 +183,6 @@ function buildCachedTimeline(events: StoredEvent[], speech: Parameters<typeof bu
 }
 
 const isNearBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
-
-/** The plan page's address. Threads have none: the main area showing a thread is the plain URL. */
-const TODOS_HASH = '#/todos';
-const DESK_HASH = '#/desk';
-const SKILLS_HASH = '#/skills';
-const TEAMS_HASH = '#/teams';
-const AGENTS_HASH = '#/agents';
-const MCP_HASH = '#/mcp';
-const SCHEDULES_HASH = '#/schedules';
-const ACTIVITY_HASH = '#/activity';
-const OBSERVABILITY_HASH = '#/observability';
-const MACHINES_HASH = '#/machines';
-const EXTENSIONS_HASH = '#/extensions';
-/** The hub's own pages. Any other `#/…` may be an extension's view; see extensions/routes.ts. */
-const CORE_ROUTES = ['#/settings', AGENTS_HASH, TEAMS_HASH, TODOS_HASH, DESK_HASH, SKILLS_HASH, MCP_HASH, SCHEDULES_HASH, ACTIVITY_HASH, OBSERVABILITY_HASH, MACHINES_HASH, EXTENSIONS_HASH];
-const larkSettingsAlias = (path: string) => path === 'push' || path === 'feishu' ? 'lark' : path;
-
-type MainView = 'settings' | 'agents' | 'teams' | 'thread' | 'todos' | 'desk' | 'schedules' | 'activity' | 'observability' | 'machines' | 'skills' | 'mcp' | 'extensions' | 'ext';
-
-function quotaAccount(path: string): string | undefined {
-  if (!path.startsWith('quota/')) return undefined;
-  try { return decodeURIComponent(path.slice('quota/'.length)); } catch { return path.slice('quota/'.length); }
-}
-
-/** The page an address opens; null for none (a thread). Skills and MCP are the hub's own machinery, which the demo has none of. */
-function viewForHash(hash: string, connected: boolean): MainView | null {
-  if (hash.startsWith('#/schedules/')) return 'schedules';
-  if (hash.startsWith('#/machines/')) return 'machines';
-  if (hash === '#/settings' || hash.startsWith('#/settings/')) return 'settings';
-  if (hash.startsWith('#/thread/')) return null;
-  // The desk's address may name the drawer tab it was left on (#/desk/desk, #/desk/sessions…).
-  if (hash === DESK_HASH || hash.startsWith(`${DESK_HASH}/`)) return 'desk';
-  switch (hash) {
-    case TODOS_HASH:
-      return 'todos';
-    case SCHEDULES_HASH:
-      return 'schedules';
-    case ACTIVITY_HASH:
-      return 'activity';
-    case OBSERVABILITY_HASH:
-      return connected ? 'observability' : null;
-    case MACHINES_HASH:
-      return 'machines';
-    case AGENTS_HASH:
-      return connected ? 'agents' : null;
-    case TEAMS_HASH:
-      return connected ? 'teams' : null;
-    case SKILLS_HASH:
-      return connected ? 'skills' : null;
-    case MCP_HASH:
-      return connected ? 'mcp' : null;
-    case EXTENSIONS_HASH:
-      return 'extensions';
-  }
-  return looksLikeExtensionRoute(hash, CORE_ROUTES) ? 'ext' : null;
-}
 
 /** Whether the thread list is put away on a wide screen. */
 const SIDEBAR_HIDDEN_KEY = 'calli.sidebar.hidden';
@@ -350,6 +300,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const api = useMemo<Api>(() => showcase?.api ?? (token ? new Api(token, '', hostId) : new DemoApi()), [token, hostId, hostUp, showcase?.api]);
   const demo = api.demo;
+  const hubApi = useMemo<Api>(() => (hostId === null || demo || showcase?.api ? api : new Api(token)), [api, demo, hostId, showcase?.api, token]);
   // A machine that was removed (here or on another device) has nothing to show: back to the hub's own.
   useEffect(() => {
     if (hostId && hostsLoaded && !host) onHost?.(null, window.location.hash.startsWith('#/settings/machines') ? 'machines' : undefined);
@@ -406,7 +357,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   /** What the main area shows: a thread (or the blank one a new thread starts from), one of the hub's pages, or an extension's view. */
   // Those pages have addresses of their own, so a reload or a bookmark lands back on them.
-  const [threadLink, setThreadLink] = useState(() => window.location.hash.startsWith('#/thread/') ? window.location.hash : null);
+  const [threadLink, setThreadLink] = useState(() => isThreadHash(window.location.hash) ? window.location.hash : null);
   const [schedulePath, setSchedulePath] = useState(() => window.location.hash.startsWith('#/schedules/') ? window.location.hash.slice('#/schedules/'.length) : '');
   const [machinePath, setMachinePath] = useState(() => window.location.hash.startsWith('#/machines/') ? window.location.hash.slice('#/machines/'.length) : '');
   /** The desk drawer's tab in the address, so a reload lands with the drawer as it was left. */
@@ -525,11 +476,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [personal, setPersonal] = useState<PersonalSettings | null>(null);
   const [personalError, setPersonalError] = useState('');
   const reloadPersonal = useCallback(() => {
-    if (api.demo) return; setPersonalError('');
-    void api.personalSettings().then(setPersonal).catch(e => setPersonalError(String(e)));
-  }, [api]);
+    if (hubApi.demo) return; setPersonalError('');
+    void hubApi.personalSettings().then(setPersonal).catch(e => setPersonalError(String(e)));
+  }, [hubApi]);
   useEffect(() => { setPersonal(null); reloadPersonal(); }, [reloadPersonal]);
   const [todosKey, setTodosKey] = useState(0);
+  const { agents: hubAgents, threads: hubThreads, threadsKnown: hubThreadsKnown } = useGlobalHubData(hubApi, hostId, demo, todosKey, agents, threads, threadsKnown);
   /** The same, for the open scheduled-task page. */
   const [schedulesKey, setSchedulesKey] = useState(0);
   // Explicit navigation wins even when the startup preference or thread list arrives late.
@@ -778,7 +730,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   pendingNoteId.current = noteSignal?.note.id ?? null;
   const [messageReference, setMessageReference] = useState<{ scope: string; value: ContextReference; nonce: number } | null>(null);
   const [assistantMessage, setAssistantMessage] = useState<MessageSnapshot | null>(null);
-  const messageAssistantApi = useMemo(() => hostId === null ? api : new Api(token), [api, hostId, token]);
   const messageSnapshot = async (text: string, turnId: string, threadId?: string): Promise<MessageSnapshot> => {
     const source = await api.thread(threadId ?? selectedId!);
     return { text, turnId, sourceId: source.id, title: host ? `${host.label} · ${source.title}` : source.title, path: source.cwd };
@@ -853,19 +804,19 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // A thread address opened before the list arrives keeps the thread's shape, not a new thread's, so nothing jumps.
   const threadPending = !selected && (Boolean(threadLink) || (Boolean(selectedId) && !threadsKnown));
   // Her own conversation is told apart by the hub's answer, never by its agent or title.
-  const [routerThreadId, setRouterThreadId] = useState<string | null>(() => (api.demo ? null : cachedRouterThreadId(api.host)));
+  const [routerThreadId, setRouterThreadId] = useState<string | null>(() => (hubApi.demo ? null : cachedRouterThreadId(hubApi.host)));
   useEffect(() => {
-    if (api.demo) { setRouterThreadId(null); return; }
+    if (hubApi.demo) { setRouterThreadId(null); return; }
     let live = true;
-    const cached = cachedRouterThreadId(api.host);
+    const cached = cachedRouterThreadId(hubApi.host);
     if (cached) setRouterThreadId(current => current ?? cached);
-    void api.petRouter().then(router => {
+    void hubApi.petRouter().then(router => {
       if (!live) return;
-      rememberRouterThreadId(api.host, router.threadId);
+      rememberRouterThreadId(hubApi.host, router.threadId);
       setRouterThreadId(router.threadId);
     }).catch(() => undefined);
     return () => { live = false; };
-  }, [api, threads.length]);
+  }, [hubApi, threads.length]);
   const onRouterThread = Boolean(selected && routerThreadId === selected.id);
   // Her portrait heads the conversation; once it scrolls away the title carries her face instead.
   const [portraitAway, setPortraitAway] = useState(false);
@@ -1010,7 +961,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       const apply = () => {
         startupPending.current = false;
         window.history.replaceState(window.history.state, '', hash || window.location.pathname + window.location.search);
-        if (hash.startsWith('#/thread/')) { setThreadLink(hash); return; }
+        if (isThreadHash(hash)) { setThreadLink(hash); return; }
         setThreadLink(null);
         const next = viewForHash(hash, Boolean(token));
         if (!next) {
@@ -1160,11 +1111,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const reloadTodos = useCallback(async () => {
     const request = ++todosRequest.current;
     try {
-      const value = await api.todos();
+      const value = await hubApi.todos();
       if (request === todosRequest.current) { setTodos(value); setTodosError(''); }
     } catch (e) { if (request === todosRequest.current) setTodosError(String(e)); }
     finally { if (request === todosRequest.current) setTodosLoading(false); }
-  }, [api]);
+  }, [hubApi]);
   useEffect(() => {
     setTodosLoading(true); setTodosError(''); setTodos([]); void reloadTodos();
     return () => { todosRequest.current++; };
@@ -1832,7 +1783,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
    * A thread outside the list (archived, on another screen) is still fetched and opened; an id
    * nothing answers is left to the error banner rather than quietly doing nothing.
    */
-  const openThreadById = (id: string) => {
+  const openThreadById = (id: string, targetHostId?: string | null) => {
+    const jump = resolveCrossHostJump(hostId, targetHostId);
+    if (jump) {
+      window.history.replaceState(window.history.state, '', threadHostHash(id, targetHostId));
+      onHost?.(jump.switchTo, { thread: id });
+      return;
+    }
+    if (targetHostId === undefined && hostId !== null && (id === routerThreadId || (!threads.some(t => t.id === id) && hubThreads.some(t => t.id === id)))) {
+      onHost?.(null, { thread: id });
+      return;
+    }
     const known = threads.find(t => t.id === id);
     if (known) { openThread(known); return; }
     const ref = id.toLowerCase();
@@ -2111,12 +2072,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   useEffect(() => {
     let live = true;
     setSetupNeeded(needsExplore(personal, null, null));
-    if (api.demo || !personal?.agent) return;
-    void Promise.all([api.personalProfile(), api.larkChannel()]).then(([profile, lark]) => {
+    if (hubApi.demo || !personal?.agent) return;
+    void Promise.all([hubApi.personalProfile(), hubApi.larkChannel()]).then(([profile, lark]) => {
       if (live) setSetupNeeded(needsExplore(personal, profile.isTemplate, lark));
     }).catch(() => undefined);
     return () => { live = false; };
-  }, [api, personal]);
+  }, [hubApi, personal]);
   const openExplore = () => navigate(() => setExploreOpen(true));
   const openTodos = () => navigate(() => {
     setSelectedId(null);
@@ -2763,8 +2724,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {[{ id: 'system' as const, name: t('locale.system') }, ...LOCALES].map(l => <button key={l.id} className="settings-link-row" role="radio" aria-checked={localeChoice() === l.id} onClick={() => navigate(() => chooseLocale(l.id))}><span>{l.name}</span>{localeChoice() === l.id && <IconCheck size={16} />}</button>)}
       </div></SettingsSection> },
       ...(!demo ? [
-        { id: 'lark', label: t('feishu.title'), icon: IconSideChat, render: () => <LarkUnifiedSettings api={api} agents={agents} onClose={closeSettings} /> },
-        { id: 'assistant', label: t('personal.settings'), icon: IconSparkle, render: () => <AssistantSettingsPage api={api} agents={agents} setupNeeded={setupNeeded} onExplore={openExplore} path={settingsPath || 'assistant'} onNavigate={openSettings} onSave={setPersonal} /> },
+        { id: 'lark', label: t('feishu.title'), icon: IconSideChat, render: () => <LarkUnifiedSettings api={hubApi} agents={hubAgents} remoteHostLabel={hostId ? (host?.label ?? hostId) : null} onClose={closeSettings} /> },
+        { id: 'assistant', label: t('personal.settings'), icon: IconSparkle, render: () => <AssistantSettingsPage api={hubApi} agents={hubAgents} setupNeeded={setupNeeded} onExplore={openExplore} path={settingsPath || 'assistant'} onNavigate={openSettings} onSave={setPersonal} /> },
         { id: 'handover', label: t('auto.title'), icon: IconAgents, render: () => <HandoverSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
         { id: 'dispatch', label: t('dispatchSettings.title'), icon: IconFork, render: () => <DispatchSettingsSection api={api} agents={agents} threads={threads} /> },
       ] : []),
@@ -3128,9 +3089,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                     else newThread({ cwd: options?.project });
                   } }}
                 onAskAssistant={async text => {
-                  const assistantApi = hostId === null ? api : new Api(token);
-                  const result = await assistantApi.petSay(text);
-                  rememberRouterThreadId(assistantApi.host, result.threadId);
+                  const result = await hubApi.petSay(text);
+                  rememberRouterThreadId(hubApi.host, result.threadId);
                   if (hostId !== null) onHost?.(null, { thread: result.threadId });
                   else { setRouterThreadId(result.threadId); openThread(await api.thread(result.threadId)); }
                 }} onExtensionChange={changeExtension} />
@@ -3207,13 +3167,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           </div>
         ) : onDesk ? (
           <div key="desk" className="scroller">
-            <AssistantHome key={setupNotice?.at} setupNeeded={setupNeeded} onExplore={openExplore} api={api} todos={todos} loading={todosLoading} error={todosError} threads={threads} agents={agents}
+            <AssistantHome key={setupNotice?.at} setupNeeded={setupNeeded} onExplore={openExplore} api={hubApi} todos={todos} loading={todosLoading} error={todosError} threads={hubThreads} agents={hubAgents} hosts={hosts}
               personal={personal} personalError={personalError} refreshKey={todosKey} onReload={reloadTodos}
-              // Not `pick`: the assistant home's rows and links can name a thread this list no longer
-              // holds (archived since it was read); openThreadById still opens it, and says so
-              // honestly when nothing answers, instead of the empty new-thread page.
               onPersonalChange={setPersonal} onPersonalRetry={reloadPersonal} onOpenThread={openThreadById} onOpenPlans={openTodos}
-              onConfigure={() => openSettings('assistant')} threadsKnown={threadsKnown}
+              onConfigure={() => openSettings('assistant')} threadsKnown={hubThreadsKnown}
               openFinds={deskFinds} onFindsOpened={() => setDeskFinds(false)}
               onSpreadChange={setDeskSpread} revealTodoId={revealTodo} onRevealTodo={() => setRevealTodo(null)}
               path={deskPath} onPathChange={setDeskPath}
@@ -3230,18 +3187,19 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           // A scroller of its own: the thread's one pins itself to the bottom, a document starts at the top.
           <div key="todos" className="scroller">
             <TodosPage
-              agents={agents}
+              agents={hubAgents}
+              hosts={hosts}
               personal={personal}
               personalError={personalError}
               onPersonalChange={setPersonal}
               onPersonalRetry={reloadPersonal}
-              api={api}
+              api={hubApi}
               todos={todos}
-              threads={threads}
+              threads={hubThreads}
               refreshKey={todosKey}
               onReload={reloadTodos}
               onChange={setTodos}
-              onOpenThread={pick}
+              onOpenThread={openThreadById}
               onError={handleError}
             />
           </div>
@@ -3390,7 +3348,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {!onPage && !(host && !hostUp) && (
         <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}`}>
         {selectedId && <WorkSummary items={workSources} />}
-        {!voice.state.active && <PendingDecisionBar api={api} excludeThreadId={selectedId ?? undefined} onPresence={setGlobalPending} onChanged={refreshThreads} refreshKey={todosKey}
+        {!voice.state.active && <PendingDecisionBar api={hubApi} excludeThreadId={selectedId ?? undefined} onPresence={setGlobalPending} onChanged={refreshThreads} refreshKey={todosKey}
           onOpenThread={id => { if (id === routerThreadId) openDesk(false); else openThreadById(id); }} />}
         {selected && !onPage && !voice.state.active && <TopicSupervisionDock api={api} thread={selected} threads={threads} agents={agents} suppressNeeds={globalPending} onOpenThread={openThreadById} onRefresh={refreshThreads} onError={handleError} />}
         {(voice.state.active || voice.state.error) && <VoiceOrb session={voice.state} provider={agentLabel(voice.state.providerId ?? selected?.agent ?? '')}
@@ -3587,20 +3545,20 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           onClose={() => setStatusOpen(false)}
         />
       )}
-      {exploreOpen && <ExploreDialog api={api} onClose={() => setExploreOpen(false)} onApplied={(draft, saved) => {
+      {exploreOpen && <ExploreDialog api={hubApi} onClose={() => setExploreOpen(false)} onApplied={(draft, saved) => {
         setPersonal(saved.personal); setSetupNeeded(false); setExploreOpen(false);
         setSetupNotice({ text: exploreSummary(draft), at: Date.now() });
       }} />}
-      {api && (
+      {hubApi && (
         <Pet
-          api={api}
+          api={hubApi}
           greeting={petGreeting}
           setupNeeded={setupNeeded} onExplore={openExplore} setupNotice={setupNotice}
           spreadOpen={deskSpread}
           desk={onDesk}
           place={!onPage ? 'thread' : 'corner'}
-          threads={threads}
-          onOpenThread={pick}
+          threads={hubThreads}
+          onOpenThread={id => openThreadById(id, null)}
           onStatusChange={setPetStatus}
           onConfigure={() => openSettings('assistant')}
           onChat={() => { if (!onDesk) openDesk(false); setChatFocus(n => n + 1); }}
@@ -3705,7 +3663,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         onRemove={id => setElsewhere(sources => sources.map(source => source.hostId === remoteMenu.machine ? { ...source, threads: source.threads.filter(t => t.id !== id) } : source))}
         onError={handleError} />}
       <NoteMarks marks={noteMarks} scrollerRef={scrollerRef} />
-      {assistantMessage && <HandToAssistant key={`${hostId}:${assistantMessage.sourceId}:${assistantMessage.turnId}`} api={messageAssistantApi} source={assistantMessage}
+      {assistantMessage && <HandToAssistant key={`${hostId}:${assistantMessage.sourceId}:${assistantMessage.turnId}`} api={hubApi} source={assistantMessage}
         draftKey={`${hostId}:${assistantMessage.sourceId}:${assistantMessage.turnId}`} onClose={() => setAssistantMessage(null)} onSent={threadId => {
           setAssistantMessage(null);
           if (hostId !== null) onHost?.(null, { thread: threadId });

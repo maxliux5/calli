@@ -732,6 +732,8 @@ export interface SuperagentSettings { enabled: boolean; ledgerCapture: boolean; 
 export interface SuperagentTriageItem {
   id: string;
   threadId: string | null;
+  hostId?: string | null;
+  hostLabel?: string | null;
   title: string;
   summary: string;
   kind: 'approval' | 'needs_user' | 'review';
@@ -749,7 +751,7 @@ export interface PersonalBrief { title: string; lines: string[]; text: string }
 export type PlanRange = 'hour' | 'day' | 'week' | 'month';
 export interface PlanMeeting { id: string; title: string; start: string; end: string; recurring: boolean; url?: string }
 export interface PlanTodo { id: string; text: string; dueAt: string | null; importance: string | null; horizon: 'week' | 'month' | null; parentId: string | null; stage: TodoStage | null }
-export interface PlanThread { id: string; title: string; line: string; at: string }
+export interface PlanThread { id: string; title: string; line: string; at: string; hostId?: string | null; hostLabel?: string | null }
 /** What lies ahead in one range, put together by the hub without a model. */
 export interface PersonalPlan {
   range: PlanRange;
@@ -931,6 +933,7 @@ export interface PushStatus {
   openCards?: number;
   inQuietHours?: boolean;
   unifiedMode?: boolean;
+  managedByHub?: boolean;
   activeEventConsumer?: 'push-native' | 'feishu-chat' | 'none';
   defaultThreadId?: string | null;
   conflictWarning?: string | null;
@@ -940,6 +943,7 @@ export interface LarkCliProfile { name: string; appId: string; brand: string; ha
 export interface LarkCliProfiles { profiles: LarkCliProfile[]; defaultProfile: string | null }
 export interface PushConnectionStatus {
   unifiedMode: boolean;
+  managedByHub?: boolean;
   activeEventConsumer: 'push-native' | 'feishu-chat' | 'none';
   defaultThreadId: string | null;
   conflictWarning: string | null;
@@ -973,6 +977,7 @@ export interface FeishuStatus {
   records: FeishuRecord[];
   dropped: number;
   unifiedMode?: boolean;
+  managedByHub?: boolean;
   activeEventConsumer?: 'push-native' | 'feishu-chat' | 'none';
   defaultThreadId?: string | null;
   conflictWarning?: string | null;
@@ -1081,6 +1086,12 @@ export type ProactiveAction = 'merge' | 'discard' | 'revert' | 'approve' | 'answ
 export type TodoStage = 'answer' | 'review' | 'blocked' | 'working' | 'idle';
 export interface TodoSubscription { kind: 'lark-thread' | 'lark-task' | 'lark-calendar'; ref: string; at: string }
 
+/** A thread linked to a hub-managed todo; may originate from a connected remote host. */
+export interface TodoThread extends Thread {
+  hostId?: string | null;
+  hostLabel?: string | null;
+}
+
 export interface Todo {
   owner?: 'me' | 'agent';
   state?: 'open' | 'waiting' | 'done';
@@ -1115,8 +1126,8 @@ export interface Todo {
   /** Last time anyone did anything to this plan; the desk's last-activity signal. */
   updatedAt?: string;
   doneAt: string | null;
-  /** Threads linked to this plan, as full views so chips can show agent, title and state. */
-  threads: Thread[];
+  /** Threads linked to this plan, as full views so chips can show agent, title, host and state. */
+  threads: TodoThread[];
 }
 
 /** An image ready to be sent with a message. */

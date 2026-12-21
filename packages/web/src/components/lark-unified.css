@@ -1,4 +1,18 @@
 /* Unified Lark settings: connection, one owner, progressive sections and command routes. */
+.lark-hub-note {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.lark-hub-note.managed {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
 .lark-consumer-row { display: flex; align-items: center; gap: 8px; min-height: 26px; margin-bottom: 8px; }
 .lark-consumer-row small { color: var(--muted); font-size: 12px; }
 .lark-consumer-spacer { flex: 1; }
