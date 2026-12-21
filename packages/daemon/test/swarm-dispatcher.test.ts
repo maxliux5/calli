@@ -238,10 +238,10 @@ test('swarm preflights available agents and preserves write-worktree overrides',
   }
 });
 
-test('swarm branch quota is atomic across concurrent spawns and releases reservations', async () => {
+test('concurrent swarm spawns proceed beyond 12 running branches and propagate fork failures', async () => {
   const h = await setupHarness();
   try {
-    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: 'Swarm quota root' });
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: 'Swarm uncapped root' });
     const spawnExisting = async (index: number) => {
       const child = await h.manager.forkThread(main.id, {
         grouped: true, lightweight: true, supervised: true, forkKind: 'fork', forkTag: `running-${index}`, agent: 'fake',
@@ -249,17 +249,16 @@ test('swarm branch quota is atomic across concurrent spawns and releases reserva
       h.store.updateThread(child.id, { status: 'running' });
       return child.id;
     };
-    for (let i = 0; i < 11; i++) await spawnExisting(i);
+    for (let i = 0; i < 12; i++) await spawnExisting(i);
 
-    // A failed spawn must return its reservation before the concurrent admission test.
+    // A failed fork must propagate its error without blocking subsequent spawns.
     const originalFork = h.manager.forkThread.bind(h.manager);
     h.manager.forkThread = async () => { throw new Error('injected fork failure'); };
     await assert.rejects(
-      h.manager.topicSupervision.spawn(main.id, { text: 'reservation failure', agent: 'fake', swarm: true }),
+      h.manager.topicSupervision.spawn(main.id, { text: 'fork failure', agent: 'fake', swarm: true }),
       /injected fork failure/,
     );
     h.manager.forkThread = originalFork;
-    assert.equal((h.manager.topicSupervision as unknown as { reservedBranchSlots: Map<string, number> }).reservedBranchSlots.has(main.id), false);
 
     const originalPreferences = h.manager.draftModelPreferences.bind(h.manager);
     let releasePreferences!: () => void;
@@ -269,36 +268,22 @@ test('swarm branch quota is atomic across concurrent spawns and releases reserva
       return originalPreferences();
     };
     const attempts = Array.from({ length: 12 }, (_, index) =>
-      h.manager.topicSupervision.spawn(main.id, { text: `QUOTA_${index}`, agent: 'fake', swarm: true })
+      h.manager.topicSupervision.spawn(main.id, { text: `SWARM_TASK:UNCAPPED_${index}`, agent: 'fake', swarm: true })
         .then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error })));
     releasePreferences();
     const results = await Promise.all(attempts);
     const accepted = results.filter(result => result.ok);
     const rejected = results.filter(result => !result.ok);
-    assert.equal(accepted.length, 1, `accepted ${accepted.length} of 12`);
-    assert.equal(rejected.length, 11);
-    for (const result of rejected) {
-      assert.equal((result.error as { status?: number }).status, 409);
-    }
+    assert.equal(accepted.length, 12, `accepted ${accepted.length} of 12`);
+    assert.equal(rejected.length, 0);
 
     h.manager.draftModelPreferences = originalPreferences;
-    const winnerId = String((accepted[0].value as { id: unknown }).id);
-    await waitFor(() => {
-      const ended = h.store.listEventsOfType(winnerId, 'turn.done').length
-        + h.store.listEventsOfType(winnerId, 'turn.error').length;
-      return ended > 0 && h.store.getThread(winnerId)?.status === 'idle';
-    });
-
-    // The successful spawn also released its slot; finished swarm branches do not consume quota.
-    const afterCompletion = await h.manager.topicSupervision.spawn(main.id, {
-      text: 'QUOTA_AFTER_RELEASE', agent: 'fake', swarm: true,
-    });
-    const afterId = String(afterCompletion.id);
-    await waitFor(() => {
-      const ended = h.store.listEventsOfType(afterId, 'turn.done').length
-        + h.store.listEventsOfType(afterId, 'turn.error').length;
-      return ended > 0 && h.store.getThread(afterId)?.status === 'idle';
-    });
+    const spawnedIds = accepted.map(item => String((item.value as { id: unknown }).id));
+    await waitFor(() => spawnedIds.every(id => {
+      const ended = h.store.listEventsOfType(id, 'turn.done').length
+        + h.store.listEventsOfType(id, 'turn.error').length;
+      return ended > 0 && h.store.getThread(id)?.status === 'idle';
+    }));
   } finally {
     await h.close();
   }

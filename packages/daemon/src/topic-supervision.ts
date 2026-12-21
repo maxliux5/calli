@@ -184,7 +184,6 @@ const WATCHES_KEY = 'topicSupervision.watches';
 const CRITERIA_KEY = 'topicSupervision.criteria';
 const DEFAULT_MAX_ATTEMPTS = 12;
 const MAX_ATTEMPTS_CAP = 30;
-const MAX_ACTIVE_TOPIC_BRANCHES = 12;
 const MIN_INTERVAL_MINUTES = 5;
 const MAX_INTERVAL_MINUTES = 720;
 const MAX_AGE_MS = 7 * 24 * 3600_000;
@@ -446,8 +445,6 @@ export class TopicSupervision {
   private readonly pushedTurnIds = new Set<string>();
   private readonly ownerLastPushedAt = new Map<string, number>();
   private readonly pendingChildNotices = new Map<string, { seq: number; text: string }>();
-  /** In-flight spawns counted synchronously before their first await, keyed by topic root. */
-  private readonly reservedBranchSlots = new Map<string, number>();
   private readonly checking = new Set<string>();
   private readonly userSpokeAt = new Map<string, number>();
   private readonly reviewJournal: ReviewJournal;
@@ -2628,34 +2625,6 @@ export class TopicSupervision {
     };
   }
 
-  /** Counts active child branches plus spawns that have not created their thread yet. */
-  private assertBranchQuota(owner: string, swarm = false, rootId?: string): void {
-    const listing = this.manager.forkFamilyList(owner);
-    const activeBranches = listing.threads.filter((t) => !t.archived && !t.done && !t.remote && t.kind !== 'root'
-      // A swarm batch can contain up to 12 tasks and several sequential batches. Its own scheduler
-      // owns concurrency; idle finished branches must not consume the running-branch quota.
-      && (!swarm || t.status === 'running')).length;
-    const reserved = this.reservedBranchSlots.get(rootId ?? listing.rootId) ?? 0;
-    if (activeBranches + reserved >= MAX_ACTIVE_TOPIC_BRANCHES) {
-      throw new HttpError(409, `同话题活跃接力分支已达上限（${MAX_ACTIVE_TOPIC_BRANCHES}），请先归档或复用既有分支`);
-    }
-  }
-
-  /** Reserves one slot without awaiting, so concurrent spawns cannot all pass the same count. */
-  private reserveBranchSlot(ownerThread: ThreadRecord, swarm: boolean): () => void {
-    const rootId = ownerThread.forkGroup || ownerThread.id;
-    this.assertBranchQuota(ownerThread.id, swarm, rootId);
-    this.reservedBranchSlots.set(rootId, (this.reservedBranchSlots.get(rootId) ?? 0) + 1);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const count = (this.reservedBranchSlots.get(rootId) ?? 1) - 1;
-      if (count > 0) this.reservedBranchSlots.set(rootId, count);
-      else this.reservedBranchSlots.delete(rootId);
-    };
-  }
-
   /** Spawns a new grouped sub-branch in the same topic so the main chat can delegate work cleanly. */
   async spawn(
     owner: string,
@@ -2664,21 +2633,6 @@ export class TopicSupervision {
     opts: { review?: boolean; drift?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const ownerThread = this.assertIsTopicSupervisor(owner);
-    const releaseSlot = this.reserveBranchSlot(ownerThread, input.swarm === true);
-    try {
-      return await this.spawnWithReservedSlot(ownerThread, input, signal, opts);
-    } finally {
-      releaseSlot();
-    }
-  }
-
-  private async spawnWithReservedSlot(
-    ownerThread: ThreadRecord,
-    input: Record<string, unknown>,
-    signal?: AbortSignal,
-    opts: { review?: boolean; drift?: boolean } = {},
-  ): Promise<Record<string, unknown>> {
-    const owner = ownerThread.id;
     const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (!text) throw new HttpError(400, '--text-file (or --text) with non-empty task is required');
     if (text.length > 16_000) throw new HttpError(400, 'task exceeds 16000 characters');
@@ -3015,8 +2969,7 @@ export class TopicSupervision {
    */
   async takeover(owner: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
     const targetId = String(input.target ?? '').trim();
-    const { ownerThread, target } = this.assertCanSupervise(owner, targetId);
-    this.assertBranchQuota(owner, false, ownerThread.forkGroup || ownerThread.id);
+    const { target } = this.assertCanSupervise(owner, targetId);
     const rawText = typeof input.text === 'string' ? input.text.trim() : '';
     if (rawText.length > 16_000) throw new HttpError(400, 'instruction exceeds 16000 characters');
     const text = rawText || '接手上一分支未完成的工作并继续推进，先核对现状再补齐验证。';

@@ -2780,39 +2780,51 @@ test('concurrent drift starts for one target create exactly one checker', async 
   }
 });
 
-test('branch quota ignores done children while unfinished branches still count toward 12', async () => {
-  const h = await setupHarness({});
+test('active topic branches allow spawn, takeover, and review beyond 12 unfinished children', async () => {
+  const h = await setupHarness({
+    async onTurn(_sessionId, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
   try {
-    const makeFamily = async (title: string, done: boolean) => {
-      const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title });
-      for (let i = 0; i < 12; i++) {
-        const child = await h.manager.createThread({
-          agent: 'fake',
-          cwd: h.dir,
-          title: `${title}-${i}`,
-          forkGroup: main.id,
-          forkKind: 'fork',
-          supervised: true,
-        });
-        if (done) await h.manager.updateThread(child.id, { done: true });
-      }
-      return main;
-    };
+    const main = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: '无上限分支主对话' });
+    const childIds: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const child = await h.manager.createThread({
+        agent: 'fake',
+        cwd: h.dir,
+        title: `活跃分支-${i}`,
+        forkGroup: main.id,
+        forkKind: 'fork',
+        supervised: true,
+      });
+      childIds.push(child.id);
+    }
 
-    const doneOwner = await makeFamily('已完成分支主对话', true);
-    const spawned = await h.manager.topicSupervision.spawn(doneOwner.id, {
+    const spawned = await h.manager.topicSupervision.spawn(main.id, {
       agent: 'fake',
-      text: 'continue with a new task after all previous branches were accepted',
+      text: 'thirteenth active branch must succeed without 409',
     });
-    assert.ok(spawned.id, '12 done branches must not occupy the active quota');
+    assert.ok(spawned.id, 'spawn succeeds with 12 unfinished branches');
 
-    const activeOwner = await makeFamily('未完成分支主对话', false);
-    await assert.rejects(
-      h.manager.topicSupervision.spawn(activeOwner.id, { agent: 'fake', text: 'one branch too many' }),
-      /已达上限/,
-    );
-    const children = h.manager.forkFamilyList(activeOwner.id).threads.filter((t) => t.kind !== 'root');
-    assert.equal(children.length, 12, 'rejected spawn creates no thirteenth branch');
+    const takenOver = await h.manager.topicSupervision.takeover(main.id, {
+      target: childIds[0]!,
+      agent: 'fake',
+      text: 'takeover beyond 12 active branches must succeed without 409',
+    });
+    assert.ok(takenOver.id, 'takeover succeeds with 13 unfinished branches');
+
+    const review = await h.manager.topicSupervision.startReview(main.id, {
+      target: childIds[1]!,
+      agent: 'fake',
+    });
+    assert.ok(review.reviewerThreadId, 'review succeeds with 14 unfinished branches');
+
+    const createdIds = [String(spawned.id), String(takenOver.id), String(review.reviewerThreadId)];
+    assert.equal(new Set(createdIds).size, 3);
+    const children = h.manager.forkFamilyList(main.id).threads.filter((t) => t.kind !== 'root');
+    assert.equal(children.length, 15, 'all 12 initial branches plus spawn, takeover, and review exist');
   } finally {
     await h.close();
   }
