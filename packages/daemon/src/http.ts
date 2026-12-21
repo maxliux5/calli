@@ -36,6 +36,7 @@ import { PetService } from './pets.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
 import { northStarSummary, readNorthStar } from './north-star.js';
+import { readTraceRsiState, runAndSaveTraceRsi } from './trace-rsi.js';
 import {
   findCleanupRecord,
   listCleanupHistory,
@@ -842,6 +843,18 @@ export function createHttpServer(deps: HttpDeps): Server {
         detail: !summary,
       });
       return sendJson(res, 200, summary ? northStarSummary(report) : report);
+    }
+    // Read-only daily trace RSI digest: latest snapshot + history summary, and on-demand scan.
+    if (method === 'GET' && path === '/api/observability/trace-rsi') {
+      return sendJson(res, 200, readTraceRsiState(manager.store));
+    }
+    if (method === 'POST' && path === '/api/observability/trace-rsi/run') {
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new HttpError(400, 'invalid JSON body');
+      }
+      const hours = (body as { hours?: unknown }).hours;
+      return sendJson(res, 200, runAndSaveTraceRsi(manager.store, { hours }));
     }
     if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'diagnostics' && !parts[4]) {
       return sendJson(res, 200, await manager.agentDiagnostic(parts[2], url.searchParams.get('refresh') === '1'));

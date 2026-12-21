@@ -11,6 +11,7 @@ const ownArgs = dash === -1 ? args : args.slice(0, dash);
 if (!args.length || (args[0] !== 'browser' && ownArgs.includes('--help'))) {
   console.log(`calli agents | status | result ID | stop NAME
 calli north-star [--days 1|7] [--json]
+calli rsi-report [--hours 24] [--json]
 calli worktree prune [--repo DIR] [--older-than-days N] [--apply] [--json]
 calli worktree restore RECORD_ID [--json]
 calli spawn --agent ID --name NAME [--cwd DIR] [--model ID] [--effort LEVEL] --message-file FILE [--handoff-file FILE] --request-id KEY
@@ -215,6 +216,41 @@ try {
     console.log(`Supervisor handled: ${interruptions.supervisorHandled} · repeated items: ${interruptions.repeatedItems} · ${pending}`);
     console.log(`Availability: ${rate} · failed ${availability.failed} · interrupted ${availability.interrupted} · unknown ${availability.unknown}`);
     if (report.partial) for (const gap of report.coverage.gaps) console.log(`Coverage gap: ${gap}`);
+    process.exit(0);
+  }
+  if (args[0] === 'rsi-report') {
+    let hours = 24, hoursSet = false, json = false;
+    const rest = args.slice(1);
+    while (rest.length) {
+      const flag = rest.shift();
+      if (flag === '--json' && !json) { json = true; continue; }
+      if (flag === '--hours' && rest.length) {
+        const raw = rest.shift();
+        if (hoursSet || !/^\d+$/.test(raw)) throw new Error('Use --hours <1..168>.');
+        const value = Number(raw);
+        if (!Number.isInteger(value) || value < 1 || value > 168) throw new Error('--hours must be an integer between 1 and 168.');
+        hours = value; hoursSet = true;
+        continue;
+      }
+      throw new Error('Use calli rsi-report [--hours 24] [--json].');
+    }
+    const host = !process.env.CALLI_HOST || ['0.0.0.0', '::'].includes(process.env.CALLI_HOST) ? '127.0.0.1' : process.env.CALLI_HOST;
+    const base = process.env.CALLI_URL || `http://${host.includes(':') ? `[${host}]` : host}:${process.env.CALLI_PORT || 8787}`;
+    const token = process.env.CALLI_TOKEN;
+    if (!token) throw new Error('Set CALLI_TOKEN for rsi-report commands.');
+    const response = await fetch(new URL('/api/observability/trace-rsi/run', base), {
+      method: 'POST',
+      signal: AbortSignal.timeout(30000),
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ hours }),
+    });
+    const report = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(report.error || `HTTP ${response.status}`);
+    if (json) console.log(JSON.stringify(report, null, 2));
+    else console.log(report.markdown);
     process.exit(0);
   }
   if (args[0] === 'agents' && !process.env.CALLI_TEAM_SOCKET && (process.env.CALLI_TODO_SOCKET || process.env.CALLI_TODO_KEY)) { await personalMain(args); process.exit(0); }
