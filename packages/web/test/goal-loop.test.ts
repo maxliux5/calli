@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { GoalLoopRecord } from '../src/api';
-import { GoalLoopCard, GoalLoopDialog, goalLoopProgress } from '../src/components/GoalCard';
+import { GoalLoopCard, GoalLoopDialog, GoalLoopSourceDialog, goalLoopNewSuggestions, goalLoopProgress } from '../src/components/GoalCard';
 import { setLocale } from '../src/i18n';
 
 const sampleLoop: GoalLoopRecord = {
@@ -60,6 +60,77 @@ const sampleLoop: GoalLoopRecord = {
   ],
   createdAt: '2026-12-21T09:50:00.000Z',
   updatedAt: '2026-12-21T10:06:00.000Z',
+};
+
+const sampleLoopWithSignals: GoalLoopRecord = {
+  ...sampleLoop,
+  sources: [
+    {
+      id: 's1',
+      kind: 'trace_rsi',
+      label: 'SQLite 异常复盘',
+      enabled: true,
+      config: { hours: 24 },
+      lastCollectedAt: '2026-12-21T10:00:00.000Z',
+      lastCount: 2,
+      createdAt: '2026-12-21T09:50:00.000Z',
+      updatedAt: '2026-12-21T10:00:00.000Z',
+    },
+    {
+      id: 's2',
+      kind: 'git_repo',
+      label: '上游参考仓库',
+      enabled: true,
+      config: { path: '/tmp/repo', sinceDays: 7, maxItems: 10 },
+      lastError: 'repository directory not found',
+      createdAt: '2026-12-21T09:51:00.000Z',
+      updatedAt: '2026-12-21T10:00:00.000Z',
+    },
+  ],
+  suggestions: [
+    {
+      id: 'sg1',
+      title: '排查高频 turn.error（×3）：Gateway timeout 504',
+      detail: '近 24h 内出现 3 次同类异常事件，建议定位根因并补充回归校验。',
+      sourceId: 's1',
+      sourceKind: 'trace_rsi',
+      sourceLabel: 'SQLite 异常复盘',
+      evidence: 't-main:10, t-main:11, t-main:12',
+      priority: 'high',
+      status: 'new',
+      fingerprint: 'fp-1',
+      createdAt: '2026-12-21T10:00:00.000Z',
+      updatedAt: '2026-12-21T10:00:00.000Z',
+    },
+    {
+      id: 'sg2',
+      title: 'feat(loop): add signal fingerprint dedup',
+      detail: '避免重复采集刷屏。',
+      sourceId: 's2',
+      sourceKind: 'git_repo',
+      sourceLabel: '上游参考仓库',
+      evidence: 'commit a1b2c3d4',
+      priority: 'medium',
+      status: 'new',
+      fingerprint: 'fp-2',
+      createdAt: '2026-12-21T10:01:00.000Z',
+      updatedAt: '2026-12-21T10:01:00.000Z',
+    },
+    {
+      id: 'sg3',
+      title: '已忽略的旧建议',
+      detail: '',
+      sourceId: 'manual',
+      sourceKind: 'manual',
+      sourceLabel: '手动',
+      evidence: 'manual:1',
+      priority: 'low',
+      status: 'dismissed',
+      fingerprint: 'fp-3',
+      createdAt: '2026-12-21T09:55:00.000Z',
+      updatedAt: '2026-12-21T09:56:00.000Z',
+    },
+  ],
 };
 
 test('goalLoopProgress counts settled, running, and blocked items accurately', () => {
@@ -136,4 +207,74 @@ test('GoalLoopDialog renders create and edit modes without native controls', () 
   );
   assert.match(editHtml, /Edit Goal Loop/);
   assert.equal(editHtml.includes('Initial todos'), false);
+});
+
+test('GoalLoopCard shows quiet suggestions badge only when new suggestions exist and renders suggestions tab', () => {
+  setLocale('zh');
+  assert.equal(goalLoopNewSuggestions(sampleLoop).length, 0);
+  assert.equal(goalLoopNewSuggestions(sampleLoopWithSignals).length, 2);
+
+  // Without new suggestions, collapsed badge is absent.
+  const quietCollapsed = renderToStaticMarkup(
+    createElement(GoalLoopCard, {
+      loop: sampleLoop,
+      onAction: () => undefined,
+      onAddItem: () => undefined,
+      onUpdateItem: () => undefined,
+      onDeleteItem: () => undefined,
+    }),
+  );
+  assert.equal(quietCollapsed.includes('goal-loop-sug-pill'), false);
+
+  // With 2 new suggestions, collapsed badge shows "2 建议".
+  const sugCollapsed = renderToStaticMarkup(
+    createElement(GoalLoopCard, {
+      loop: sampleLoopWithSignals,
+      onAction: () => undefined,
+      onAddItem: () => undefined,
+      onUpdateItem: () => undefined,
+      onDeleteItem: () => undefined,
+    }),
+  );
+  assert.match(sugCollapsed, /goal-loop-sug-pill[^>]*>2 建议</);
+
+  // Expanded suggestions tab shows sources, priority, evidence, actions, and handled count.
+  const sugOpen = renderToStaticMarkup(
+    createElement(GoalLoopCard, {
+      loop: sampleLoopWithSignals,
+      defaultOpen: true,
+      defaultTab: 'suggestions',
+      onAction: () => undefined,
+      onAddItem: () => undefined,
+      onUpdateItem: () => undefined,
+      onDeleteItem: () => undefined,
+      onCollect: () => undefined,
+      onAdoptSuggestion: () => undefined,
+      onDismissSuggestion: () => undefined,
+      onAddSource: () => undefined,
+      onRemoveSource: () => undefined,
+    }),
+  );
+  assert.match(sugOpen, /SQLite 异常复盘/);
+  assert.match(sugOpen, /goal-loop-source-chip error/);
+  assert.match(sugOpen, /Gateway timeout 504/);
+  assert.match(sugOpen, /commit a1b2c3d4/);
+  assert.match(sugOpen, /加入 Todo/);
+  assert.match(sugOpen, /忽略/);
+  assert.match(sugOpen, /采集信号/);
+  assert.match(sugOpen, /已处理 1 条/);
+});
+
+test('GoalLoopSourceDialog renders pill kind selector without native select', () => {
+  setLocale('zh');
+  const html = renderToStaticMarkup(
+    createElement(GoalLoopSourceDialog, {
+      onSave: () => undefined,
+      onCancel: () => undefined,
+    }),
+  );
+  assert.match(html, /添加信号源/);
+  assert.match(html, /Trace 复盘/);
+  assert.match(html, /Git 仓库/);
+  assert.equal(html.includes('<select'), false);
 });

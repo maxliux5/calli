@@ -1770,6 +1770,28 @@ export function createHttpServer(deps: HttpDeps): Server {
           const action = String(body.action ?? '');
           return sendJson(res, 200, await manager.goalLoop.action(threadId, action as 'start' | 'step' | 'pause' | 'resume' | 'clear'));
         }
+        if (parts[4] === 'sources' && !parts[5] && method === 'POST') {
+          return sendJson(res, 201, manager.goalLoop.addSource(threadId, await readJson(req)));
+        }
+        if (parts[4] === 'sources' && parts[5] && !parts[6]) {
+          if (method === 'PATCH') return sendJson(res, 200, manager.goalLoop.updateSource(threadId, parts[5], await readJson(req)));
+          if (method === 'DELETE') return sendJson(res, 200, { goalLoop: manager.goalLoop.removeSource(threadId, parts[5]) });
+        }
+        if (parts[4] === 'collect' && !parts[5] && method === 'POST') {
+          const body = await readJson(req).catch(() => ({}));
+          const sourceId = typeof body.sourceId === 'string' && body.sourceId.trim() ? body.sourceId.trim() : undefined;
+          return sendJson(res, 200, manager.goalLoop.collectSignals(threadId, sourceId ? { sourceId } : {}));
+        }
+        if (parts[4] === 'suggestions' && !parts[5] && method === 'POST') {
+          const result = manager.goalLoop.addSuggestion(threadId, await readJson(req));
+          return sendJson(res, result.duplicate ? 200 : 201, result);
+        }
+        if (parts[4] === 'suggestions' && parts[5] && parts[6] === 'adopt' && !parts[7] && method === 'POST') {
+          return sendJson(res, 200, manager.goalLoop.adoptSuggestion(threadId, parts[5]));
+        }
+        if (parts[4] === 'suggestions' && parts[5] && parts[6] === 'dismiss' && !parts[7] && method === 'POST') {
+          return sendJson(res, 200, manager.goalLoop.dismissSuggestion(threadId, parts[5]));
+        }
       }
 
       if (sub === 'auto-handover') {

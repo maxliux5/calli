@@ -1,9 +1,19 @@
 import { useEffect, useState } from 'react';
-import type { Api, GoalLoopAction, GoalLoopItem, GoalLoopRecord, GoalView } from '../api';
+import type {
+  Api,
+  GoalLoopAction,
+  GoalLoopItem,
+  GoalLoopRecord,
+  GoalSignalSourceConfig,
+  GoalSignalSourceKind,
+  GoalSuggestion,
+  GoalSuggestionPriority,
+  GoalView,
+} from '../api';
 import { t } from '../i18n';
 import { clockLabel } from '../timeline';
 import { Dialog } from './Dialog';
-import { IconCheck, IconChevron, IconFork, IconPause, IconPlay, IconPlus, IconTrash } from './icons';
+import { IconCheck, IconChevron, IconClose, IconFork, IconPause, IconPlay, IconPlus, IconRefresh, IconTrash } from './icons';
 
 /** Which quick actions the card offers, from what the agent supports right now. */
 export type GoalCardAction = 'pause' | 'resume' | 'clear';
@@ -163,36 +173,82 @@ export function goalLoopStatusLabel(status: GoalLoopRecord['status']): string {
   return labels[status];
 }
 
+const SOURCE_KINDS: readonly GoalSignalSourceKind[] = ['trace_rsi', 'git_repo', 'feishu_chat', 'webhook', 'manual'];
+
+export function goalLoopNewSuggestions(loop: Pick<GoalLoopRecord, 'suggestions'>): GoalSuggestion[] {
+  return (loop.suggestions ?? []).filter((s) => s.status === 'new');
+}
+
+function sourceKindLabel(kind: GoalSignalSourceKind): string {
+  const map: Record<GoalSignalSourceKind, string> = {
+    trace_rsi: t('goalLoop.sourceKind.trace_rsi'),
+    git_repo: t('goalLoop.sourceKind.git_repo'),
+    feishu_chat: t('goalLoop.sourceKind.feishu_chat'),
+    webhook: t('goalLoop.sourceKind.webhook'),
+    manual: t('goalLoop.sourceKind.manual'),
+  };
+  return map[kind];
+}
+
+function suggestionPriorityLabel(priority: GoalSuggestionPriority): string {
+  const map: Record<GoalSuggestionPriority, string> = {
+    high: t('goalLoop.priority.high'),
+    medium: t('goalLoop.priority.medium'),
+    low: t('goalLoop.priority.low'),
+  };
+  return map[priority];
+}
+
 export interface GoalLoopCardProps {
   loop: GoalLoopRecord;
   busy?: boolean;
   defaultOpen?: boolean;
+  defaultTab?: 'todos' | 'suggestions';
+  notice?: string | null;
   onAction: (action: GoalLoopAction) => void;
   onAddItem: (title: string) => void;
   onUpdateItem: (itemId: string, patch: Partial<GoalLoopItem>) => void;
   onDeleteItem: (itemId: string) => void;
   onOpenWorker?: (workerThreadId: string) => void;
   onEdit?: () => void;
+  onCollect?: () => void;
+  onAdoptSuggestion?: (suggestionId: string) => void;
+  onDismissSuggestion?: (suggestionId: string) => void;
+  onAddSource?: () => void;
+  onRemoveSource?: (sourceId: string) => void;
 }
 
 /**
  * Externalized Goal Loop band above the composer: single tight row with progress capsule when
- * collapsed, expanding into the structured todo list with inline quick-add and worker jumps.
+ * collapsed, expanding into the structured todo list and signal-backed suggestions pool.
  */
 export function GoalLoopCard({
   loop,
   busy = false,
   defaultOpen = false,
+  defaultTab = 'todos',
+  notice = null,
   onAction,
   onAddItem,
   onUpdateItem,
   onDeleteItem,
   onOpenWorker,
   onEdit,
+  onCollect,
+  onAdoptSuggestion,
+  onDismissSuggestion,
+  onAddSource,
+  onRemoveSource,
 }: GoalLoopCardProps) {
   const [open, setOpen] = useState(defaultOpen);
+  const [tab, setTab] = useState<'todos' | 'suggestions'>(defaultTab);
+  const [showHandled, setShowHandled] = useState(false);
   const [draft, setDraft] = useState('');
   const progress = goalLoopProgress(loop);
+  const sources = loop.sources ?? [];
+  const allSuggestions = loop.suggestions ?? [];
+  const newSuggestions = allSuggestions.filter((s) => s.status === 'new');
+  const handledSuggestions = allSuggestions.filter((s) => s.status !== 'new');
   const canStep = loop.status !== 'done' && loop.status !== 'paused' && loop.status !== 'blocked' && progress.running === 0;
   const primaryAction: GoalLoopAction | null = loop.status === 'active'
     ? 'pause'
@@ -218,6 +274,19 @@ export function GoalLoopCard({
         <span className={`goal-loop-pill${loop.status === 'blocked' ? ' blocked' : loop.status === 'done' ? ' done' : ''}`}>
           {progress.done}/{progress.total}
         </span>
+        {newSuggestions.length > 0 && (
+          <button
+            type="button"
+            className="goal-loop-sug-pill"
+            title={t('goalLoop.tabSuggestions')}
+            onClick={() => {
+              setTab('suggestions');
+              setOpen(true);
+            }}
+          >
+            {t('goalLoop.suggestionsBadge', newSuggestions.length)}
+          </button>
+        )}
         {primaryAction && (
           <button
             type="button"
@@ -245,124 +314,281 @@ export function GoalLoopCard({
         <div className="goal-loop-body">
           {loop.doneWhen && <p className="goal-loop-done-when">{t('goalLoop.doneWhenPrefix', loop.doneWhen)}</p>}
           {loop.blockedReason && <p className="goal-loop-blocked" role="alert">{loop.blockedReason}</p>}
-          <div className="goal-loop-meta">
-            <span className="goal-loop-meta-info">
-              <span>{t('goalLoop.rounds', loop.roundsUsed, loop.maxRounds)}</span>
-              <span>{loop.autoAdvance ? t('goalLoop.autoOn') : t('goalLoop.autoOff')}</span>
-            </span>
-            <span className="goal-loop-meta-actions">
-              {canStep && (
-                <button
-                  type="button"
-                  className="goal-loop-chip-btn"
-                  disabled={busy}
-                  onClick={() => onAction('step')}
-                >
-                  <IconPlay size={12} />
-                  <span>{t('goalLoop.action.step')}</span>
-                </button>
-              )}
-              {onEdit && (
-                <button
-                  type="button"
-                  className="goal-loop-chip-btn"
-                  disabled={busy}
-                  onClick={onEdit}
-                >
-                  <span>{t('goalLoop.edit')}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="goal-loop-chip-btn danger"
-                disabled={busy}
-                onClick={() => onAction('clear')}
-              >
-                <IconTrash size={12} />
-                <span>{t('goalLoop.action.clear')}</span>
-              </button>
-            </span>
+          <div className="goal-loop-tabs" role="tablist" aria-label={t('goalLoop.title')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'todos'}
+              className={`goal-loop-tab${tab === 'todos' ? ' active' : ''}`}
+              onClick={() => setTab('todos')}
+            >
+              <span>{t('goalLoop.tabTodos')}</span>
+              <span className="goal-loop-tab-count">{progress.total}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'suggestions'}
+              className={`goal-loop-tab${tab === 'suggestions' ? ' active' : ''}`}
+              onClick={() => setTab('suggestions')}
+            >
+              <span>{t('goalLoop.tabSuggestions')}</span>
+              {newSuggestions.length > 0 && <span className="goal-loop-tab-count accent">{newSuggestions.length}</span>}
+            </button>
           </div>
-          {loop.items.length === 0 ? (
-            <p className="goal-loop-empty">{t('goalLoop.empty')}</p>
-          ) : (
-            <ul className="goal-loop-list">
-              {loop.items.map((item) => {
-                const nextStatus = item.status === 'done' ? 'pending' : 'done';
-                return (
-                  <li key={item.id} className={`goal-loop-item ${item.status}`}>
+          {tab === 'todos' ? (
+            <>
+              <div className="goal-loop-meta">
+                <span className="goal-loop-meta-info">
+                  <span>{t('goalLoop.rounds', loop.roundsUsed, loop.maxRounds)}</span>
+                  <span>{loop.autoAdvance ? t('goalLoop.autoOn') : t('goalLoop.autoOff')}</span>
+                </span>
+                <span className="goal-loop-meta-actions">
+                  {canStep && (
                     <button
                       type="button"
-                      className={`goal-loop-check ${item.status}`}
+                      className="goal-loop-chip-btn"
                       disabled={busy}
-                      aria-label={item.status === 'done' ? t('goalLoop.markPending') : t('goalLoop.markDone')}
-                      title={item.status === 'done' ? t('goalLoop.markPending') : t('goalLoop.markDone')}
-                      onClick={() => onUpdateItem(item.id, { status: nextStatus })}
+                      onClick={() => onAction('step')}
                     >
-                      {item.status === 'done' && <IconCheck size={12} />}
+                      <IconPlay size={12} />
+                      <span>{t('goalLoop.action.step')}</span>
                     </button>
-                    <div className="goal-loop-item-main">
-                      <div className="goal-loop-item-head">
-                        <span className="goal-loop-item-title">{item.title}</span>
-                        {item.attempts > 0 && <span className="goal-loop-tag">×{item.attempts}</span>}
-                        {item.dependsOn.length > 0 && (
-                          <span className="goal-loop-tag">{t('goalLoop.dependsOn', item.dependsOn.join(', '))}</span>
-                        )}
-                      </div>
-                      {item.evidence && <p className="goal-loop-evidence">{item.evidence}</p>}
-                      {item.lastError && <p className="goal-loop-error">{item.lastError}</p>}
-                    </div>
-                    <div className="goal-loop-item-actions">
-                      {item.workerThreadId && onOpenWorker && (
+                  )}
+                  {onEdit && (
+                    <button
+                      type="button"
+                      className="goal-loop-chip-btn"
+                      disabled={busy}
+                      onClick={onEdit}
+                    >
+                      <span>{t('goalLoop.edit')}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="goal-loop-chip-btn danger"
+                    disabled={busy}
+                    onClick={() => onAction('clear')}
+                  >
+                    <IconTrash size={12} />
+                    <span>{t('goalLoop.action.clear')}</span>
+                  </button>
+                </span>
+              </div>
+              {loop.items.length === 0 ? (
+                <p className="goal-loop-empty">{t('goalLoop.empty')}</p>
+              ) : (
+                <ul className="goal-loop-list">
+                  {loop.items.map((item) => {
+                    const nextStatus = item.status === 'done' ? 'pending' : 'done';
+                    return (
+                      <li key={item.id} className={`goal-loop-item ${item.status}`}>
                         <button
                           type="button"
-                          className="icon-btn"
-                          aria-label={t('goalLoop.openWorker')}
-                          title={t('goalLoop.openWorker')}
-                          onClick={() => onOpenWorker(item.workerThreadId!)}
+                          className={`goal-loop-check ${item.status}`}
+                          disabled={busy}
+                          aria-label={item.status === 'done' ? t('goalLoop.markPending') : t('goalLoop.markDone')}
+                          title={item.status === 'done' ? t('goalLoop.markPending') : t('goalLoop.markDone')}
+                          onClick={() => onUpdateItem(item.id, { status: nextStatus })}
                         >
-                          <IconFork size={14} />
+                          {item.status === 'done' && <IconCheck size={12} />}
+                        </button>
+                        <div className="goal-loop-item-main">
+                          <div className="goal-loop-item-head">
+                            <span className="goal-loop-item-title">{item.title}</span>
+                            {item.attempts > 0 && <span className="goal-loop-tag">×{item.attempts}</span>}
+                            {item.dependsOn.length > 0 && (
+                              <span className="goal-loop-tag">{t('goalLoop.dependsOn', item.dependsOn.join(', '))}</span>
+                            )}
+                          </div>
+                          {item.evidence && <p className="goal-loop-evidence">{item.evidence}</p>}
+                          {item.lastError && <p className="goal-loop-error">{item.lastError}</p>}
+                        </div>
+                        <div className="goal-loop-item-actions">
+                          {item.workerThreadId && onOpenWorker && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={t('goalLoop.openWorker')}
+                              title={t('goalLoop.openWorker')}
+                              onClick={() => onOpenWorker(item.workerThreadId!)}
+                            >
+                              <IconFork size={14} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            disabled={busy}
+                            aria-label={t('goalLoop.deleteItem')}
+                            title={t('goalLoop.deleteItem')}
+                            onClick={() => onDeleteItem(item.id)}
+                          >
+                            <IconTrash size={14} />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              <form
+                className="goal-loop-add"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitDraft();
+                }}
+              >
+                <input
+                  type="text"
+                  value={draft}
+                  disabled={busy}
+                  placeholder={t('goalLoop.addPlaceholder')}
+                  aria-label={t('goalLoop.addPlaceholder')}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && e.nativeEvent.isComposing) e.preventDefault();
+                  }}
+                />
+                <button type="submit" disabled={busy || !draft.trim()}>
+                  <IconPlus size={14} />
+                  <span>{t('goalLoop.add')}</span>
+                </button>
+              </form>
+            </>
+          ) : (
+            <div className="goal-loop-suggestions">
+              <div className="goal-loop-meta">
+                <span className="goal-loop-meta-info">
+                  <span>{t('goalLoop.sourcesSummary', sources.length)}</span>
+                  {notice && <span className="goal-loop-notice">{notice}</span>}
+                </span>
+                <span className="goal-loop-meta-actions">
+                  {onCollect && (
+                    <button
+                      type="button"
+                      className="goal-loop-chip-btn"
+                      disabled={busy || sources.length === 0}
+                      onClick={onCollect}
+                    >
+                      <IconRefresh size={12} />
+                      <span>{t('goalLoop.collect')}</span>
+                    </button>
+                  )}
+                  {onAddSource && (
+                    <button
+                      type="button"
+                      className="goal-loop-chip-btn"
+                      disabled={busy}
+                      onClick={onAddSource}
+                    >
+                      <IconPlus size={12} />
+                      <span>{t('goalLoop.addSource')}</span>
+                    </button>
+                  )}
+                </span>
+              </div>
+              {sources.length > 0 && (
+                <div className="goal-loop-sources">
+                  {sources.map((src) => (
+                    <span
+                      key={src.id}
+                      className={`goal-loop-source-chip${src.lastError ? ' error' : !src.enabled ? ' off' : ''}`}
+                      title={src.lastError || `${sourceKindLabel(src.kind)} · ${src.label}`}
+                    >
+                      <span className="goal-loop-source-dot" aria-hidden="true" />
+                      <span className="goal-loop-source-name">{src.label}</span>
+                      <span className="goal-loop-source-kind">{sourceKindLabel(src.kind)}</span>
+                      {onRemoveSource && (
+                        <button
+                          type="button"
+                          className="goal-loop-source-remove"
+                          disabled={busy}
+                          aria-label={t('goalLoop.removeSource')}
+                          title={t('goalLoop.removeSource')}
+                          onClick={() => onRemoveSource(src.id)}
+                        >
+                          <IconClose size={11} />
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        disabled={busy}
-                        aria-label={t('goalLoop.deleteItem')}
-                        title={t('goalLoop.deleteItem')}
-                        onClick={() => onDeleteItem(item.id)}
-                      >
-                        <IconTrash size={14} />
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {newSuggestions.length === 0 ? (
+                <p className="goal-loop-empty">{t('goalLoop.suggestionsEmpty')}</p>
+              ) : (
+                <ul className="goal-loop-sug-list">
+                  {newSuggestions.map((sug) => (
+                    <li key={sug.id} className="goal-loop-sug-item">
+                      <div className="goal-loop-sug-main">
+                        <div className="goal-loop-sug-head">
+                          <span className={`goal-loop-priority ${sug.priority}`}>
+                            {suggestionPriorityLabel(sug.priority)}
+                          </span>
+                          <span className="goal-loop-sug-source">{sug.sourceLabel}</span>
+                          <span className="goal-loop-sug-title">{sug.title}</span>
+                        </div>
+                        {sug.detail && <p className="goal-loop-sug-detail">{sug.detail}</p>}
+                        {sug.evidence && <p className="goal-loop-sug-evidence">{sug.evidence}</p>}
+                      </div>
+                      <div className="goal-loop-sug-actions">
+                        {onAdoptSuggestion && (
+                          <button
+                            type="button"
+                            className="goal-loop-chip-btn primary"
+                            disabled={busy}
+                            onClick={() => onAdoptSuggestion(sug.id)}
+                          >
+                            <span>{t('goalLoop.adoptSuggestion')}</span>
+                          </button>
+                        )}
+                        {onDismissSuggestion && (
+                          <button
+                            type="button"
+                            className="goal-loop-chip-btn"
+                            disabled={busy}
+                            onClick={() => onDismissSuggestion(sug.id)}
+                          >
+                            <span>{t('goalLoop.dismissSuggestion')}</span>
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {handledSuggestions.length > 0 && (
+                <div className="goal-loop-handled">
+                  <button
+                    type="button"
+                    className="goal-loop-handled-toggle"
+                    onClick={() => setShowHandled((prev) => !prev)}
+                  >
+                    <IconChevron size={12} open={showHandled} />
+                    <span>{t('goalLoop.handledCount', handledSuggestions.length)}</span>
+                  </button>
+                  {showHandled && (
+                    <ul className="goal-loop-sug-list handled">
+                      {handledSuggestions.map((sug) => (
+                        <li key={sug.id} className={`goal-loop-sug-item ${sug.status}`}>
+                          <div className="goal-loop-sug-main">
+                            <div className="goal-loop-sug-head">
+                              <span className="goal-loop-sug-source">
+                                {sug.status === 'adopted' ? t('goalLoop.statusAdopted') : t('goalLoop.statusDismissed')}
+                              </span>
+                              <span className="goal-loop-sug-title">{sug.title}</span>
+                            </div>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
           )}
-          <form
-            className="goal-loop-add"
-            onSubmit={(e) => {
-              e.preventDefault();
-              submitDraft();
-            }}
-          >
-            <input
-              type="text"
-              value={draft}
-              disabled={busy}
-              placeholder={t('goalLoop.addPlaceholder')}
-              aria-label={t('goalLoop.addPlaceholder')}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && e.nativeEvent.isComposing) e.preventDefault();
-              }}
-            />
-            <button type="submit" disabled={busy || !draft.trim()}>
-              <IconPlus size={14} />
-              <span>{t('goalLoop.add')}</span>
-            </button>
-          </form>
         </div>
       )}
     </div>
@@ -448,6 +674,163 @@ export function GoalLoopDialog({ initial, onSave, onCancel }: GoalLoopDialogProp
   );
 }
 
+export interface GoalLoopSourceDialogProps {
+  onSave: (draft: { kind: GoalSignalSourceKind; label: string; config: GoalSignalSourceConfig }) => void;
+  onCancel: () => void;
+}
+
+/** In-app modal to attach a read-only signal source (no native <select>). */
+export function GoalLoopSourceDialog({ onSave, onCancel }: GoalLoopSourceDialogProps) {
+  const [kind, setKind] = useState<GoalSignalSourceKind>('trace_rsi');
+  const [label, setLabel] = useState('');
+  const [hours, setHours] = useState('24');
+  const [repoPath, setRepoPath] = useState('');
+  const [sinceDays, setSinceDays] = useState('7');
+  const [maxItems, setMaxItems] = useState('10');
+  const [chatId, setChatId] = useState('');
+  const [query, setQuery] = useState('');
+  const [note, setNote] = useState('');
+
+  const missingRequired = !label.trim()
+    || (kind === 'git_repo' && !repoPath.trim())
+    || (kind === 'feishu_chat' && !chatId.trim());
+
+  const buildConfig = (): GoalSignalSourceConfig => {
+    if (kind === 'trace_rsi') return { hours: Math.max(1, Math.min(720, Math.round(Number(hours) || 24))) };
+    if (kind === 'git_repo') {
+      return {
+        path: repoPath.trim(),
+        sinceDays: Math.max(1, Math.min(365, Math.round(Number(sinceDays) || 7))),
+        maxItems: Math.max(1, Math.min(50, Math.round(Number(maxItems) || 10))),
+      };
+    }
+    if (kind === 'feishu_chat') {
+      return { chatId: chatId.trim(), ...(query.trim() ? { query: query.trim() } : {}) };
+    }
+    return note.trim() ? { note: note.trim() } : {};
+  };
+
+  return (
+    <Dialog
+      title={t('goalLoop.sourceDialogTitle')}
+      confirmLabel={t('goalLoop.add')}
+      confirmDisabled={missingRequired}
+      onCancel={onCancel}
+      onConfirm={() => {
+        if (missingRequired) return;
+        onSave({ kind, label: label.trim(), config: buildConfig() });
+      }}
+    >
+      <div className="goal-loop-form">
+        <div className="goal-loop-field-group">
+          <span className="goal-loop-field-label">{t('goalLoop.fieldSourceKind')}</span>
+          <div className="goal-loop-kind-grid" role="radiogroup" aria-label={t('goalLoop.fieldSourceKind')}>
+            {SOURCE_KINDS.map((k) => (
+              <button
+                key={k}
+                type="button"
+                role="radio"
+                aria-checked={kind === k}
+                className={`goal-loop-kind-btn${kind === k ? ' active' : ''}`}
+                onClick={() => setKind(k)}
+              >
+                {sourceKindLabel(k)}
+              </button>
+            ))}
+          </div>
+        </div>
+        <label>
+          <span>{t('goalLoop.fieldSourceLabel')}</span>
+          <input
+            type="text"
+            value={label}
+            autoFocus
+            placeholder={t('goalLoop.fieldSourceLabelHint')}
+            onChange={(e) => setLabel(e.target.value)}
+          />
+        </label>
+        {kind === 'trace_rsi' && (
+          <label>
+            <span>{t('goalLoop.fieldSourceHours')}</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={hours}
+              onChange={(e) => setHours(e.target.value)}
+            />
+          </label>
+        )}
+        {kind === 'git_repo' && (
+          <>
+            <label>
+              <span>{t('goalLoop.fieldSourcePath')}</span>
+              <input
+                type="text"
+                value={repoPath}
+                placeholder="/path/to/repo"
+                onChange={(e) => setRepoPath(e.target.value)}
+              />
+            </label>
+            <div className="goal-loop-form-row">
+              <label>
+                <span>{t('goalLoop.fieldSourceSinceDays')}</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={sinceDays}
+                  onChange={(e) => setSinceDays(e.target.value)}
+                />
+              </label>
+              <label>
+                <span>{t('goalLoop.fieldSourceMaxItems')}</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={maxItems}
+                  onChange={(e) => setMaxItems(e.target.value)}
+                />
+              </label>
+            </div>
+          </>
+        )}
+        {kind === 'feishu_chat' && (
+          <>
+            <label>
+              <span>{t('goalLoop.fieldSourceChatId')}</span>
+              <input
+                type="text"
+                value={chatId}
+                placeholder="oc_..."
+                onChange={(e) => setChatId(e.target.value)}
+              />
+            </label>
+            <label>
+              <span>{t('goalLoop.fieldSourceQuery')}</span>
+              <input
+                type="text"
+                value={query}
+                placeholder={t('goalLoop.fieldSourceQueryHint')}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </label>
+          </>
+        )}
+        {(kind === 'webhook' || kind === 'manual') && (
+          <label>
+            <span>{t('goalLoop.fieldSourceNote')}</span>
+            <input
+              type="text"
+              value={note}
+              placeholder={t('goalLoop.fieldSourceNoteHint')}
+              onChange={(e) => setNote(e.target.value)}
+            />
+          </label>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
 /** Stateful wrapper keeping Goal Loop mutations beside GoalCard rather than bloating App.tsx. */
 export function GoalLoopPanel({
   api,
@@ -467,20 +850,49 @@ export function GoalLoopPanel({
   onError: (err: unknown) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const run = (work: Promise<{ goalLoop: GoalLoopRecord | null }>) => {
     setBusy(true);
     void work.then((res) => onChange(res.goalLoop)).catch(onError).finally(() => setBusy(false));
   };
   return (
-    <GoalLoopCard
-      loop={loop}
-      busy={busy}
-      onAction={(action) => run(api.goalLoopAction(threadId, action))}
-      onAddItem={(title) => run(api.addGoalLoopItem(threadId, { title }))}
-      onUpdateItem={(itemId, patch) => run(api.updateGoalLoopItem(threadId, itemId, patch))}
-      onDeleteItem={(itemId) => run(api.deleteGoalLoopItem(threadId, itemId))}
-      onOpenWorker={onOpenWorker}
-      onEdit={onEdit}
-    />
+    <>
+      <GoalLoopCard
+        loop={loop}
+        busy={busy}
+        notice={notice}
+        onAction={(action) => run(api.goalLoopAction(threadId, action))}
+        onAddItem={(title) => run(api.addGoalLoopItem(threadId, { title }))}
+        onUpdateItem={(itemId, patch) => run(api.updateGoalLoopItem(threadId, itemId, patch))}
+        onDeleteItem={(itemId) => run(api.deleteGoalLoopItem(threadId, itemId))}
+        onOpenWorker={onOpenWorker}
+        onEdit={onEdit}
+        onCollect={() => {
+          setBusy(true);
+          setNotice(null);
+          void api.collectGoalLoopSignals(threadId)
+            .then((res) => {
+              onChange(res.goalLoop);
+              setNotice(t('goalLoop.collectResult', res.collected, res.skippedDuplicates));
+            })
+            .catch(onError)
+            .finally(() => setBusy(false));
+        }}
+        onAdoptSuggestion={(suggestionId) => run(api.adoptGoalLoopSuggestion(threadId, suggestionId))}
+        onDismissSuggestion={(suggestionId) => run(api.dismissGoalLoopSuggestion(threadId, suggestionId))}
+        onAddSource={() => setSourceDialogOpen(true)}
+        onRemoveSource={(sourceId) => run(api.deleteGoalLoopSource(threadId, sourceId))}
+      />
+      {sourceDialogOpen && (
+        <GoalLoopSourceDialog
+          onCancel={() => setSourceDialogOpen(false)}
+          onSave={(draft) => {
+            setSourceDialogOpen(false);
+            run(api.addGoalLoopSource(threadId, draft));
+          }}
+        />
+      )}
+    </>
   );
 }

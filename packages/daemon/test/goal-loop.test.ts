@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -22,8 +22,10 @@ import {
   detectDependencyCycle,
   goalLoopMirrorPath,
   pickNextItem,
+  pruneSuggestions,
   type GoalLoopItem,
   type GoalLoopRecord,
+  type GoalSuggestion,
 } from '../src/goal-loop.js';
 import { createHttpServer } from '../src/http.js';
 import { Store } from '../src/store.js';
@@ -190,6 +192,8 @@ test('pickNextItem and detectDependencyCycle honor dependencies and catch cycles
       makeItem('t3', 'pending', ['t1']),
       makeItem('t4', 'skipped'),
     ],
+    sources: [],
+    suggestions: [],
     createdAt: now,
     updatedAt: now,
   };
@@ -447,5 +451,281 @@ test('HTTP auth, parameter validation, CRUD, cycle blocking, and calli goal-loop
     assert.equal(cleared.goalLoop, null);
   } finally {
     await h.close();
+  }
+});
+
+test('legacy goal_loops rows without sources/suggestions default cleanly to empty arrays', async () => {
+  const h = await setupHarness();
+  try {
+    const thread = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: 'Legacy Loop' });
+    const now = new Date().toISOString();
+    const legacy = {
+      threadId: thread.id,
+      objective: 'Legacy TC68 record',
+      doneWhen: '',
+      status: 'planning',
+      autoAdvance: true,
+      maxRounds: 20,
+      maxItemAttempts: 2,
+      roundsUsed: 0,
+      activeItemId: null,
+      items: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    h.store.saveGoalLoop(thread.id, JSON.stringify(legacy), now, now);
+
+    const loaded = h.manager.goalLoop.get(thread.id);
+    assert.ok(loaded);
+    assert.deepEqual(loaded.sources, []);
+    assert.deepEqual(loaded.suggestions, []);
+  } finally {
+    await h.close();
+  }
+});
+
+test('signal sources validate config, collect trace_rsi & git_repo read-only, dedup strictly, and isolate errors', async () => {
+  const h = await setupHarness();
+  const repoDir = join(h.dir, 'sample-repo');
+  try {
+    // Create a real temporary git repo with feat, fix, and chore commits.
+    mkdirSync(repoDir, { recursive: true });
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 't@example.com' };
+    const git = (...args: string[]) => execFileSync('git', ['-C', repoDir, ...args], { env: gitEnv, stdio: 'pipe' });
+    git('init');
+    writeFileSync(join(repoDir, 'a.txt'), '1\n');
+    git('add', 'a.txt');
+    git('commit', '-m', 'chore: initial scaffold');
+    writeFileSync(join(repoDir, 'a.txt'), '2\n');
+    git('add', 'a.txt');
+    git('commit', '-m', 'feat(loop): add signal pool');
+    writeFileSync(join(repoDir, 'a.txt'), '3\n');
+    git('add', 'a.txt');
+    git('commit', '-m', 'fix: avoid duplicate fingerprints');
+
+    const thread = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: 'Signals Test' });
+    await h.req('PUT', `/api/threads/${thread.id}/goal-loop`, {
+      objective: 'Run dual flywheel',
+      autoAdvance: false,
+      items: [],
+    });
+
+    // Insert real SQLite events for trace_rsi: 3x turn.error cluster, 1x compact error, 1x stale approval, 2x interrupted.
+    const oldTs = new Date(Date.now() - 90 * 60_000).toISOString();
+    const recentTs = new Date(Date.now() - 10 * 60_000).toISOString();
+    const insertEvent = (seq: number, type: string, ts: string, data: Record<string, unknown>) => {
+      h.store.db.prepare('INSERT INTO events (thread_id, seq, turn_id, type, ts, data) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(thread.id, seq, `turn-${seq}`, type, ts, JSON.stringify(data));
+    };
+    insertEvent(10, 'turn.error', recentTs, { message: 'Gateway timeout 504 on request 12' });
+    insertEvent(11, 'turn.error', recentTs, { message: 'Gateway timeout 504 on request 99' });
+    insertEvent(12, 'turn.error', recentTs, { message: 'Gateway timeout 504 on request 108' });
+    insertEvent(13, 'turn.error', recentTs, { message: 'auto compact failed: context overflow' });
+    insertEvent(14, 'approval.request', oldTs, { approvalId: 'ap-stale-1', toolName: 'bash' });
+    insertEvent(15, 'turn.interrupted', recentTs, { reason: 'restart' });
+    insertEvent(16, 'turn.interrupted', recentTs, { reason: 'restart' });
+
+    // Validation errors on sources.
+    assert.equal((await h.req('POST', `/api/threads/${thread.id}/goal-loop/sources`, { kind: 'bogus', label: 'Bad' })).status, 400);
+    assert.equal((await h.req('POST', `/api/threads/${thread.id}/goal-loop/sources`, { kind: 'git_repo', label: 'Rel', config: { path: 'relative/path' } })).status, 400);
+    assert.equal((await h.req('POST', `/api/threads/${thread.id}/goal-loop/sources`, { kind: 'trace_rsi', label: 'BadH', config: { hours: 9999 } })).status, 400);
+    assert.equal((await h.req('POST', `/api/threads/${thread.id}/goal-loop/sources`, { kind: 'feishu_chat', label: 'BadC', config: { chatId: 'bad id!' } })).status, 400);
+
+    // Register trace_rsi, git_repo (valid), broken git_repo (missing dir), and feishu_chat anchor.
+    const sRsi = await h.req('POST', `/api/threads/${thread.id}/goal-loop/sources`, {
+      kind: 'trace_rsi',
+      label: 'SQLite Trace RSI',
+      config: { hours: 24 },
+    });
+    assert.equal(sRsi.status, 201);
+    const sGit = await h.req('POST', `/api/threads/${thread.id}/goal-loop/sources`, {
+      kind: 'git_repo',
+      label: 'Sample Repo',
+      config: { path: repoDir, sinceDays: 30, maxItems: 10 },
+    });
+    assert.equal(sGit.status, 201);
+    const sBad = await h.req('POST', `/api/threads/${thread.id}/goal-loop/sources`, {
+      kind: 'git_repo',
+      label: 'Missing Repo',
+      config: { path: join(h.dir, 'does-not-exist'), sinceDays: 7, maxItems: 5 },
+    });
+    assert.equal(sBad.status, 201);
+    const badId = (await sBad.json()).source.id as string;
+    const sChat = await h.req('POST', `/api/threads/${thread.id}/goal-loop/sources`, {
+      kind: 'feishu_chat',
+      label: 'Feedback Chat',
+      config: { chatId: 'oc_demo_123', query: 'bug' },
+    });
+    assert.equal(sChat.status, 201);
+
+    // Update source (toggle label/enabled check).
+    const patched = await h.req('PATCH', `/api/threads/${thread.id}/goal-loop/sources/${badId}`, { label: 'Missing Repo Renamed' });
+    assert.equal(patched.status, 200);
+    assert.equal((await patched.json()).source.label, 'Missing Repo Renamed');
+
+    // Collect across all enabled sources; broken repo logs lastError without blocking others.
+    const collect1 = await (await h.req('POST', `/api/threads/${thread.id}/goal-loop/collect`, {})).json();
+    assert.equal(collect1.errors.length, 1);
+    assert.equal(collect1.errors[0].sourceId, badId);
+    assert.ok(collect1.collected >= 6); // 2 error clusters + 1 stale approval + 1 interrupted + 2 git commits
+    assert.equal(collect1.goalLoop.items.length, 0); // Must never pollute items[]!
+
+    const titles = collect1.goalLoop.suggestions.map((s: GoalSuggestion) => s.title);
+    assert.ok(titles.some((t: string) => t.includes('Gateway timeout')));
+    assert.ok(titles.some((t: string) => t.includes('自动压缩异常')));
+    assert.ok(titles.some((t: string) => t.includes('长时未决审批')));
+    assert.ok(titles.some((t: string) => t.includes('feat(loop): add signal pool')));
+    assert.ok(titles.some((t: string) => t.includes('fix: avoid duplicate fingerprints')));
+    assert.equal(titles.some((t: string) => t.includes('chore:')), false);
+
+    const gitFix = collect1.goalLoop.suggestions.find((s: GoalSuggestion) => s.title.includes('fix: avoid duplicate'))!;
+    assert.equal(gitFix.priority, 'high');
+    assert.match(gitFix.evidence, /^commit [0-9a-f]{8}$/);
+
+    // Markdown mirror and <calli-goal-loop> promptBlock include sources & pending suggestions.
+    const mirrorText = readFileSync(goalLoopMirrorPath(h.dataDir, thread.id), 'utf8');
+    assert.match(mirrorText, /## Signal Sources/);
+    assert.match(mirrorText, /## Suggestions/);
+    const block = h.manager.goalLoop.promptBlock(thread.id, true)!;
+    assert.match(block, /待采纳建议：/);
+    assert.match(block, /calli goal-loop .*collect.*adopt.*dismiss/);
+
+    // Dismiss one suggestion & adopt another, then re-collect: neither duplicates nor resurrects.
+    const toDismiss = collect1.goalLoop.suggestions.find((s: GoalSuggestion) => s.title.includes('feat(loop):'))!;
+    const dismissRes = await h.req('POST', `/api/threads/${thread.id}/goal-loop/suggestions/${toDismiss.id}/dismiss`, {});
+    assert.equal(dismissRes.status, 200);
+    assert.equal((await dismissRes.json()).suggestion.status, 'dismissed');
+
+    const adoptRes = await h.req('POST', `/api/threads/${thread.id}/goal-loop/suggestions/${gitFix.id}/adopt`, {});
+    assert.equal(adoptRes.status, 200);
+    const adoptedBody = await adoptRes.json();
+    assert.equal(adoptedBody.suggestion.status, 'adopted');
+    assert.equal(adoptedBody.suggestion.adoptedItemId, adoptedBody.item.id);
+    assert.equal(adoptedBody.goalLoop.items.length, 1);
+    assert.match(adoptedBody.item.detail, /Sample Repo/);
+    assert.match(adoptedBody.item.detail, /commit [0-9a-f]{8}/);
+    // Double adopt returns 409; dismissing adopted returns 409.
+    assert.equal((await h.req('POST', `/api/threads/${thread.id}/goal-loop/suggestions/${gitFix.id}/adopt`, {})).status, 409);
+    assert.equal((await h.req('POST', `/api/threads/${thread.id}/goal-loop/suggestions/${gitFix.id}/dismiss`, {})).status, 409);
+
+    const collect2 = await (await h.req('POST', `/api/threads/${thread.id}/goal-loop/collect`, {})).json();
+    assert.equal(collect2.collected, 0);
+    assert.ok(collect2.skippedDuplicates >= 6);
+    assert.equal(collect2.goalLoop.suggestions.find((s: GoalSuggestion) => s.id === toDismiss.id).status, 'dismissed');
+    assert.equal(collect2.goalLoop.suggestions.find((s: GoalSuggestion) => s.id === gitFix.id).status, 'adopted');
+
+    // Step executes the adopted item to done.
+    const stepRes = await h.req('POST', `/api/threads/${thread.id}/goal-loop/action`, { action: 'step' });
+    assert.equal(stepRes.status, 200);
+    const doneLoop = await waitFor(() => {
+      const loop = h.manager.goalLoop.get(thread.id);
+      return loop && loop.status === 'done' ? loop : null;
+    });
+    assert.equal(doneLoop.items[0]!.status, 'done');
+
+    // Remove source & verify 404.
+    assert.equal((await h.req('DELETE', `/api/threads/${thread.id}/goal-loop/sources/${badId}`)).status, 200);
+    assert.equal((await h.req('DELETE', `/api/threads/${thread.id}/goal-loop/sources/nonexistent`)).status, 404);
+  } finally {
+    await h.close();
+  }
+});
+
+test('pruneSuggestions caps at 100 keeping new items over handled ones', () => {
+  const mk = (i: number, status: GoalSuggestion['status']): GoalSuggestion => ({
+    id: `sg${i}`,
+    title: `item ${i}`,
+    detail: '',
+    sourceId: 'manual',
+    sourceKind: 'manual',
+    sourceLabel: 'manual',
+    evidence: '',
+    priority: 'medium',
+    status,
+    fingerprint: `fp-${i}`,
+    createdAt: new Date(Date.now() - i * 1000).toISOString(),
+    updatedAt: new Date(Date.now() - i * 1000).toISOString(),
+  });
+  const list = [
+    ...Array.from({ length: 80 }, (_, i) => mk(i, 'dismissed')),
+    ...Array.from({ length: 35 }, (_, i) => mk(100 + i, 'new')),
+  ];
+  const pruned = pruneSuggestions(list, 100);
+  assert.equal(pruned.length, 100);
+  assert.equal(pruned.filter((s) => s.status === 'new').length, 35);
+  assert.equal(pruned.filter((s) => s.status === 'dismissed').length, 65);
+});
+
+test('sources and suggestions persist across restart and work via CLI subcommands', async () => {
+  const h1 = await setupHarness();
+  const dir = h1.dir;
+  const thread = await h1.manager.createThread({ agent: 'fake', cwd: dir, title: 'CLI Signals' });
+  await h1.runCli(['goal-loop', 'init', '--thread', thread.id, '--objective', 'Signal CLI goal', '--no-auto']);
+
+  const addedSource = await h1.runCli([
+    'goal-loop', 'source', 'add',
+    '--thread', thread.id,
+    '--kind', 'manual',
+    '--label', '调研笔记',
+    '--note', '手工收集',
+  ]);
+  const sourceId = addedSource.source.id as string;
+
+  const listed = await h1.runCli(['goal-loop', 'source', 'list', '--thread', thread.id]);
+  assert.equal(listed.sources.length, 1);
+  assert.equal(listed.sources[0].id, sourceId);
+
+  const pushed = await h1.runCli([
+    'goal-loop', 'suggest',
+    '--thread', thread.id,
+    '--title', '补齐外部信号源去重测试',
+    '--detail', '避免重复刷屏',
+    '--evidence', 'chat:msg-42',
+    '--source-id', sourceId,
+    '--priority', 'high',
+  ]);
+  assert.equal(pushed.duplicate, false);
+  const sugId = pushed.suggestion.id as string;
+
+  // Duplicate push is skipped.
+  const pushedDup = await h1.runCli([
+    'goal-loop', 'suggest',
+    '--thread', thread.id,
+    '--title', '补齐外部信号源去重测试',
+    '--evidence', 'chat:msg-42',
+    '--source-id', sourceId,
+  ]);
+  assert.equal(pushedDup.duplicate, true);
+
+  const collected = await h1.runCli(['goal-loop', 'collect', '--thread', thread.id]);
+  assert.equal(collected.collected, 0);
+  assert.equal(collected.errors.length, 0);
+
+  await h1.close(false);
+
+  const h2 = await setupHarness({}, dir);
+  try {
+    const restored = h2.manager.goalLoop.get(thread.id)!;
+    assert.equal(restored.sources.length, 1);
+    assert.equal(restored.suggestions.length, 1);
+    assert.equal(restored.suggestions[0]!.id, sugId);
+
+    const adopted = await h2.runCli(['goal-loop', 'adopt', sugId, '--thread', thread.id]);
+    assert.equal(adopted.suggestion.status, 'adopted');
+    assert.equal(adopted.goalLoop.items.length, 1);
+
+    const pushed2 = await h2.runCli([
+      'goal-loop', 'suggest',
+      '--thread', thread.id,
+      '--title', '低优先级候选',
+      '--priority', 'low',
+    ]);
+    const dismissed = await h2.runCli(['goal-loop', 'dismiss', pushed2.suggestion.id, '--thread', thread.id]);
+    assert.equal(dismissed.suggestion.status, 'dismissed');
+
+    const removed = await h2.runCli(['goal-loop', 'source', 'remove', sourceId, '--thread', thread.id]);
+    assert.equal(removed.goalLoop.sources.length, 0);
+  } finally {
+    await h2.close(true);
   }
 });

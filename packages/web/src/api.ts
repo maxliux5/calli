@@ -588,6 +588,55 @@ export interface GoalView {
 export type GoalLoopStatus = 'planning' | 'active' | 'paused' | 'blocked' | 'done';
 export type GoalLoopItemStatus = 'pending' | 'running' | 'done' | 'blocked' | 'skipped';
 export type GoalLoopAction = 'start' | 'step' | 'pause' | 'resume' | 'clear';
+export type GoalSignalSourceKind = 'trace_rsi' | 'git_repo' | 'feishu_chat' | 'webhook' | 'manual';
+export type GoalSuggestionPriority = 'high' | 'medium' | 'low';
+export type GoalSuggestionStatus = 'new' | 'adopted' | 'dismissed';
+
+export interface GoalSignalSourceConfig {
+  hours?: number;
+  path?: string;
+  sinceDays?: number;
+  maxItems?: number;
+  chatId?: string;
+  query?: string;
+  note?: string;
+}
+
+export interface GoalSignalSource {
+  id: string;
+  kind: GoalSignalSourceKind;
+  label: string;
+  enabled: boolean;
+  config: GoalSignalSourceConfig;
+  lastCollectedAt?: string;
+  lastCount?: number;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoalSuggestion {
+  id: string;
+  title: string;
+  detail: string;
+  sourceId: string;
+  sourceKind: GoalSignalSourceKind;
+  sourceLabel: string;
+  evidence: string;
+  priority: GoalSuggestionPriority;
+  status: GoalSuggestionStatus;
+  fingerprint: string;
+  adoptedItemId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoalLoopCollectResult {
+  collected: number;
+  skippedDuplicates: number;
+  errors: Array<{ sourceId: string; error: string }>;
+  goalLoop: GoalLoopRecord;
+}
 
 export interface GoalLoopItem {
   id: string;
@@ -615,6 +664,8 @@ export interface GoalLoopRecord {
   activeItemId: string | null;
   blockedReason?: string;
   items: GoalLoopItem[];
+  sources?: GoalSignalSource[];
+  suggestions?: GoalSuggestion[];
   createdAt: string;
   updatedAt: string;
 }
@@ -2623,6 +2674,27 @@ export class Api {
   }
   goalLoopAction(id: string, action: GoalLoopAction): Promise<{ goalLoop: GoalLoopRecord | null; spawned?: Record<string, unknown> | null }> {
     return this.request('POST', `/api/threads/${id}/goal-loop/action`, { action });
+  }
+  addGoalLoopSource(id: string, body: { kind: GoalSignalSourceKind; label: string; enabled?: boolean; config?: GoalSignalSourceConfig }): Promise<{ source: GoalSignalSource; goalLoop: GoalLoopRecord }> {
+    return this.request('POST', `/api/threads/${id}/goal-loop/sources`, body);
+  }
+  updateGoalLoopSource(id: string, sourceId: string, patch: Partial<Pick<GoalSignalSource, 'kind' | 'label' | 'enabled' | 'config'>>): Promise<{ source: GoalSignalSource; goalLoop: GoalLoopRecord }> {
+    return this.request('PATCH', `/api/threads/${id}/goal-loop/sources/${encodeURIComponent(sourceId)}`, patch);
+  }
+  deleteGoalLoopSource(id: string, sourceId: string): Promise<{ goalLoop: GoalLoopRecord }> {
+    return this.request('DELETE', `/api/threads/${id}/goal-loop/sources/${encodeURIComponent(sourceId)}`);
+  }
+  collectGoalLoopSignals(id: string, sourceId?: string): Promise<GoalLoopCollectResult> {
+    return this.request('POST', `/api/threads/${id}/goal-loop/collect`, sourceId ? { sourceId } : {});
+  }
+  addGoalLoopSuggestion(id: string, body: { title: string; detail?: string; evidence?: string; sourceId?: string; sourceKind?: GoalSignalSourceKind; sourceLabel?: string; priority?: GoalSuggestionPriority; fingerprint?: string }): Promise<{ duplicate: boolean; suggestion: GoalSuggestion; goalLoop: GoalLoopRecord }> {
+    return this.request('POST', `/api/threads/${id}/goal-loop/suggestions`, body);
+  }
+  adoptGoalLoopSuggestion(id: string, suggestionId: string): Promise<{ item: GoalLoopItem; suggestion: GoalSuggestion; goalLoop: GoalLoopRecord }> {
+    return this.request('POST', `/api/threads/${id}/goal-loop/suggestions/${encodeURIComponent(suggestionId)}/adopt`, {});
+  }
+  dismissGoalLoopSuggestion(id: string, suggestionId: string): Promise<{ suggestion: GoalSuggestion; goalLoop: GoalLoopRecord }> {
+    return this.request('POST', `/api/threads/${id}/goal-loop/suggestions/${encodeURIComponent(suggestionId)}/dismiss`, {});
   }
   setAutoHandover(id: string, enabled: boolean | null): Promise<AutoHandoverView> { return this.request('PATCH', `/api/threads/${id}/auto-handover`, { enabled }); }
   setResume(id: string, armed: boolean): Promise<AutoHandoverView> { return this.request('PATCH', `/api/threads/${id}/auto-handover`, { resume: armed }); }

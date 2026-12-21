@@ -12,7 +12,7 @@ if (!args.length || (args[0] !== 'browser' && ownArgs.includes('--help'))) {
   console.log(`calli agents | status | result ID | stop NAME
 calli north-star [--days 1|7] [--json]
 calli rsi-report [--hours 24] [--json]
-calli goal-loop show | init --objective TEXT [--done TEXT] [--todo TEXT ...] [--auto|--no-auto] [--max-rounds N] [--max-attempts N] | add --title TEXT [--detail TEXT] [--verify CMD] [--depends a,b] | done ITEM_ID [--evidence TEXT] | block ITEM_ID --reason TEXT | step | pause | resume | clear [--thread ID]
+calli goal-loop show | init --objective TEXT [--done TEXT] [--todo TEXT ...] [--auto|--no-auto] [--max-rounds N] [--max-attempts N] | add --title TEXT [--detail TEXT] [--verify CMD] [--depends a,b] | done ITEM_ID [--evidence TEXT] | block ITEM_ID --reason TEXT | source add|list|remove [...] | collect [--source ID] | suggest --title TEXT [--detail TEXT] [--evidence TEXT] [--source LABEL] [--source-id ID] [--priority high|medium|low] [--fingerprint KEY] | adopt SUGGESTION_ID | dismiss SUGGESTION_ID | step | pause | resume | clear [--thread ID]
 calli worktree prune [--repo DIR] [--older-than-days N] [--apply] [--json]
 calli worktree restore RECORD_ID [--json]
 calli spawn --agent ID --name NAME [--cwd DIR] [--model ID] [--effort LEVEL] --message-file FILE [--handoff-file FILE] --request-id KEY
@@ -268,10 +268,82 @@ try {
       }
       if (!body.lastError) throw new Error('Use calli goal-loop block ITEM_ID --reason TEXT.');
       out = await api(`${root}/items/${encodeURIComponent(itemId)}`, 'PATCH', body);
+    } else if (sub === 'source') {
+      const op = rest.shift() || 'list';
+      if (op === 'list') {
+        const data = await api(root);
+        out = { sources: data.goalLoop?.sources ?? [] };
+      } else if (op === 'add') {
+        const body = { config: {}, enabled: true };
+        while (rest.length) {
+          const flag = rest.shift();
+          if (flag === '--disabled') { body.enabled = false; continue; }
+          const value = rest.shift();
+          if (value === undefined) throw new Error(`Missing value: ${flag}`);
+          if (flag === '--kind') body.kind = value;
+          else if (flag === '--label') body.label = value;
+          else if (flag === '--hours') body.config.hours = Number(value);
+          else if (flag === '--path') body.config.path = value;
+          else if (flag === '--since-days') body.config.sinceDays = Number(value);
+          else if (flag === '--max-items') body.config.maxItems = Number(value);
+          else if (flag === '--chat-id') body.config.chatId = value;
+          else if (flag === '--query') body.config.query = value;
+          else if (flag === '--note') body.config.note = value;
+          else throw new Error(`Invalid argument: ${flag}`);
+        }
+        if (!body.kind || !body.label) {
+          throw new Error('Use calli goal-loop source add --kind <trace_rsi|git_repo|feishu_chat|webhook|manual> --label TEXT [...].');
+        }
+        out = await api(`${root}/sources`, 'POST', body);
+      } else if (op === 'remove') {
+        const sourceId = rest.shift();
+        if (!sourceId || sourceId.startsWith('--')) throw new Error('Use calli goal-loop source remove SOURCE_ID.');
+        out = await api(`${root}/sources/${encodeURIComponent(sourceId)}`, 'DELETE');
+      } else {
+        throw new Error('Use calli goal-loop source add|list|remove.');
+      }
+    } else if (sub === 'collect') {
+      const body = {};
+      while (rest.length) {
+        const flag = rest.shift();
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--source') body.sourceId = value;
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      out = await api(`${root}/collect`, 'POST', body);
+    } else if (sub === 'suggest') {
+      const body = {};
+      while (rest.length) {
+        const flag = rest.shift();
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--title') body.title = value;
+        else if (flag === '--detail') body.detail = value;
+        else if (flag === '--evidence') body.evidence = value;
+        else if (flag === '--source') body.sourceLabel = value;
+        else if (flag === '--source-id') body.sourceId = value;
+        else if (flag === '--source-kind') body.sourceKind = value;
+        else if (flag === '--priority') body.priority = value;
+        else if (flag === '--fingerprint') body.fingerprint = value;
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      if (!body.title) {
+        throw new Error('Use calli goal-loop suggest --title TEXT [--detail TEXT] [--evidence TEXT] [--source LABEL] [--priority high|medium|low].');
+      }
+      out = await api(`${root}/suggestions`, 'POST', body);
+    } else if (sub === 'adopt') {
+      const suggestionId = rest.shift();
+      if (!suggestionId || suggestionId.startsWith('--')) throw new Error('Use calli goal-loop adopt SUGGESTION_ID.');
+      out = await api(`${root}/suggestions/${encodeURIComponent(suggestionId)}/adopt`, 'POST', {});
+    } else if (sub === 'dismiss') {
+      const suggestionId = rest.shift();
+      if (!suggestionId || suggestionId.startsWith('--')) throw new Error('Use calli goal-loop dismiss SUGGESTION_ID.');
+      out = await api(`${root}/suggestions/${encodeURIComponent(suggestionId)}/dismiss`, 'POST', {});
     } else if (['start', 'step', 'pause', 'resume', 'clear'].includes(sub)) {
       out = await api(`${root}/action`, 'POST', { action: sub });
     } else {
-      throw new Error('Use calli goal-loop show|init|add|done|block|start|step|pause|resume|clear.');
+      throw new Error('Use calli goal-loop show|init|add|done|block|source|collect|suggest|adopt|dismiss|start|step|pause|resume|clear.');
     }
     console.log(JSON.stringify(out, null, 2));
     process.exit(0);

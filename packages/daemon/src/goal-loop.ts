@@ -1,6 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
@@ -12,12 +13,20 @@ function clip(text: string, max: number): string {
 
 export type GoalLoopStatus = 'planning' | 'active' | 'paused' | 'blocked' | 'done';
 export type GoalLoopItemStatus = 'pending' | 'running' | 'done' | 'blocked' | 'skipped';
+export type GoalSignalSourceKind = 'trace_rsi' | 'git_repo' | 'feishu_chat' | 'webhook' | 'manual';
+export type GoalSuggestionPriority = 'high' | 'medium' | 'low';
+export type GoalSuggestionStatus = 'new' | 'adopted' | 'dismissed';
 
 export const GOAL_LOOP_STATUSES: readonly GoalLoopStatus[] = ['planning', 'active', 'paused', 'blocked', 'done'];
 export const GOAL_LOOP_ITEM_STATUSES: readonly GoalLoopItemStatus[] = ['pending', 'running', 'done', 'blocked', 'skipped'];
+export const GOAL_SIGNAL_SOURCE_KINDS: readonly GoalSignalSourceKind[] = ['trace_rsi', 'git_repo', 'feishu_chat', 'webhook', 'manual'];
+export const GOAL_SUGGESTION_PRIORITIES: readonly GoalSuggestionPriority[] = ['high', 'medium', 'low'];
+export const GOAL_SUGGESTION_STATUSES: readonly GoalSuggestionStatus[] = ['new', 'adopted', 'dismissed'];
 
 export const DEFAULT_MAX_ROUNDS = 20;
 export const DEFAULT_MAX_ITEM_ATTEMPTS = 2;
+export const MAX_SOURCES = 20;
+export const MAX_SUGGESTIONS = 100;
 const MAX_OBJECTIVE_CHARS = 2_000;
 const MAX_DONE_WHEN_CHARS = 2_000;
 const MAX_ITEMS = 200;
@@ -26,12 +35,64 @@ const MAX_DETAIL_CHARS = 4_000;
 const MAX_VERIFY_CMD_CHARS = 1_000;
 const MAX_EVIDENCE_CHARS = 2_000;
 const MAX_ERROR_CHARS = 1_000;
+const MAX_LABEL_CHARS = 120;
+const MAX_PATH_CHARS = 512;
+const MAX_QUERY_CHARS = 200;
+const MAX_NOTE_CHARS = 500;
+const MAX_FINGERPRINT_CHARS = 160;
 const MAX_ROUNDS_LIMIT = 100;
 const MAX_ATTEMPTS_LIMIT = 10;
+const DEFAULT_TRACE_RSI_HOURS = 24;
+const DEFAULT_GIT_SINCE_DAYS = 7;
+const DEFAULT_GIT_MAX_ITEMS = 10;
+const UNRESOLVED_APPROVAL_MS = 30 * 60_000;
 const SAFE_THREAD_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_ITEM_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const SAFE_CHAT_ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+const GIT_VALUE_COMMIT_RE = /^(feat|fix)(?:\([^)]+\))?!?:\s*(.+)/i;
+const COMPACT_ERROR_RE = /compact|compress|压缩/i;
+const INDEXED_EVENT_TYPES_SQL = `('turn.started', 'turn.done', 'turn.error', 'turn.interrupted', 'approval.request', 'approval.resolved', 'input.request', 'input.resolved', 'supervision.action')`;
 const EXPLICIT_FAILURE_RE = /(?:^|\n)\s*(?:\[GOAL_LOOP_FAILED\]|GOAL_LOOP_STATUS:\s*FAILED|\[进度\]\s*(?:失败|阻塞|blocked|failed))/i;
 const CALLI_RESULT_RE = /<calli-result>\s*([\s\S]*?)\s*<\/calli-result>/i;
+
+export interface GoalSignalSourceConfig {
+  hours?: number;
+  path?: string;
+  sinceDays?: number;
+  maxItems?: number;
+  chatId?: string;
+  query?: string;
+  note?: string;
+}
+
+export interface GoalSignalSource {
+  id: string;
+  kind: GoalSignalSourceKind;
+  label: string;
+  enabled: boolean;
+  config: GoalSignalSourceConfig;
+  lastCollectedAt?: string;
+  lastCount?: number;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoalSuggestion {
+  id: string;
+  title: string;
+  detail: string;
+  sourceId: string;
+  sourceKind: GoalSignalSourceKind;
+  sourceLabel: string;
+  evidence: string;
+  priority: GoalSuggestionPriority;
+  status: GoalSuggestionStatus;
+  fingerprint: string;
+  adoptedItemId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface GoalLoopItem {
   id: string;
@@ -59,8 +120,17 @@ export interface GoalLoopRecord {
   activeItemId: string | null;
   blockedReason?: string;
   items: GoalLoopItem[];
+  sources: GoalSignalSource[];
+  suggestions: GoalSuggestion[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CollectSignalsResult {
+  collected: number;
+  skippedDuplicates: number;
+  errors: Array<{ sourceId: string; error: string }>;
+  goalLoop: GoalLoopRecord;
 }
 
 export type GoalLoopAction = 'start' | 'step' | 'pause' | 'resume' | 'clear';
@@ -161,8 +231,303 @@ export function renderGoalLoopMarkdown(loop: GoalLoopRecord): string {
       if (item.lastError) lines.push(`  - Last error: ${item.lastError.replace(/\n+/g, ' ')}`);
     }
   }
+  if (loop.sources.length) {
+    lines.push('', '## Signal Sources', '');
+    for (const src of loop.sources) {
+      const state = src.enabled ? 'enabled' : 'disabled';
+      const stats = [
+        src.lastCollectedAt ? `last: ${src.lastCollectedAt}` : '',
+        src.lastCount !== undefined ? `added: ${src.lastCount}` : '',
+        src.lastError ? `error: ${src.lastError.replace(/\n+/g, ' ')}` : '',
+      ].filter(Boolean).join(', ');
+      lines.push(`- **${src.id}** \`${src.kind}\` ${src.label} (${state}${stats ? ` · ${stats}` : ''})`);
+    }
+  }
+  if (loop.suggestions.length) {
+    lines.push('', '## Suggestions', '');
+    for (const sug of loop.suggestions) {
+      const adopted = sug.adoptedItemId ? ` -> \`${sug.adoptedItemId}\`` : '';
+      lines.push(`- [${sug.status}] **${sug.id}** [${sug.priority}] ${sug.title} — ${sug.sourceLabel}${adopted}`);
+      if (sug.detail) lines.push(`  - Detail: ${sug.detail.replace(/\n+/g, ' ')}`);
+      if (sug.evidence) lines.push(`  - Evidence: ${sug.evidence.replace(/\n+/g, ' ')}`);
+    }
+  }
   lines.push('');
   return lines.join('\n');
+}
+
+export function suggestionFingerprint(parts: {
+  sourceKind: string;
+  sourceId?: string;
+  title: string;
+  evidence?: string;
+}): string {
+  const basis = [
+    parts.sourceKind.trim().toLowerCase(),
+    (parts.sourceId ?? '').trim(),
+    parts.title.trim().toLowerCase().replace(/\s+/g, ' '),
+    (parts.evidence ?? '').trim().replace(/\s+/g, ' '),
+  ].join('|');
+  return createHash('sha256').update(basis).digest('hex').slice(0, 24);
+}
+
+/** Keeps at most `max` suggestions, prioritizing `new` items over handled ones and newer updates first. */
+export function pruneSuggestions(list: GoalSuggestion[], max = MAX_SUGGESTIONS): GoalSuggestion[] {
+  if (list.length <= max) return list;
+  const fresh = list.filter((s) => s.status === 'new').sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  if (fresh.length >= max) return fresh.slice(0, max);
+  const handled = list.filter((s) => s.status !== 'new').sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  return [...fresh, ...handled.slice(0, max - fresh.length)];
+}
+
+function normalizeLoopRecord(raw: GoalLoopRecord): GoalLoopRecord {
+  return {
+    ...raw,
+    items: Array.isArray(raw.items) ? raw.items : [],
+    sources: Array.isArray(raw.sources) ? raw.sources : [],
+    suggestions: Array.isArray(raw.suggestions) ? raw.suggestions : [],
+  };
+}
+
+function nextSourceId(existing: GoalSignalSource[]): string {
+  const taken = new Set(existing.map((s) => s.id));
+  for (let n = existing.length + 1; n <= existing.length + 1000; n++) {
+    const candidate = `s${n}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `s-${randomUUID().slice(0, 8)}`;
+}
+
+function nextSuggestionId(existing: GoalSuggestion[]): string {
+  const taken = new Set(existing.map((s) => s.id));
+  for (let n = existing.length + 1; n <= existing.length + 1000; n++) {
+    const candidate = `sg${n}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `sg-${randomUUID().slice(0, 8)}`;
+}
+
+function normalizeSourceConfig(kind: GoalSignalSourceKind, raw: unknown): GoalSignalSourceConfig {
+  if (raw !== undefined && raw !== null && (typeof raw !== 'object' || Array.isArray(raw))) {
+    throw new HttpError(400, 'source.config must be an object');
+  }
+  const obj = (raw ?? {}) as Record<string, unknown>;
+  if (kind === 'trace_rsi') {
+    const hours = asIntInRange(obj.hours, DEFAULT_TRACE_RSI_HOURS, 1, 720, 'config.hours');
+    return { hours };
+  }
+  if (kind === 'git_repo') {
+    const rawPath = asTrimmedString(obj.path, MAX_PATH_CHARS, 'config.path', true);
+    if (rawPath.includes('\0')) throw new HttpError(400, 'config.path must not contain null bytes');
+    if (!isAbsolute(rawPath)) throw new HttpError(400, 'config.path must be an absolute path');
+    const path = resolve(rawPath);
+    const sinceDays = asIntInRange(obj.sinceDays, DEFAULT_GIT_SINCE_DAYS, 1, 365, 'config.sinceDays');
+    const maxItems = asIntInRange(obj.maxItems, DEFAULT_GIT_MAX_ITEMS, 1, 50, 'config.maxItems');
+    return { path, sinceDays, maxItems };
+  }
+  if (kind === 'feishu_chat') {
+    const chatId = asTrimmedString(obj.chatId, 128, 'config.chatId', true);
+    if (!SAFE_CHAT_ID_RE.test(chatId)) throw new HttpError(400, 'config.chatId contains invalid characters');
+    const query = asTrimmedString(obj.query, MAX_QUERY_CHARS, 'config.query') || undefined;
+    return { chatId, ...(query ? { query } : {}) };
+  }
+  const note = asTrimmedString(obj.note, MAX_NOTE_CHARS, 'config.note') || undefined;
+  return note ? { note } : {};
+}
+
+function normalizeErrorClusterKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<id>')
+    .replace(/\b\d+\b/g, '<n>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
+interface CandidateSuggestion {
+  title: string;
+  detail: string;
+  evidence: string;
+  priority: GoalSuggestionPriority;
+  fingerprint: string;
+}
+
+/** Read-only SQLite aggregator over index-covered event types (zero writes, zero external deps). */
+function collectTraceRsiCandidates(store: Store, source: GoalSignalSource): CandidateSuggestion[] {
+  const hours = source.config.hours ?? DEFAULT_TRACE_RSI_HOURS;
+  const nowMs = Date.now();
+  const cutoffIso = new Date(nowMs - hours * 3_600_000).toISOString();
+  const candidates: CandidateSuggestion[] = [];
+
+  // 1. Cluster turn.error events (including auto-compact anomalies mentioned in error text).
+  const errorRows = store.db.prepare(`
+    SELECT thread_id AS threadId, seq, ts, data
+    FROM events
+    WHERE type IN ${INDEXED_EVENT_TYPES_SQL}
+      AND type = 'turn.error'
+      AND ts >= ?
+    ORDER BY ts DESC
+    LIMIT 500
+  `).all(cutoffIso) as Array<{ threadId: string; seq: number; ts: string; data: string }>;
+
+  const errorClusters = new Map<string, { sampleMsg: string; count: number; refs: string[]; compact: boolean }>();
+  for (const row of errorRows) {
+    let msg = '';
+    try {
+      const parsed = JSON.parse(row.data) as { message?: unknown; error?: unknown; code?: unknown };
+      msg = String(parsed.message ?? parsed.error ?? parsed.code ?? 'turn error').trim();
+    } catch {
+      msg = 'turn error';
+    }
+    const key = normalizeErrorClusterKey(msg) || 'turn error';
+    const compact = COMPACT_ERROR_RE.test(msg);
+    const ref = `${row.threadId}:${row.seq}`;
+    const existing = errorClusters.get(key);
+    if (existing) {
+      existing.count += 1;
+      if (existing.refs.length < 3) existing.refs.push(ref);
+    } else {
+      errorClusters.set(key, { sampleMsg: clip(msg, 140), count: 1, refs: [ref], compact });
+    }
+  }
+
+  for (const [key, cluster] of errorClusters) {
+    const priority: GoalSuggestionPriority = cluster.compact
+      ? (cluster.count >= 2 ? 'high' : 'medium')
+      : (cluster.count >= 3 ? 'high' : cluster.count >= 2 ? 'medium' : 'low');
+    const title = cluster.compact
+      ? `排查自动压缩异常（×${cluster.count}）：${clip(cluster.sampleMsg, 100)}`
+      : `排查高频 turn.error（×${cluster.count}）：${clip(cluster.sampleMsg, 100)}`;
+    candidates.push({
+      title: clip(title, MAX_TITLE_CHARS),
+      detail: `近 ${hours}h 内出现 ${cluster.count} 次同类异常事件，建议定位根因并补充回归校验。`,
+      evidence: `${cluster.refs.join(', ')}${cluster.count > cluster.refs.length ? ` 等 ${cluster.count} 条` : ''}`,
+      priority,
+      fingerprint: `trace_rsi:${source.id}:${cluster.compact ? 'compact' : 'turn_error'}:${key}`,
+    });
+  }
+
+  // 2. Long-unresolved approval requests (index-covered via idx_events_north_star_ts).
+  const approvalRequests = store.db.prepare(`
+    SELECT thread_id AS threadId, seq, ts,
+      json_extract(data, '$.approvalId') AS approvalId,
+      json_extract(data, '$.toolName') AS toolName,
+      json_extract(data, '$.title') AS title
+    FROM events
+    WHERE type IN ${INDEXED_EVENT_TYPES_SQL}
+      AND type = 'approval.request'
+      AND ts >= ?
+    ORDER BY ts DESC
+    LIMIT 500
+  `).all(cutoffIso) as Array<{ threadId: string; seq: number; ts: string; approvalId: string | null; toolName: string | null; title: string | null }>;
+
+  const resolvedRows = store.db.prepare(`
+    SELECT json_extract(data, '$.approvalId') AS approvalId
+    FROM events
+    WHERE type IN ${INDEXED_EVENT_TYPES_SQL}
+      AND type = 'approval.resolved'
+      AND ts >= ?
+  `).all(cutoffIso) as Array<{ approvalId: string | null }>;
+  const resolvedIds = new Set(resolvedRows.map((r) => r.approvalId).filter((id): id is string => Boolean(id)));
+
+  const staleApprovals = approvalRequests.filter((r) => {
+    if (r.approvalId && resolvedIds.has(r.approvalId)) return false;
+    const ageMs = nowMs - Date.parse(r.ts);
+    return Number.isFinite(ageMs) && ageMs >= UNRESOLVED_APPROVAL_MS;
+  });
+  if (staleApprovals.length > 0) {
+    const refs = staleApprovals.slice(0, 3).map((r) => `${r.threadId}:${r.seq}`);
+    const oldestMin = Math.round(Math.max(...staleApprovals.map((r) => nowMs - Date.parse(r.ts))) / 60_000);
+    candidates.push({
+      title: `处理长时未决审批（${staleApprovals.length} 条，最长 ${oldestMin}m）`,
+      detail: `近 ${hours}h 内存在超过 30 分钟未处理的 approval.request，可能阻塞督办或工作流推进。`,
+      evidence: `${refs.join(', ')}${staleApprovals.length > refs.length ? ` 等 ${staleApprovals.length} 条` : ''}`,
+      priority: staleApprovals.length >= 2 || oldestMin >= 120 ? 'high' : 'medium',
+      fingerprint: `trace_rsi:${source.id}:stale_approval:${refs[0] ?? 'none'}`,
+    });
+  }
+
+  // 3. Repeated turn.interrupted signals.
+  const interruptedRows = store.db.prepare(`
+    SELECT thread_id AS threadId, seq
+    FROM events
+    WHERE type IN ${INDEXED_EVENT_TYPES_SQL}
+      AND type = 'turn.interrupted'
+      AND ts >= ?
+    ORDER BY ts DESC
+    LIMIT 200
+  `).all(cutoffIso) as Array<{ threadId: string; seq: number }>;
+  if (interruptedRows.length >= 2) {
+    const refs = interruptedRows.slice(0, 3).map((r) => `${r.threadId}:${r.seq}`);
+    candidates.push({
+      title: `检查重复中断事件（×${interruptedRows.length}）`,
+      detail: `近 ${hours}h 内发生 ${interruptedRows.length} 次 turn.interrupted，建议核查超时或进程重启原因。`,
+      evidence: `${refs.join(', ')}${interruptedRows.length > refs.length ? ` 等 ${interruptedRows.length} 条` : ''}`,
+      priority: interruptedRows.length >= 4 ? 'medium' : 'low',
+      fingerprint: `trace_rsi:${source.id}:turn_interrupted:${refs[0] ?? 'none'}`,
+    });
+  }
+
+  const rank: Record<GoalSuggestionPriority, number> = { high: 0, medium: 1, low: 2 };
+  candidates.sort((a, b) => rank[a.priority] - rank[b.priority]);
+  return candidates.slice(0, 10);
+}
+
+/** Read-only git log collector (never mutates target repo, no shell interpolation). */
+function collectGitRepoCandidates(source: GoalSignalSource): CandidateSuggestion[] {
+  const repoPath = source.config.path;
+  if (!repoPath || !isAbsolute(repoPath) || repoPath.includes('\0')) {
+    throw new Error('git_repo source requires a valid absolute path');
+  }
+  if (!existsSync(repoPath) || !statSync(repoPath).isDirectory()) {
+    throw new Error(`repository directory not found: ${repoPath}`);
+  }
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
+  const inside = execFileSync('git', ['-C', repoPath, 'rev-parse', '--is-inside-work-tree'], {
+    encoding: 'utf8',
+    timeout: 5_000,
+    env: gitEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+  if (inside !== 'true') throw new Error(`path is not a git repository: ${repoPath}`);
+
+  const sinceDays = source.config.sinceDays ?? DEFAULT_GIT_SINCE_DAYS;
+  const maxItems = source.config.maxItems ?? DEFAULT_GIT_MAX_ITEMS;
+  const logLimit = Math.min(maxItems * 4, 100);
+  const rawLog = execFileSync(
+    'git',
+    ['-C', repoPath, 'log', '--since', `${sinceDays} days ago`, '--no-merges', '-n', String(logLimit), '--format=%H%x1f%s%x1f%b%x1e'],
+    {
+      encoding: 'utf8',
+      timeout: 5_000,
+      maxBuffer: 1024 * 1024,
+      env: gitEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+
+  const candidates: CandidateSuggestion[] = [];
+  for (const record of rawLog.split('\x1e')) {
+    const trimmed = record.trim();
+    if (!trimmed) continue;
+    const [hash = '', subject = '', body = ''] = trimmed.split('\x1f');
+    const cleanSubject = subject.trim();
+    if (!hash || !cleanSubject || /^Merge\s+/i.test(cleanSubject)) continue;
+    const match = cleanSubject.match(GIT_VALUE_COMMIT_RE);
+    if (!match) continue;
+    const kind = (match[1] ?? '').toLowerCase();
+    const shortHash = hash.trim().slice(0, 8);
+    candidates.push({
+      title: clip(cleanSubject, MAX_TITLE_CHARS),
+      detail: clip(body.trim() || `来自 git 仓库 ${source.label} 近 ${sinceDays} 天的提交。`, MAX_DETAIL_CHARS),
+      evidence: `commit ${shortHash}`,
+      priority: kind === 'fix' ? 'high' : 'medium',
+      fingerprint: `git_repo:${source.id}:${hash.trim()}`,
+    });
+    if (candidates.length >= maxItems) break;
+  }
+  return candidates;
 }
 
 /** Detects any dependency cycle among items via 3-color DFS. Returns the cycle IDs when found. */
@@ -420,7 +785,7 @@ export class GoalLoopEngine {
     const raw = this.store.getGoalLoop(threadId);
     if (!raw) return null;
     try {
-      return JSON.parse(raw) as GoalLoopRecord;
+      return normalizeLoopRecord(JSON.parse(raw) as GoalLoopRecord);
     } catch {
       return null;
     }
@@ -494,6 +859,8 @@ export class GoalLoopEngine {
         ? { blockedReason: clip(input.blockedReason.trim(), MAX_ERROR_CHARS) }
         : (status === 'blocked' && existing?.blockedReason ? { blockedReason: existing.blockedReason } : {})),
       items,
+      sources: existing?.sources ?? [],
+      suggestions: existing?.suggestions ?? [],
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -604,6 +971,262 @@ export class GoalLoopEngine {
     loop.updatedAt = new Date().toISOString();
     this.injectedDigests.delete(threadId);
     return this.persist(loop);
+  }
+
+  addSource(threadId: string, input: Record<string, unknown>): { source: GoalSignalSource; goalLoop: GoalLoopRecord } {
+    const loop = this.requireLoop(threadId);
+    if (loop.sources.length >= MAX_SOURCES) {
+      throw new HttpError(400, `sources cannot exceed ${MAX_SOURCES}`);
+    }
+    const kindRaw = asTrimmedString(input.kind, 40, 'kind', true);
+    if (!GOAL_SIGNAL_SOURCE_KINDS.includes(kindRaw as GoalSignalSourceKind)) {
+      throw new HttpError(400, `invalid source kind: ${kindRaw}`);
+    }
+    const kind = kindRaw as GoalSignalSourceKind;
+    const label = asTrimmedString(input.label, MAX_LABEL_CHARS, 'label', true);
+    const enabled = input.enabled === undefined ? true : Boolean(input.enabled);
+    const config = normalizeSourceConfig(kind, input.config);
+    const now = new Date().toISOString();
+    const id = input.id !== undefined ? asTrimmedString(input.id, 64, 'id', true) : nextSourceId(loop.sources);
+    if (!SAFE_ITEM_ID_RE.test(id)) throw new HttpError(400, `invalid source id: ${id}`);
+    if (loop.sources.some((s) => s.id === id)) throw new HttpError(400, `duplicate source id: ${id}`);
+    const source: GoalSignalSource = { id, kind, label, enabled, config, createdAt: now, updatedAt: now };
+    loop.sources.push(source);
+    loop.updatedAt = now;
+    const saved = this.persist(loop);
+    return { source, goalLoop: saved };
+  }
+
+  updateSource(threadId: string, sourceId: string, patch: Record<string, unknown>): { source: GoalSignalSource; goalLoop: GoalLoopRecord } {
+    const loop = this.requireLoop(threadId);
+    const idx = loop.sources.findIndex((s) => s.id === sourceId);
+    if (idx === -1) throw new HttpError(404, `signal source not found: ${sourceId}`);
+    const prev = loop.sources[idx]!;
+    const now = new Date().toISOString();
+    const nextKind = patch.kind !== undefined
+      ? (() => {
+        const k = asTrimmedString(patch.kind, 40, 'kind', true);
+        if (!GOAL_SIGNAL_SOURCE_KINDS.includes(k as GoalSignalSourceKind)) {
+          throw new HttpError(400, `invalid source kind: ${k}`);
+        }
+        return k as GoalSignalSourceKind;
+      })()
+      : prev.kind;
+    const label = patch.label !== undefined ? asTrimmedString(patch.label, MAX_LABEL_CHARS, 'label', true) : prev.label;
+    const enabled = patch.enabled !== undefined ? Boolean(patch.enabled) : prev.enabled;
+    const config = patch.config !== undefined || nextKind !== prev.kind
+      ? normalizeSourceConfig(nextKind, patch.config ?? prev.config)
+      : prev.config;
+    const source: GoalSignalSource = { ...prev, kind: nextKind, label, enabled, config, updatedAt: now };
+    loop.sources[idx] = source;
+    loop.updatedAt = now;
+    const saved = this.persist(loop);
+    return { source, goalLoop: saved };
+  }
+
+  removeSource(threadId: string, sourceId: string): GoalLoopRecord {
+    const loop = this.requireLoop(threadId);
+    const before = loop.sources.length;
+    loop.sources = loop.sources.filter((s) => s.id !== sourceId);
+    if (loop.sources.length === before) throw new HttpError(404, `signal source not found: ${sourceId}`);
+    loop.updatedAt = new Date().toISOString();
+    return this.persist(loop);
+  }
+
+  addSuggestion(
+    threadId: string,
+    input: Record<string, unknown>,
+  ): { duplicate: boolean; suggestion: GoalSuggestion; goalLoop: GoalLoopRecord } {
+    const loop = this.requireLoop(threadId);
+    const title = asTrimmedString(input.title, MAX_TITLE_CHARS, 'title', true);
+    const detail = asTrimmedString(input.detail, MAX_DETAIL_CHARS, 'detail');
+    const evidence = asTrimmedString(input.evidence, MAX_EVIDENCE_CHARS, 'evidence');
+    const sourceId = asTrimmedString(input.sourceId, 64, 'sourceId') || 'manual';
+    const matchedSource = loop.sources.find((s) => s.id === sourceId);
+    const rawKind = input.sourceKind !== undefined
+      ? asTrimmedString(input.sourceKind, 40, 'sourceKind', true)
+      : (matchedSource?.kind ?? 'manual');
+    if (!GOAL_SIGNAL_SOURCE_KINDS.includes(rawKind as GoalSignalSourceKind)) {
+      throw new HttpError(400, `invalid sourceKind: ${rawKind}`);
+    }
+    const sourceKind = rawKind as GoalSignalSourceKind;
+    const sourceLabel = asTrimmedString(input.sourceLabel, MAX_LABEL_CHARS, 'sourceLabel')
+      || matchedSource?.label
+      || '手动添加';
+    const rawPriority = input.priority === undefined ? 'medium' : String(input.priority);
+    if (!GOAL_SUGGESTION_PRIORITIES.includes(rawPriority as GoalSuggestionPriority)) {
+      throw new HttpError(400, `invalid priority: ${rawPriority}`);
+    }
+    const priority = rawPriority as GoalSuggestionPriority;
+    const fingerprint = input.fingerprint !== undefined
+      ? asTrimmedString(input.fingerprint, MAX_FINGERPRINT_CHARS, 'fingerprint', true)
+      : suggestionFingerprint({ sourceKind, sourceId, title, evidence });
+
+    const existing = loop.suggestions.find((s) => s.fingerprint === fingerprint);
+    if (existing) {
+      return { duplicate: true, suggestion: existing, goalLoop: loop };
+    }
+
+    const now = new Date().toISOString();
+    const suggestion: GoalSuggestion = {
+      id: nextSuggestionId(loop.suggestions),
+      title,
+      detail,
+      sourceId,
+      sourceKind,
+      sourceLabel,
+      evidence,
+      priority,
+      status: 'new',
+      fingerprint,
+      createdAt: now,
+      updatedAt: now,
+    };
+    loop.suggestions = pruneSuggestions([suggestion, ...loop.suggestions], MAX_SUGGESTIONS);
+    loop.updatedAt = now;
+    this.injectedDigests.delete(threadId);
+    const saved = this.persist(loop);
+    return { duplicate: false, suggestion, goalLoop: saved };
+  }
+
+  /** Collects signals read-only across enabled sources (or one sourceId) into the suggestions pool. */
+  collectSignals(threadId: string, opts: { sourceId?: string } = {}): CollectSignalsResult {
+    const loop = this.requireLoop(threadId);
+    const targetSources = opts.sourceId
+      ? loop.sources.filter((s) => s.id === opts.sourceId)
+      : loop.sources.filter((s) => s.enabled);
+    if (opts.sourceId && targetSources.length === 0) {
+      throw new HttpError(404, `signal source not found: ${opts.sourceId}`);
+    }
+
+    const existingFingerprints = new Set(loop.suggestions.map((s) => s.fingerprint));
+    const added: GoalSuggestion[] = [];
+    let skippedDuplicates = 0;
+    const errors: Array<{ sourceId: string; error: string }> = [];
+    const now = new Date().toISOString();
+
+    for (const source of targetSources) {
+      try {
+        let candidates: CandidateSuggestion[] = [];
+        if (source.kind === 'trace_rsi') {
+          candidates = collectTraceRsiCandidates(this.store, source);
+        } else if (source.kind === 'git_repo') {
+          candidates = collectGitRepoCandidates(source);
+        } else if (source.kind === 'feishu_chat') {
+          if (!source.config.chatId) {
+            throw new Error('feishu_chat source is missing chatId');
+          }
+          // Anchor-only: external push/CLI fills suggestions without unsolicited network calls.
+          candidates = [];
+        } else {
+          candidates = [];
+        }
+
+        let sourceAdded = 0;
+        for (const cand of candidates) {
+          if (existingFingerprints.has(cand.fingerprint)) {
+            skippedDuplicates += 1;
+            continue;
+          }
+          existingFingerprints.add(cand.fingerprint);
+          const suggestion: GoalSuggestion = {
+            id: nextSuggestionId([...loop.suggestions, ...added]),
+            title: cand.title,
+            detail: cand.detail,
+            sourceId: source.id,
+            sourceKind: source.kind,
+            sourceLabel: source.label,
+            evidence: cand.evidence,
+            priority: cand.priority,
+            status: 'new',
+            fingerprint: cand.fingerprint,
+            createdAt: now,
+            updatedAt: now,
+          };
+          added.push(suggestion);
+          sourceAdded += 1;
+        }
+        source.lastCollectedAt = now;
+        source.lastCount = sourceAdded;
+        delete source.lastError;
+        source.updatedAt = now;
+      } catch (err) {
+        const message = clip(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS);
+        source.lastCollectedAt = now;
+        source.lastCount = 0;
+        source.lastError = message;
+        source.updatedAt = now;
+        errors.push({ sourceId: source.id, error: message });
+      }
+    }
+
+    if (added.length) {
+      loop.suggestions = pruneSuggestions([...added, ...loop.suggestions], MAX_SUGGESTIONS);
+      this.injectedDigests.delete(threadId);
+    }
+    loop.updatedAt = now;
+    const saved = this.persist(loop);
+    return { collected: added.length, skippedDuplicates, errors, goalLoop: saved };
+  }
+
+  adoptSuggestion(
+    threadId: string,
+    suggestionId: string,
+  ): { item: GoalLoopItem; suggestion: GoalSuggestion; goalLoop: GoalLoopRecord } {
+    const loop = this.requireLoop(threadId);
+    const suggestion = loop.suggestions.find((s) => s.id === suggestionId);
+    if (!suggestion) throw new HttpError(404, `suggestion not found: ${suggestionId}`);
+    if (suggestion.status !== 'new') {
+      throw new HttpError(409, `suggestion is already ${suggestion.status}`);
+    }
+    if (loop.items.length >= MAX_ITEMS) throw new HttpError(400, `items cannot exceed ${MAX_ITEMS}`);
+
+    const now = new Date().toISOString();
+    const detailParts = [
+      suggestion.detail.trim(),
+      `来源：${suggestion.sourceLabel}`,
+      suggestion.evidence.trim() ? `证据：${suggestion.evidence.trim()}` : '',
+    ].filter(Boolean);
+    const item: GoalLoopItem = {
+      id: nextItemId(loop.items),
+      title: suggestion.title,
+      detail: clip(detailParts.join('\n'), MAX_DETAIL_CHARS),
+      status: 'pending',
+      dependsOn: [],
+      attempts: 0,
+      updatedAt: now,
+    };
+    loop.items.push(item);
+    suggestion.status = 'adopted';
+    suggestion.adoptedItemId = item.id;
+    suggestion.updatedAt = now;
+    if (loop.status === 'done') loop.status = 'planning';
+    loop.updatedAt = now;
+    this.injectedDigests.delete(threadId);
+    const saved = this.persist(loop);
+    return { item, suggestion, goalLoop: saved };
+  }
+
+  dismissSuggestion(
+    threadId: string,
+    suggestionId: string,
+  ): { suggestion: GoalSuggestion; goalLoop: GoalLoopRecord } {
+    const loop = this.requireLoop(threadId);
+    const suggestion = loop.suggestions.find((s) => s.id === suggestionId);
+    if (!suggestion) throw new HttpError(404, `suggestion not found: ${suggestionId}`);
+    if (suggestion.status === 'adopted') {
+      throw new HttpError(409, 'cannot dismiss an adopted suggestion');
+    }
+    if (suggestion.status === 'dismissed') {
+      return { suggestion, goalLoop: loop };
+    }
+    const now = new Date().toISOString();
+    suggestion.status = 'dismissed';
+    suggestion.updatedAt = now;
+    loop.updatedAt = now;
+    this.injectedDigests.delete(threadId);
+    const saved = this.persist(loop);
+    return { suggestion, goalLoop: saved };
   }
 
   clear(threadId: string): void {
@@ -947,13 +1570,16 @@ export class GoalLoopEngine {
     const doneCount = loop.items.filter((i) => isSettled(i.status)).length;
     const active = loop.activeItemId ? loop.items.find((i) => i.id === loop.activeItemId) : null;
     const next = active ?? pickNextItem(loop);
+    const newSuggestions = loop.suggestions.filter((s) => s.status === 'new');
+    const topTitles = newSuggestions.slice(0, 3).map((s) => clip(s.title, 48));
     const lines = [
       '<calli-goal-loop>',
       `长期目标：${clip(loop.objective, 200)}`,
       `状态：${loop.status}｜进度：${doneCount}/${loop.items.length}｜轮次：${loop.roundsUsed}/${loop.maxRounds}`,
       ...(loop.blockedReason ? [`阻塞原因：${clip(loop.blockedReason, 200)}`] : []),
       ...(next ? [`${active ? '当前执行' : '下一条'}：${next.id} ${clip(next.title, 120)}`] : []),
-      '外置状态可用 `calli goal-loop show|step|done|block|pause|resume` 查看与推进。',
+      ...(newSuggestions.length ? [`待采纳建议：${newSuggestions.length} 条（Top：${topTitles.join('；')}）`] : []),
+      '外置状态可用 `calli goal-loop show|step|done|block|pause|resume|source|collect|suggest|adopt|dismiss` 查看与推进。',
       '</calli-goal-loop>',
     ];
     const block = lines.join('\n');
