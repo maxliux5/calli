@@ -49,6 +49,8 @@ export type EventType =
   | 'usage.sample'
   /** The thread's native goal changed or was cleared; the card reads it. */
   | 'goal.updated'
+  /** The thread's externalized goal loop changed or was cleared. Broadcast only, never stored. */
+  | 'goal_loop.updated'
   | 'approval.request'
   | 'approval.resolved'
   /** Topic main-chat supervision action (auto-answer, push/interrupt instruction, watch toggle, silent finish). */

@@ -12,6 +12,7 @@ if (!args.length || (args[0] !== 'browser' && ownArgs.includes('--help'))) {
   console.log(`calli agents | status | result ID | stop NAME
 calli north-star [--days 1|7] [--json]
 calli rsi-report [--hours 24] [--json]
+calli goal-loop show | init --objective TEXT [--done TEXT] [--todo TEXT ...] [--auto|--no-auto] [--max-rounds N] [--max-attempts N] | add --title TEXT [--detail TEXT] [--verify CMD] [--depends a,b] | done ITEM_ID [--evidence TEXT] | block ITEM_ID --reason TEXT | step | pause | resume | clear [--thread ID]
 calli worktree prune [--repo DIR] [--older-than-days N] [--apply] [--json]
 calli worktree restore RECORD_ID [--json]
 calli spawn --agent ID --name NAME [--cwd DIR] [--model ID] [--effort LEVEL] --message-file FILE [--handoff-file FILE] --request-id KEY
@@ -175,6 +176,104 @@ try {
     const result = await api('/api/worktrees/restore', { method: 'POST', body: JSON.stringify({ recordId }) });
     if (json) console.log(JSON.stringify(result, null, 2));
     else console.log(`Restored ${result.record.headSha.slice(0, 12)} at ${result.path}${result.alreadyRestored ? ' (already present)' : ''}`);
+    process.exit(0);
+  }
+  if (args[0] === 'goal-loop') {
+    const sub = args[1] || 'show';
+    const rest = args.slice(2);
+    const host = !process.env.CALLI_HOST || ['0.0.0.0', '::'].includes(process.env.CALLI_HOST) ? '127.0.0.1' : process.env.CALLI_HOST;
+    const base = process.env.CALLI_URL || `http://${host.includes(':') ? `[${host}]` : host}:${process.env.CALLI_PORT || 8787}`;
+    const token = process.env.CALLI_TOKEN;
+    if (!token) throw new Error('Set CALLI_TOKEN for goal-loop commands.');
+    let threadId = process.env.CALLI_THREAD_ID || '';
+    const takeThread = (arr) => {
+      const idx = arr.indexOf('--thread');
+      if (idx !== -1) {
+        const val = arr[idx + 1];
+        if (!val) throw new Error('Missing value: --thread');
+        threadId = val;
+        arr.splice(idx, 2);
+      }
+    };
+    takeThread(rest);
+    if (!threadId) throw new Error('Set CALLI_THREAD_ID or pass --thread THREAD_ID.');
+    const api = async (path, method = 'GET', body) => {
+      const response = await fetch(new URL(path, base), {
+        method,
+        signal: AbortSignal.timeout(60000),
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const value = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+      return value;
+    };
+    const root = `/api/threads/${encodeURIComponent(threadId)}/goal-loop`;
+    let out;
+    if (sub === 'show') {
+      out = await api(root);
+    } else if (sub === 'init') {
+      const body = { objective: '', doneWhen: '', items: [], autoAdvance: true };
+      while (rest.length) {
+        const flag = rest.shift();
+        if (flag === '--auto') { body.autoAdvance = true; continue; }
+        if (flag === '--no-auto') { body.autoAdvance = false; continue; }
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--objective') body.objective = value;
+        else if (flag === '--done') body.doneWhen = value;
+        else if (flag === '--todo') body.items.push({ title: value });
+        else if (flag === '--max-rounds') body.maxRounds = Number(value);
+        else if (flag === '--max-attempts') body.maxItemAttempts = Number(value);
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      if (!body.objective) throw new Error('Use calli goal-loop init --objective TEXT [--done TEXT] [--todo TEXT ...].');
+      out = await api(root, 'PUT', body);
+    } else if (sub === 'add') {
+      const body = {};
+      while (rest.length) {
+        const flag = rest.shift();
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--title') body.title = value;
+        else if (flag === '--detail') body.detail = value;
+        else if (flag === '--verify') body.verifyCmd = value;
+        else if (flag === '--depends') body.dependsOn = value.split(',').map((s) => s.trim()).filter(Boolean);
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      if (!body.title) throw new Error('Use calli goal-loop add --title TEXT [--detail TEXT] [--verify CMD] [--depends a,b].');
+      out = await api(`${root}/items`, 'POST', body);
+    } else if (sub === 'done') {
+      const itemId = rest.shift();
+      if (!itemId || itemId.startsWith('--')) throw new Error('Use calli goal-loop done ITEM_ID [--evidence TEXT].');
+      const body = { status: 'done' };
+      while (rest.length) {
+        const flag = rest.shift();
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--evidence') body.evidence = value;
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      out = await api(`${root}/items/${encodeURIComponent(itemId)}`, 'PATCH', body);
+    } else if (sub === 'block') {
+      const itemId = rest.shift();
+      if (!itemId || itemId.startsWith('--')) throw new Error('Use calli goal-loop block ITEM_ID --reason TEXT.');
+      const body = { status: 'blocked' };
+      while (rest.length) {
+        const flag = rest.shift();
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--reason') body.lastError = value;
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      if (!body.lastError) throw new Error('Use calli goal-loop block ITEM_ID --reason TEXT.');
+      out = await api(`${root}/items/${encodeURIComponent(itemId)}`, 'PATCH', body);
+    } else if (['start', 'step', 'pause', 'resume', 'clear'].includes(sub)) {
+      out = await api(`${root}/action`, 'POST', { action: sub });
+    } else {
+      throw new Error('Use calli goal-loop show|init|add|done|block|start|step|pause|resume|clear.');
+    }
+    console.log(JSON.stringify(out, null, 2));
     process.exit(0);
   }
   if (args[0] === 'north-star') {

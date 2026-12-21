@@ -1,0 +1,428 @@
+/* Externalized Goal Loop drawer reusing .goal-card tokens (no raw colors/radii/z-index). */
+.goal-loop-card {
+  margin: 0 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.goal-loop-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 8px 6px 14px;
+  min-width: 0;
+}
+
+.goal-loop-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--faint);
+}
+
+.goal-loop-dot.active {
+  background: var(--positive);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--positive) 22%, transparent);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+.goal-loop-dot.done {
+  background: var(--positive);
+}
+
+.goal-loop-dot.paused {
+  background: var(--warn);
+}
+
+.goal-loop-dot.blocked {
+  background: var(--danger);
+}
+
+.goal-loop-heading {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.goal-loop-objective {
+  min-width: 0;
+  flex: 1;
+  font-size: 13.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.goal-loop-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.goal-loop-pill.blocked {
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.goal-loop-pill.done {
+  border-color: color-mix(in srgb, var(--positive) 35%, transparent);
+  background: var(--positive-bg);
+  color: var(--positive);
+}
+
+.goal-loop-body {
+  border-top: 1px solid var(--border);
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.goal-loop-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.goal-loop-meta-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.goal-loop-meta-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.goal-loop-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.goal-loop-chip-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--border-strong);
+}
+
+.goal-loop-chip-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.goal-loop-chip-btn.danger {
+  color: var(--danger);
+}
+
+.goal-loop-done-when {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.goal-loop-blocked {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.goal-loop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.goal-loop-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.goal-loop-item.running {
+  border-color: color-mix(in srgb, var(--positive) 38%, transparent);
+}
+
+.goal-loop-item.blocked {
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: color-mix(in srgb, var(--danger-bg) 55%, var(--surface-2));
+}
+
+.goal-loop-check {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--on-color);
+  cursor: pointer;
+}
+
+.goal-loop-check.done {
+  background: var(--positive);
+  border-color: var(--positive);
+}
+
+.goal-loop-check.running {
+  border-color: var(--positive);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--positive) 22%, transparent);
+}
+
+.goal-loop-check.running::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--positive);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.goal-loop-check.blocked {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.goal-loop-check.blocked::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--danger);
+}
+
+.goal-loop-check.skipped {
+  background: var(--active);
+  border-color: var(--border-strong);
+}
+
+.goal-loop-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.goal-loop-item-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.goal-loop-item-title {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.goal-loop-item.done .goal-loop-item-title,
+.goal-loop-item.skipped .goal-loop-item-title {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.goal-loop-tag {
+  font-size: 11px;
+  color: var(--faint);
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.goal-loop-evidence {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.goal-loop-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.goal-loop-item-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.goal-loop-item-actions .icon-btn {
+  width: 26px;
+  height: 26px;
+}
+
+.goal-loop-empty {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--faint);
+  padding: 4px 2px;
+}
+
+.goal-loop-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.goal-loop-add input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13px;
+}
+
+.goal-loop-add input:focus {
+  outline: none;
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+
+.goal-loop-add button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.goal-loop-add button:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--border-strong);
+}
+
+.goal-loop-add button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.goal-loop-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.goal-loop-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.goal-loop-form input[type='text'],
+.goal-loop-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13.5px;
+  resize: vertical;
+}
+
+.goal-loop-form input[type='text']:focus,
+.goal-loop-form textarea:focus {
+  outline: none;
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+
+.goal-loop-form .goal-loop-check-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  font-size: 13px;
+}

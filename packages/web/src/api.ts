@@ -585,6 +585,40 @@ export interface GoalView {
   activeMs: number;
 }
 
+export type GoalLoopStatus = 'planning' | 'active' | 'paused' | 'blocked' | 'done';
+export type GoalLoopItemStatus = 'pending' | 'running' | 'done' | 'blocked' | 'skipped';
+export type GoalLoopAction = 'start' | 'step' | 'pause' | 'resume' | 'clear';
+
+export interface GoalLoopItem {
+  id: string;
+  title: string;
+  detail: string;
+  status: GoalLoopItemStatus;
+  dependsOn: string[];
+  verifyCmd?: string;
+  attempts: number;
+  workerThreadId?: string;
+  evidence?: string;
+  lastError?: string;
+  updatedAt: string;
+}
+
+export interface GoalLoopRecord {
+  threadId: string;
+  objective: string;
+  doneWhen: string;
+  status: GoalLoopStatus;
+  autoAdvance: boolean;
+  maxRounds: number;
+  maxItemAttempts: number;
+  roundsUsed: number;
+  activeItemId: string | null;
+  blockedReason?: string;
+  items: GoalLoopItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** What forking a thread can offer. The worktree is there for a thread in a git repository, with an agent that can move a copy. */
 export interface ForkOptions {
   worktree: { available: boolean; reason?: string; branch?: string | null; changes?: number };
@@ -2574,6 +2608,22 @@ export class Api {
   autoHandover(id: string): Promise<AutoHandoverView & { targets: HandoverTarget[] }> { return this.request('GET', `/api/threads/${id}/auto-handover`); }
   /** The thread's native goal, for the goal card above the input. */
   threadGoal(id: string): Promise<{ goal: GoalView | null }> { return this.request('GET', `/api/threads/${id}/goal`); }
+  threadGoalLoop(id: string): Promise<{ goalLoop: GoalLoopRecord | null }> { return this.request('GET', `/api/threads/${id}/goal-loop`); }
+  saveGoalLoop(id: string, body: Omit<Partial<GoalLoopRecord>, 'items'> & { objective: string; items?: Array<Partial<GoalLoopItem> & { title: string }> }): Promise<{ goalLoop: GoalLoopRecord }> {
+    return this.request('PUT', `/api/threads/${id}/goal-loop`, body);
+  }
+  addGoalLoopItem(id: string, body: { title: string; detail?: string; verifyCmd?: string; dependsOn?: string[] }): Promise<{ goalLoop: GoalLoopRecord }> {
+    return this.request('POST', `/api/threads/${id}/goal-loop/items`, body);
+  }
+  updateGoalLoopItem(id: string, itemId: string, patch: Partial<GoalLoopItem>): Promise<{ goalLoop: GoalLoopRecord }> {
+    return this.request('PATCH', `/api/threads/${id}/goal-loop/items/${encodeURIComponent(itemId)}`, patch);
+  }
+  deleteGoalLoopItem(id: string, itemId: string): Promise<{ goalLoop: GoalLoopRecord }> {
+    return this.request('DELETE', `/api/threads/${id}/goal-loop/items/${encodeURIComponent(itemId)}`);
+  }
+  goalLoopAction(id: string, action: GoalLoopAction): Promise<{ goalLoop: GoalLoopRecord | null; spawned?: Record<string, unknown> | null }> {
+    return this.request('POST', `/api/threads/${id}/goal-loop/action`, { action });
+  }
   setAutoHandover(id: string, enabled: boolean | null): Promise<AutoHandoverView> { return this.request('PATCH', `/api/threads/${id}/auto-handover`, { enabled }); }
   setResume(id: string, armed: boolean): Promise<AutoHandoverView> { return this.request('PATCH', `/api/threads/${id}/auto-handover`, { resume: armed }); }
   /** Cancels the daemon's automatic retry of a transient failure; arming itself is automatic. */

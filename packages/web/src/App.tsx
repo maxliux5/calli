@@ -19,6 +19,8 @@ import { useReadingPosition } from './use-reading-position';
 import type { WorkMode, WritingStage } from './api';
 import { forkBlocked, useThreadActions } from './components/ThreadActions';
 import { HandoffComposer, type HandoffTarget } from './components/HandoffComposer';
+import { GoalLoopDialog, GoalLoopPanel } from './components/GoalCard';
+import './components/goal-loop.css';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ComponentProps, type ReactNode } from 'react';
 import type { Theme } from './appearance';
 import {
@@ -31,6 +33,7 @@ import {
   type PersonalSettings,
   type GeneralSettings,
   type GoalView,
+  type GoalLoopRecord,
   type HandoverTarget,
   type ModelOption,
   type Section,
@@ -785,6 +788,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const threadItems = useMemo(() => topPlan ? timeline.items.filter((item) => item !== topPlan) : timeline.items, [timeline.items, topPlan]);
   /** The thread's native goal. Live events say it when they can; otherwise what the hub last said. */
   const [goalFetched, setGoalFetched] = useState<GoalView | null>(null);
+  const [goalLoop, setGoalLoop] = useState<GoalLoopRecord | null>(null);
+  const [goalLoopDialogOpen, setGoalLoopDialogOpen] = useState(false);
   const goalView = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].type === 'goal.updated') return (events[i].data.goal as GoalView | null) ?? null;
@@ -1222,7 +1227,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             '/api/stream',
             (ev) => {
               if (ev.type === 'extensions.changed') void reloadExtensions();
-              else if (ev.type === 'quota.updated') {
+              else if (ev.type === 'goal_loop.updated') {
+                if (ev.threadId === shownThread.current) setGoalLoop((ev.data.goalLoop as GoalLoopRecord | null) ?? null);
+              } else if (ev.type === 'quota.updated') {
                 const { agent, quota } = ev.data as { agent: string; quota: PlanQuota };
                 quotaPushed(api, agent, quota);
               } else if (ev.type === 'agent.modelsChanged') {
@@ -1268,9 +1275,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // The card reads the goal from events once they arrive; this covers goals older than the page.
   useEffect(() => {
     setGoalFetched(null);
+    setGoalLoop(null);
     if (!api || !selectedId || isOptimisticThreadId(selectedId)) return;
     let active = true;
     api.threadGoal(selectedId).then(value => { if (active) setGoalFetched(value.goal); }).catch(() => undefined);
+    api.threadGoalLoop(selectedId).then(value => { if (active) setGoalLoop(value.goalLoop); }).catch(() => undefined);
     return () => { active = false; };
   }, [api, selectedId, historyEpoch]);
   useEffect(() => {
@@ -1901,6 +1910,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
 
   const send = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = [], opts?: { delegate?: boolean }) => {
+    if (text.trim() === '/goal-loop' && selectedId) { setGoalLoopDialogOpen(true); return; }
     // The terminal wrote to this session after the hub last did. Both sides writing the same session
     // interleaves turns, so ask before joining in again.
     // The composer keeps the draft and its pictures until this settles, so backing out loses nothing.
@@ -2446,6 +2456,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             ? [
                 { id: 'fork', label: t('sidebar.fork'), hint: t('app.cmd.fork'), keywords: ['fork', 'branch', 'clone', 'worktree', '分叉'] },
                 { id: 'handoff', label: t('actions.handoffContinue'), hint: t('app.cmd.handoff'), keywords: ['handoff', 'handover', 'continue', 'relay', 'switch', '接力', '续跑', '交接'] },
+                { id: 'goal-loop', label: t('goalLoop.menuLabel'), hint: t('goalLoop.menuHint'), keywords: ['goal', 'loop', 'todo', '目标', '循环'] },
                 { id: 'done', label: selected.doneAt ? t('actions.unmarkDone') : t('actions.markDone'), hint: selected.doneAt ? t('app.cmd.undone') : t('app.cmd.done'), keywords: ['done', 'complete', 'finish', 'reopen', '完成'] },
               ]
             : []),
@@ -2477,6 +2488,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (id === 'permission') return setPermissionSignal((n) => n + 1);
     if (id === 'import') return openSettings('import');
     if (id === 'appearance') return openSettings('appearance');
+    if (id === 'goal-loop' && selectedId) return setGoalLoopDialogOpen(true);
     if (selected && (id === 'rename' || id === 'pin' || id === 'done' || id === 'fork' || id === 'handoff' || id === 'archive')) threadActions.run(id, selected);
     if (selected && id === 'new-beside') return newThread({ beside: selected });
   };
@@ -3410,11 +3422,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           header={header}
           writingMode={draftTeam ? undefined : { active: !!writing, disabled: writingBusy, onChange: active => void changeWriting(active ? 'draft' : null) }}
           takeover={outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.forkContinue(selected!, { agent }, note || undefined) } : undefined}
-          banner={writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
+          banner={<>
+            {goalLoop && selectedId && api && !draftTeam && <GoalLoopPanel api={api} threadId={selectedId} loop={goalLoop} onChange={setGoalLoop} onOpenWorker={openThreadById} onEdit={() => setGoalLoopDialogOpen(true)} onError={handleError} />}
+            {writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
             onOpen={file => void openFileLink(file).catch(handleError)}
             habits={habitsPath ? { path: habitsPath, ready: habitsReady } : null}
             onCheckHabits={() => void checkWritingHabits()}
             onOpenHabits={path => void openFileLink(path).catch(handleError)} />}
+          </>}
           planMode={!draftTeam && activeCaps?.workModes?.includes('plan') ? { active: workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
           left={draftTeam ? undefined : left}
           right={draftTeam ? undefined : right}
@@ -3603,6 +3618,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             const p = pendingSend;
             setPendingSend(null);
             performSend(p.text, p.images, false, p.mentions, p.videos, p.references, p.opts).then(p.resolve, p.reject);
+          }}
+        />
+      )}
+      {goalLoopDialogOpen && selectedId && api && (
+        <GoalLoopDialog
+          initial={goalLoop}
+          onCancel={() => setGoalLoopDialogOpen(false)}
+          onSave={(draft) => {
+            setGoalLoopDialogOpen(false);
+            void api.saveGoalLoop(selectedId, draft).then((res) => setGoalLoop(res.goalLoop)).catch(handleError);
           }}
         />
       )}

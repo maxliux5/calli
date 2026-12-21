@@ -58,6 +58,7 @@ import { coalesceToolEvents, compactDeltas, hasDiffParts, toolText, type Emitted
 import { classifyReadOnlyCheckerApproval } from './readonly-checker-gate.js';
 import { classifyTurnError, ModelRecoveryStore, normalizeAttachedContext, sameConfig, type AttachedContextItem, type FailureDiagnosis, type LastGoodConfig } from './model-recovery.js';
 import { TopicSupervision, type TopicSupervisionViewBatch, type TopicWatchView } from './topic-supervision.js';
+import { GoalLoopEngine, type GoalLoopRecord } from './goal-loop.js';
 import { AutoRecommendEngine } from './auto-recommend.js';
 import type { ReviewMetadata, ReviewStatus } from './topic-review.js';
 import type { DriftMetadata, ThinResult } from './thin-result.js';
@@ -639,6 +640,7 @@ export class ThreadManager {
     this.autoAdvance = new AutoAdvance(store, this);
     this.projectLessons = new ProjectLessons(store, this);
     this.topicSupervision = new TopicSupervision(store, this);
+    this.goalLoop = new GoalLoopEngine(store, this);
     this.autoRecommend = new AutoRecommendEngine(store, this);
     this.inputs.lifecycle = {
       requested: pending => this.autoRecommend.onRequest(pending),
@@ -653,6 +655,7 @@ export class ThreadManager {
     this.autoRetry.start();
     this.autoAdvance.start();
     this.topicSupervision.start();
+    this.goalLoop.start();
     void this.backfillNativeTitles().catch(() => undefined);
     this.personal = new PersonalService(store, this, adapters);
     this.lark = new LarkChannel(store, this.personal);
@@ -676,6 +679,14 @@ export class ThreadManager {
 
   /** Same-topic main-chat supervision: inspect, answer, nudge, and watch fork branches. */
   readonly topicSupervision: TopicSupervision;
+
+  /** Externalized Goal Loop engine: structured todo state + clean worker branch dispatch. */
+  readonly goalLoop: GoalLoopEngine;
+
+  emitGoalLoopUpdated(threadId: string, goalLoop: GoalLoopRecord | null): void {
+    const ev: StoredEvent = { threadId, seq: 0, turnId: null, type: 'goal_loop.updated', ts: new Date().toISOString(), data: { goalLoop } };
+    for (const l of this.listeners) l(ev);
+  }
 
   /** Global non-redline recommendation countdown for ordinary question cards. */
   readonly autoRecommend: AutoRecommendEngine;
@@ -3257,6 +3268,7 @@ export class ThreadManager {
     this.modelQueues.delete(id);
     this.recovery.forget(id);
     this.goals.delete(id);
+    this.goalLoop.removeMirror(id);
     this.store.deleteThread(id);
     this.attachments.removeThread(id);
   }
@@ -4349,8 +4361,10 @@ export class ThreadManager {
     // If the prior user request was cancelled before the native agent kept it, a short follow-up
     // like "what is it for?" still needs that interrupted request to interpret the ask.
     const contextual = interruptedContext ? interruptedFollowupPrompt(interruptedContext, withAnchor) : withAnchor;
+    const goalLoopBlock = !reviewTurn && !bare && !slashCommand && hasUserContent ? this.goalLoop.promptBlock(threadId) : null;
+    const withGoalLoop = goalLoopBlock && !rawText.includes('<calli-goal-loop>') ? (contextual ? `${contextual}\n\n${goalLoopBlock}` : goalLoopBlock) : contextual;
     const askProgress = !reviewTurn && !bare && !slashCommand && Boolean(rawText) && this.progressWanted();
-    const text = askProgress ? progressInstructions(contextual, gate) : contextual;
+    const text = askProgress ? progressInstructions(withGoalLoop, gate) : withGoalLoop;
 
     const hasQuotedImages = !slashCommand && extractQuotedImages(rawText).length > 0;
     let canSeeQuoted = false;
@@ -4913,6 +4927,7 @@ export class ThreadManager {
     this.autoAdvance.dispose();
     this.swarm.dispose();
     this.topicSupervision.dispose();
+    this.goalLoop.dispose();
     this.autoRecommend.dispose();
     this.projectLessons.dispose();
     await this.projectLessons.flushPending().catch(() => undefined);
@@ -5768,7 +5783,10 @@ export class ThreadManager {
       if (account) data = { ...data, linkedAccount: account };
     }
     // What the agent was told may have left its context, or never reached it: attach it again next time.
-    if (type === 'context.compaction' || type === 'turn.error') this.injections.forget(threadId);
+    if (type === 'context.compaction' || type === 'turn.error') {
+      this.injections.forget(threadId);
+      this.goalLoop.forgetPrompt(threadId);
+    }
     if (type === 'turn.started' && this.unrecordedQuestions.has(threadId)) {
       data = { ...data, text: '', displayText: '', promptOmitted: true };
     }

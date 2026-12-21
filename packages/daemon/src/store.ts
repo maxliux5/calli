@@ -675,6 +675,12 @@ export class Store {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS hub_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS goal_loops (
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+        data TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS signals (
         key TEXT PRIMARY KEY, at TEXT NOT NULL, payload TEXT NOT NULL,
         disposition TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -1578,6 +1584,22 @@ export class Store {
   clearInjections(threadId: string): void {
     this.injection(threadId, '');
     this.db.prepare('DELETE FROM injections WHERE thread_id = ?').run(threadId);
+  }
+
+  getGoalLoop(threadId: string): string | null {
+    const row = this.db.prepare('SELECT data FROM goal_loops WHERE thread_id = ?').get(threadId) as { data: string } | undefined;
+    return row?.data ?? null;
+  }
+  saveGoalLoop(threadId: string, data: string, createdAt: string, updatedAt: string): void {
+    this.db.prepare(
+      'INSERT INTO goal_loops (thread_id, data, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
+    ).run(threadId, data, createdAt, updatedAt);
+  }
+  deleteGoalLoop(threadId: string): void {
+    this.db.prepare('DELETE FROM goal_loops WHERE thread_id = ?').run(threadId);
+  }
+  listGoalLoops(): Array<{ threadId: string; data: string }> {
+    return (this.db.prepare('SELECT thread_id AS threadId, data FROM goal_loops').all() as Array<{ threadId: string; data: string }>);
   }
 
   close(): void {

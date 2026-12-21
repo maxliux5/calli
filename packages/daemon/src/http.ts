@@ -109,6 +109,7 @@ const GLOBAL_EVENT_TYPES = new Set([
   'input.request',
   'input.resolved',
   'todo.updated',
+  'goal_loop.updated',
   'handover.updated',
   'agent.modelsChanged',
   // An account's plan usage moved: what the agent said while answering, or a probe.
@@ -1749,6 +1750,26 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (sub === 'goal' && method === 'GET') {
         manager.getThread(threadId);
         return sendJson(res, 200, { goal: await manager.goalView(threadId) });
+      }
+
+      if (sub === 'goal-loop') {
+        manager.getThread(threadId);
+        if (!parts[4]) {
+          if (method === 'GET') return sendJson(res, 200, { goalLoop: manager.goalLoop.get(threadId) });
+          if (method === 'PUT') return sendJson(res, 200, { goalLoop: manager.goalLoop.put(threadId, await readJson(req)) });
+        }
+        if (parts[4] === 'items' && !parts[5] && method === 'POST') {
+          return sendJson(res, 201, { goalLoop: manager.goalLoop.addItem(threadId, await readJson(req)) });
+        }
+        if (parts[4] === 'items' && parts[5] && !parts[6]) {
+          if (method === 'PATCH') return sendJson(res, 200, { goalLoop: manager.goalLoop.updateItem(threadId, parts[5], await readJson(req)) });
+          if (method === 'DELETE') return sendJson(res, 200, { goalLoop: manager.goalLoop.deleteItem(threadId, parts[5]) });
+        }
+        if (parts[4] === 'action' && !parts[5] && method === 'POST') {
+          const body = await readJson(req);
+          const action = String(body.action ?? '');
+          return sendJson(res, 200, await manager.goalLoop.action(threadId, action as 'start' | 'step' | 'pause' | 'resume' | 'clear'));
+        }
       }
 
       if (sub === 'auto-handover') {
