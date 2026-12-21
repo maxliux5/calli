@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { ResolvedLarkChannelSettings } from './lark.js';
 import { localIso } from './lark-time.js';
-import { researchPhrase, type ResearchTrigger } from '../research-trigger.js';
+import { clipResearchPhrase, type ResearchTrigger } from '../research-trigger.js';
 
 export interface LarkSelfTriggerRouteRule {
   keywords: string[];
@@ -487,7 +487,7 @@ export function researchTriggerText(context: Pick<LarkResearchContext, 'trigger'
 
 /** Metadata stored on the new thread: the configured phrase first, then the normalized trigger text. */
 export function researchContextTrigger(context: Pick<LarkResearchContext, 'trigger' | 'title' | 'kind' | 'triggerPhrase'>): ResearchTrigger | null {
-  const phrase = researchPhrase(context.triggerPhrase) ?? researchPhrase(researchTriggerText(context));
+  const phrase = clipResearchPhrase(context.triggerPhrase) ?? clipResearchPhrase(researchTriggerText(context));
   return phrase ? { phrase, kind: context.kind ?? 'self_trigger' } : null;
 }
 

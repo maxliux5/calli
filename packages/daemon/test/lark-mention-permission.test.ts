@@ -7,6 +7,7 @@ import {
 } from '../src/lark-research.js';
 import type { LarkResearchContext } from '../src/channels/lark-self-trigger.js';
 import type { MentionDraftPermissionMode } from '../src/channels/lark-mention-draft.js';
+import { parseResearchTrigger } from '../src/research-trigger.js';
 
 const ALL = ['ask', 'auto_edit', 'full_access'];
 
@@ -140,6 +141,52 @@ test('local mention research stores readonlyAuto inside researchTrigger and keep
       assert.equal(h.creates[0].researchTrigger.readonlyAuto, undefined);
     } finally { h.coordinator.dispose(); }
   }
+});
+
+test('long or empty mention triggers still preserve readonlyAuto and produce valid stored metadata', async () => {
+  const longText = `帮忙查一下线上报警${'问题详情'.repeat(15)}`;
+  const longContext = {
+    ...mentionContext(),
+    trigger: { ...mentionContext().trigger, text: longText },
+  };
+  const h = coordinatorSetup();
+  try {
+    await h.coordinator.start(longContext);
+    assert.equal(h.creates[0].permissionMode, 'ask');
+    assert.deepEqual(h.creates[0].researchTrigger, {
+      phrase: [...longText].slice(0, 40).join('').trim(),
+      kind: 'mention_draft',
+      readonlyAuto: true,
+    });
+    assert.deepEqual(parseResearchTrigger(h.creates[0].researchTrigger), h.creates[0].researchTrigger);
+  } finally { h.coordinator.dispose(); }
+
+  const remote = remoteHosts();
+  const rh = coordinatorSetup({ hosts: remote.hosts, targetHost: 'devbox' });
+  try {
+    await rh.coordinator.start(longContext);
+    const create = remote.calls.find(call => call.method === 'POST' && call.path === '/api/threads');
+    assert.ok(create);
+    assert.equal(create.body.researchTrigger.readonlyAuto, true);
+    assert.equal([...create.body.researchTrigger.phrase].length, 40);
+    assert.deepEqual(parseResearchTrigger(create.body.researchTrigger), create.body.researchTrigger);
+  } finally { rh.coordinator.dispose(); }
+
+  const emptyContext = {
+    ...mentionContext(),
+    title: '   ',
+    trigger: { ...mentionContext().trigger, text: '   ' },
+  };
+  const eh = coordinatorSetup();
+  try {
+    await eh.coordinator.start(emptyContext);
+    assert.deepEqual(eh.creates[0].researchTrigger, {
+      phrase: '@提及调研',
+      kind: 'mention_draft',
+      readonlyAuto: true,
+    });
+    assert.deepEqual(parseResearchTrigger(eh.creates[0].researchTrigger), eh.creates[0].researchTrigger);
+  } finally { eh.coordinator.dispose(); }
 });
 
 function remoteHosts(capabilities: { approvals?: boolean; permissionModes?: string[]; workModes?: string[] } = { permissionModes: ALL }) {

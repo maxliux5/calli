@@ -799,9 +799,53 @@ function validateFile(args: string[]): Verdict {
   return allow('只读 file 查询');
 }
 
+const HELP_VERSION_FLAGS = new Set(['--help', '-h', '--version', '-V', 'help']);
+const HELP_SUBCOMMAND_RE = /^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,40}$/;
+const HELP_COMMAND_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const HELP_DENIED_COMMANDS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'csh', 'tcsh', 'fish', 'ash',
+  'env', 'sudo', 'su', 'doas', 'eval', 'exec', 'xargs', 'nohup', 'setsid', 'timeout', 'watch',
+  'command', 'builtin', 'source', 'time', 'nice', 'ionice', 'stdbuf', 'chroot', 'unshare', 'nsenter',
+  'python', 'python2', 'python3', 'perl', 'ruby', 'php', 'awk', 'gawk', 'mawk', 'nawk',
+  'lua', 'node', 'nodejs', 'deno', 'bun', 'tsx', 'java', 'javac', 'go', 'rustc', 'osascript',
+  'powershell', 'pwsh', 'cmd', 'busybox',
+  'curl', 'wget', 'ssh', 'scp', 'sftp', 'rsync', 'nc', 'ncat', 'netcat', 'telnet', 'ftp', 'socat',
+  'make', 'cmake', 'ninja', 'crontab', 'at', 'docker', 'podman', 'systemctl', 'journalctl',
+  'useradd', 'userdel', 'usermod', 'groupadd', 'passwd', 'visudo', 'ip', 'iptables', 'nft',
+]);
+
+function isPureHelpOrVersionCommand(command: string, args: string[]): boolean {
+  if (args.length === 0) return false;
+  const lower = command.toLowerCase();
+  if (!HELP_COMMAND_NAME_RE.test(command) || command.includes('..')) return false;
+  if (WRITE_COMMANDS.has(lower) || HELP_DENIED_COMMANDS.has(lower)) return false;
+  if (touchesSensitivePath(command)) return false;
+
+  let sawHelpOrVersion = false;
+  let subcommandCount = 0;
+  for (const arg of args) {
+    if (HELP_VERSION_FLAGS.has(arg)) {
+      sawHelpOrVersion = true;
+      continue;
+    }
+    if (arg.startsWith('-') || !HELP_SUBCOMMAND_RE.test(arg) || touchesSensitivePath(arg)) {
+      return false;
+    }
+    subcommandCount++;
+    if (subcommandCount > 4) return false;
+  }
+  return sawHelpOrVersion;
+}
+
 function validateBareCommand(command: string, args: string[]): Verdict {
   if (WRITE_COMMANDS.has(command)) return reject(`${command} 会修改文件、进程或系统状态`);
-  if (command === 'git') return validateGit(args);
+  if (command === 'git') {
+    const verdict = validateGit(args);
+    if (verdict.decision === 'ask_human' && isPureHelpOrVersionCommand(command, args)) {
+      return allow(`只读帮助或版本查询：${command}`);
+    }
+    return verdict;
+  }
   if (command === 'npm') return validateNpm(args);
   if (command === 'npx') return validateNpx(args);
   if (command === 'node') return validateNodeTest('node', args);
@@ -811,7 +855,12 @@ function validateBareCommand(command: string, args: string[]): Verdict {
     if (args.some((arg) => /^-[A-Za-z]*i/.test(arg))) return reject('perl -i 会原地修改文件');
     return ask('perl 可执行任意代码，需要人工确认');
   }
-  if (!READ_COMMANDS.has(command)) return ask(`未列入只读白名单的命令：${command}`);
+  if (!READ_COMMANDS.has(command)) {
+    if (isPureHelpOrVersionCommand(command, args)) {
+      return allow(`只读帮助或版本查询：${command}`);
+    }
+    return ask(`未列入只读白名单的命令：${command}`);
+  }
   if (command === 'find') return validateFind(args);
   if (command === 'rg') return validateRg(args);
   if (command === 'fd') return validateFd(args);

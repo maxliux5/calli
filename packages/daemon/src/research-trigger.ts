@@ -8,16 +8,29 @@ export interface ResearchTrigger {
   readonlyAuto?: boolean;
 }
 
-/** A stored trigger phrase is one short line. Returns null when the text cannot be one. */
-export function researchPhrase(value: unknown): string | null {
+/** Normalize a trigger phrase into one clean line without enforcing the 40-char storage cap. */
+function normalizeResearchPhrase(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const phrase = value
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/[​-‏‪-‮⁠-⁯﻿]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+  return phrase || null;
+}
+
+/** A stored trigger phrase is one short line. Returns null when the text cannot be one. */
+export function researchPhrase(value: unknown): string | null {
+  const phrase = normalizeResearchPhrase(value);
   if (!phrase || [...phrase].length > 40) return null;
   return phrase;
+}
+
+/** Normalize and truncate a trigger phrase to at most 40 Unicode code points. */
+export function clipResearchPhrase(value: unknown): string | null {
+  const phrase = normalizeResearchPhrase(value);
+  if (!phrase) return null;
+  return [...phrase].slice(0, 40).join('').trim() || null;
 }
 
 /**

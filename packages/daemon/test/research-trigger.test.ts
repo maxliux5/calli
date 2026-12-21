@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
-import { parseResearchTrigger } from '../src/research-trigger.js';
+import { clipResearchPhrase, parseResearchTrigger } from '../src/research-trigger.js';
 
 const rootOf = () => mkdtempSync(join(tmpdir(), 'calli-research-trigger-'));
 
@@ -27,6 +27,10 @@ test('researchTrigger validates and persists as JSON without assigning a fork gr
   assert.equal(parseResearchTrigger(undefined), undefined);
   assert.throws(() => parseResearchTrigger({ phrase: '' }), /1\.\.40/);
   assert.throws(() => parseResearchTrigger({ phrase: 'x'.repeat(41) }), /1\.\.40/);
+  assert.equal(clipResearchPhrase('x'.repeat(80)), 'x'.repeat(40));
+  assert.equal(clipResearchPhrase('😀'.repeat(45)), '😀'.repeat(40), 'truncates by Unicode code points');
+  assert.equal(clipResearchPhrase(`${'a'.repeat(39)}  bb`), 'a'.repeat(39), 'trims trailing space after clipping');
+  assert.equal(clipResearchPhrase('   '), null);
   assert.deepEqual(parseResearchTrigger({ phrase: '我看看\n第二行' }), { phrase: '我看看 第二行' });
   assert.deepEqual(parseResearchTrigger({ phrase: `${String.fromCharCode(0x200b)}严肃学习${String.fromCharCode(0x200d)}` }), { phrase: '严肃学习' });
   assert.throws(() => parseResearchTrigger({ phrase: String.fromCharCode(0x200e, 0x200d) }), /1\.\.40/);

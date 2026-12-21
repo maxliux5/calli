@@ -1020,7 +1020,29 @@ test('research trigger metadata prefers the matched phrase and records the draft
     phrase: '帮忙查一下',
     kind: 'mention_draft',
   });
-  assert.equal(researchContextTrigger(researchContext({ trigger: { ...researchContext().trigger, text: 'x'.repeat(80) } })), null);
+  assert.deepEqual(researchContextTrigger(researchContext({ trigger: { ...researchContext().trigger, text: 'x'.repeat(80) } })), {
+    phrase: 'x'.repeat(40),
+    kind: 'self_trigger',
+  });
+  assert.deepEqual(researchContextTrigger(researchContext({
+    kind: 'mention_draft',
+    trigger: { ...researchContext().trigger, text: `  ${'请'.repeat(60)}  ` },
+  })), {
+    phrase: '请'.repeat(40),
+    kind: 'mention_draft',
+  });
+  assert.deepEqual(researchContextTrigger(researchContext({
+    kind: 'mention_draft',
+    trigger: { ...researchContext().trigger, text: '😀'.repeat(45) },
+  })), {
+    phrase: '😀'.repeat(40),
+    kind: 'mention_draft',
+  });
+  assert.equal(researchContextTrigger(researchContext({
+    kind: 'mention_draft',
+    title: '   ',
+    trigger: { ...researchContext().trigger, text: '   ' },
+  })), null);
 });
 
 test('topic triggers recover missing root_id via raw message API, drop post-trigger replies, and clean card tags from titles', async () => {

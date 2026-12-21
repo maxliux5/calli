@@ -137,7 +137,12 @@ export function mentionResearchThreadOptions(
 
 function storedResearchTrigger(context: Parameters<typeof researchContextTrigger>[0], readonlyAuto: boolean | undefined): ResearchTrigger | null {
   const trigger = researchContextTrigger(context);
-  return trigger && readonlyAuto === true ? { ...trigger, readonlyAuto: true } : trigger;
+  if (readonlyAuto === true) {
+    return trigger
+      ? { ...trigger, readonlyAuto: true }
+      : { phrase: '@提及调研', kind: 'mention_draft', readonlyAuto: true };
+  }
+  return trigger;
 }
 type RemoteThread = { id?: string; status?: string; waiting?: boolean; failure?: unknown };
 type RemoteTurnStart = { turnId?: string; queued?: boolean; id?: string };
