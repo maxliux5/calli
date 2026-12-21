@@ -230,6 +230,7 @@ export interface SupervisionTurnModel {
   wake: boolean;
   source: PatrolTurnMeta | null;
   foldable: boolean;
+  hasProcessDisclosure: boolean;
   processItems: Item[];
   processKeys: Set<string>;
   hiddenAssistantKeys: Set<string>;
@@ -284,7 +285,7 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
   const emptyCounts = { say: 0, answer: 0, accept: 0, stop: 0 };
   if (!wake) {
     return {
-      wake: false, source: null, foldable: false, processItems: [], processKeys: new Set(),
+      wake: false, source: null, foldable: false, hasProcessDisclosure: false, processItems: [], processKeys: new Set(),
       hiddenAssistantKeys: new Set(), hiddenActionKeys: new Set(), hasVisibleAnswer: false, channelNoteHidden: false,
       at: '', summary: '', counts: emptyCounts,
     };
@@ -300,8 +301,10 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
   const nonEmptyAssistants = items.filter((it) => it.kind === 'assistant' && it.text.trim());
   const allNonEmptyAssistantsHidden = nonEmptyAssistants.length > 0
     && nonEmptyAssistants.every((it) => hiddenAssistantKeys.has(it.key));
+  const hasVisibleProposal = items.some((it) => it.kind === 'proposal' && it.done);
   const hiddenActionKeys = new Set(items.filter((it) =>
-    it.kind === 'actions' && (silent !== null || allNonEmptyAssistantsHidden)).map((it) => it.key));
+    it.kind === 'actions'
+    && (allNonEmptyAssistantsHidden || (silent !== null && !hasVisibleProposal))).map((it) => it.key));
   const hasVisibleAnswer = items.some((it) =>
     it.kind === 'assistant' && Boolean(it.text.trim()) && !hiddenAssistantKeys.has(it.key));
 
@@ -327,23 +330,24 @@ export function supervisionTurnModel(items: readonly Item[]): SupervisionTurnMod
   const at = latestStamp(items);
   const finish = [...items].reverse().find((it): it is Extract<Item, { kind: 'supervision' }> & { data: Extract<SupervisionAction, { action: 'finish' }> } =>
     it.kind === 'supervision' && it.data.action === 'finish' && Boolean(it.data.summary?.trim()));
-  const hiddenAnswerText = items
-    .filter((it): it is Extract<Item, { kind: 'assistant' }> => it.kind === 'assistant' && hiddenAssistantKeys.has(it.key))
-    .map((it) => it.text.trim())
-    .filter(Boolean)
-    .join('\n');
+  const hiddenAnswerText = silent !== null
+    ? hiddenAssistants.map((it) => it.text.trim()).filter(Boolean).join('\n')
+    : '';
   const summary = hasVisibleAnswer ? '' : finish?.data.summary?.trim() || hiddenAnswerText;
+  const hasProcessDisclosure = foldable || processItems.length > 0
+    || (silent !== null && Boolean(summary));
 
   return {
     wake: true,
     source,
     foldable,
+    hasProcessDisclosure,
     processItems,
     processKeys,
     hiddenAssistantKeys,
     hiddenActionKeys,
     hasVisibleAnswer,
-    channelNoteHidden: foldable || source !== null || processItems.length > 0,
+    channelNoteHidden: hasProcessDisclosure || source !== null,
     at,
     summary,
     counts: actionCounts(items),

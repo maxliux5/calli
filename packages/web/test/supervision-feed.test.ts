@@ -380,6 +380,8 @@ test('duplicate provider error echoes hide only when no substantial analysis fol
   ]);
   assert.deepEqual([...model.hiddenAssistantKeys], [echo.key]);
   assert.deepEqual([...model.hiddenActionKeys], ['actions-1']);
+  assert.equal(model.summary, '', 'duplicate error echoes must not be recycled into a process summary');
+  assert.equal(model.hasProcessDisclosure, false);
   assert.equal(model.source, null);
   assert.equal(model.channelNoteHidden, false, 'an error-only turn keeps its short wake label and native error');
 });
@@ -411,6 +413,8 @@ test('completed background turns fold, but live work, pending requests, errors a
 
   const failed = supervisionTurnModel([wakeUser('err-2'), silent, { kind: 'error', key: 'error-2', turnId: 'err-2', message: 'boom' }]);
   assert.equal(failed.foldable, false);
+  assert.equal(failed.hasProcessDisclosure, false, 'a blocked silent finish without process items stays inline');
+  assert.equal(failed.summary, '无新增阻塞', 'the existing finish summary remains available to the direct finish rendering');
 
   const human = supervisionTurnModel([{ kind: 'user', key: 'human', turnId: 'h1', text: '继续', images: [] }, silent]);
   assert.equal(human.wake, false);
@@ -423,6 +427,7 @@ test('completed background turns fold, but live work, pending requests, errors a
   const promotedItems = [wakeUser('promoted-1'), userFinish];
   const promoted = supervisionTurnModel(promotedItems);
   assert.equal(promoted.foldable, false);
+  assert.equal(promoted.hasProcessDisclosure, false, 'a direct user-visible finish must not gain a duplicate disclosure');
   assert.equal(promoted.processKeys.has(userFinish.key), false);
   assert.ok(groupSupervisionItems(promotedItems).some((entry) => entry.kind === 'item' && entry.item.key === userFinish.key));
 });
@@ -533,6 +538,8 @@ test('silent turn with a branch card keeps the card visible and still offers its
 
   assert.equal(model.foldable, false);
   assert.equal(model.processItems.length, 0);
+  assert.equal(model.hasProcessDisclosure, true);
+  assert.equal(model.channelNoteHidden, true);
   assert.ok(model.summary, 'summary alone must create an expandable round in ThreadView');
   assert.equal(model.summary, '已派发续接分支并完成交接');
   assert.ok(model.hiddenAssistantKeys.has(answer.key));
@@ -583,6 +590,8 @@ test('silent hiding never applies to streaming output, blockers, user promotion 
     startedAt: '2026-12-21T09:10:00.000Z', phase: 'response',
   };
   assertFullyVisible('with-waiting', [waiting]);
+  const runningWork = { ...doneWork('running-work'), key: 'work-running-guard', turnId: 'running-work', done: false } as Item;
+  assertFullyVisible('with-running-work', [runningWork]);
 
   const userFinish: Item = {
     kind: 'supervision', key: 'finish-user-guard', turnId: 'user-promoted',
@@ -590,6 +599,26 @@ test('silent hiding never applies to streaming output, blockers, user promotion 
   };
   assertFullyVisible('user-promoted', [userFinish]);
   assertFullyVisible('ordinary-short', [], false);
+
+  const proposalTurn = 'silent-proposal';
+  const proposal: Item = {
+    kind: 'proposal', key: 'proposal-visible', turnId: proposalTurn,
+    id: 'proposal-1', text: '已完成的方案卡片', done: true,
+  };
+  const proposalActions = actionsItem(proposalTurn, '已完成的方案卡片');
+  const proposalItems = [
+    wakeUser(proposalTurn),
+    silentFinishItem(proposalTurn, '方案已生成', '2026-12-21T09:12:00.000Z'),
+    proposal,
+    proposalActions,
+  ];
+  const proposalModel = supervisionTurnModel(proposalItems);
+  assert.equal(proposalModel.foldable, false);
+  assert.equal(proposalModel.hiddenActionKeys.has(proposalActions.key), false,
+    'a visible completed proposal keeps its own action row when no closing assistant text is hidden');
+  const proposalVisible = visibleSupervisionItems(proposalItems, proposalModel);
+  assert.ok(proposalVisible.some((it) => it.key === proposal.key));
+  assert.ok(proposalVisible.some((it) => it.key === proposalActions.key));
 });
 
 test('consecutive pure background turns merge, while a substantive answer starts its own visible turn', () => {
@@ -828,6 +857,8 @@ test('an empty assistant item does not prevent error-echo action hiding', () => 
   assert.ok(model.hiddenAssistantKeys.has(echo.key));
   assert.equal(model.hiddenAssistantKeys.has(empty.key), false);
   assert.ok(model.hiddenActionKeys.has(actions.key));
+  assert.equal(model.summary, '');
+  assert.equal(model.hasProcessDisclosure, false);
 });
 
 test('P1-1: a visible answer suppresses duplicate user-finish summary and process summary', () => {
@@ -844,6 +875,7 @@ test('P1-1: a visible answer suppresses duplicate user-finish summary and proces
   const withoutAnswer = supervisionTurnModel([wakeUser('finish-only'), { ...finish, key: 'finish-only', turnId: 'finish-only' }]);
   assert.equal(withoutAnswer.hasVisibleAnswer, false);
   assert.equal(withoutAnswer.summary, '验收已完成');
+  assert.equal(withoutAnswer.hasProcessDisclosure, false);
 });
 
 test('P1-2/P1-3: process contrast and compact left-aligned mobile dock CSS remain explicit', () => {
