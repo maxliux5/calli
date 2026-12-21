@@ -158,6 +158,9 @@ async function main(): Promise<void> {
     if (routerId && store.getThread(routerId)) {
       manager.notice(routerId, `${brief.headline}（详见决策卡片或直接回复方案编号）`, false, true);
     }
+    if (managedByHub) {
+      return { delivered: false, channel: 'none' };
+    }
     const key = `proactive-brief:${run.id}`;
     if (routerId && await feishu.sendProactive(markdown, key, routerId, brief.headline)) {
       return { delivered: true, channel: 'feishu' };

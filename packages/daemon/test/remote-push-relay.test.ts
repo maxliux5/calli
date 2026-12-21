@@ -426,6 +426,40 @@ test('dual-daemon real relay: global Feishu push, card callbacks, grey sync, off
     assert.equal(nodeFeishuStatus.realtime, 'off');
     assert.equal(nodeFeishuStatus.activeEventConsumer, 'none');
 
+    // 1b. Every outbound push entrypoint on a managedByHub follower node is dropped with managed_by_hub and sends zero messages
+    const larkSentBeforeSilence = fakeLark.sent.length;
+    const larkRepliesBeforeSilence = fakeLark.replies.length;
+    const nodeDecision = nodePush.sendDecisionBrief('silenced-decision', 'Silenced Brief', 'Must not send from follower', null);
+    assert.equal(nodeDecision?.result, 'dropped');
+    assert.equal(nodeDecision?.reason, 'managed_by_hub');
+    const nodeBatch = nodePush.sendSuperagentBatch('silenced-batch', 'Silenced Batch', 'Must not send from follower', null);
+    assert.equal(nodeBatch?.result, 'dropped');
+    assert.equal(nodeBatch?.reason, 'managed_by_hub');
+    const nodeBrief = nodePush.brief('morning', { title: 'Morning', lines: ['line'], text: 'Must not send' }, 'silenced-morning');
+    assert.equal(nodeBrief?.result, 'dropped');
+    assert.equal(nodeBrief?.reason, 'managed_by_hub');
+    const nodeTest = nodePush.test();
+    assert.equal(nodeTest.result, 'dropped');
+    assert.equal(nodeTest.reason, 'managed_by_hub');
+    const nodeSupervision = nodePush.sendTopicSupervision({ key: 'silenced-sup', threadId: 't-local', kind: 'summary', summary: 'Must not send' });
+    assert.equal(nodeSupervision?.result, 'dropped');
+    assert.equal(nodeSupervision?.reason, 'managed_by_hub');
+    const nodeSnooze = nodePush.snoozeWake('t-local', '2026-12-21T00:00:00.000Z');
+    assert.equal(nodeSnooze?.result, 'dropped');
+    assert.equal(nodeSnooze?.reason, 'managed_by_hub');
+    const nodeFeishuTest = await nodeFeishu.test();
+    assert.equal(nodeFeishuTest.result, 'dropped');
+    assert.equal(nodeFeishuTest.reason, 'managed_by_hub');
+    // Force a direct queue entry and invoke drain() to verify the lowest layer also refuses to send.
+    const forcedRecord = { key: 'forced-drain', at: new Date().toISOString(), kind: 'test' as const, threadId: null, title: 'Forced', result: 'queued' as const, reason: null };
+    (nodePush as any).queue.push({ record: forcedRecord, body: 'must not leave', settings: nodePush.getSettings() });
+    await (nodePush as any).drain();
+    assert.equal(forcedRecord.result, 'dropped');
+    assert.equal(forcedRecord.reason, 'managed_by_hub');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(fakeLark.sent.length, larkSentBeforeSilence);
+    assert.equal(fakeLark.replies.length, larkRepliesBeforeSilence);
+
     // 2. Follower node triggers approval.request -> hub pushes native approval card with hostLabel & remote URL
     const remoteThread = await nodeManager.createThread({ agent: 'scripted', cwd: nodeWork, title: 'Remote Deploy' });
     await nodeManager.startTurn(remoteThread.id, { text: 'please ask approval', fromUser: true });

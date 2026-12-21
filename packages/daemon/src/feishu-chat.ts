@@ -521,6 +521,9 @@ export class FeishuChat {
 
   /** Send the owner a line, so a person can see the path works before relying on it. */
   async test(): Promise<FeishuRecord> {
+    if (this.options.managedByHub) {
+      return this.record(randomUUID(), 'out', null, 'Calli', 'dropped', 'managed_by_hub');
+    }
     const owner = this.getSettings().owner;
     const record = this.record(randomUUID(), 'out', null, 'Calli', 'failed', owner ? null : 'owner_missing');
     if (!owner) return record;

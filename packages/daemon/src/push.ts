@@ -582,6 +582,64 @@ export class PushService {
     return `${hostLabel} · ${agent || 'Calli'}`;
   }
 
+  private remoteSubtitle(hostId?: string | null, hostLabel?: string, agent?: string): string | undefined {
+    const normalized = normalizeHostId(hostId);
+    return normalized ? this.remoteAgentLabel(this.remoteHostLabel(normalized, hostLabel), agent ?? 'Calli') : undefined;
+  }
+
+  private droppedByHub(kind: PushKind, key: string, threadId: string | null, title = 'Calli'): PushRecord {
+    const record: PushRecord = {
+      key,
+      at: new Date(this.now()).toISOString(),
+      kind,
+      threadId,
+      title,
+      result: 'dropped',
+      reason: 'managed_by_hub',
+    };
+    this.records.unshift(record);
+    this.records.splice(20);
+    this.dropped++;
+    return record;
+  }
+
+  private buildInteractionCard(
+    kind: 'approval' | 'question' | 'plan',
+    threadId: string,
+    threadTitle: string,
+    agent: string,
+    time: string,
+    openUrl: string,
+    privacyMode: boolean,
+    ev: StoredEvent,
+    requestId: string,
+    cachedRequest?: UserInputRequest,
+  ): { card: BuiltCard; askedSummary: string; nudgeTool: string } {
+    if (kind === 'approval') {
+      const toolTitle = String(ev.data.title ?? '');
+      const options = Array.isArray(ev.data.options) ? (ev.data.options as PermissionOption[]) : [];
+      const toolCall = (ev.data.toolCall && typeof ev.data.toolCall === 'object' ? ev.data.toolCall : {}) as Record<string, unknown>;
+      return {
+        card: buildApprovalCard({ approvalId: requestId, threadId, threadTitle, agent, time, toolTitle, options, toolCall, openUrl, privacyMode }),
+        askedSummary: privacyMode ? '' : toolTitle,
+        nudgeTool: toolTitle,
+      };
+    }
+    const req: UserInputRequest = cachedRequest ?? {
+      id: typeof ev.data.id === 'string' ? ev.data.id : undefined,
+      title: String(ev.data.title ?? ''),
+      kind: kind === 'plan' ? 'plan' : 'question',
+      plan: typeof ev.data.plan === 'string' ? ev.data.plan : undefined,
+      questions: Array.isArray(ev.data.questions) ? (ev.data.questions as UserInputRequest['questions']) : [],
+      dispatch: ev.data.dispatch as UserInputRequest['dispatch'],
+    };
+    return {
+      card: buildInputCard({ inputId: requestId, threadId, threadTitle, agent, time, request: req, openUrl, privacyMode }),
+      askedSummary: privacyMode ? '' : (kind === 'plan' ? (req.plan ?? req.title) : (req.questions[0]?.question ?? req.title)),
+      nudgeTool: '',
+    };
+  }
+
   private remoteOfflineToast(hostId: string, fallback?: string): CardCallbackResponse {
     const label = this.remoteHostLabel(hostId, fallback);
     return { toast: { type: 'warning', content: `目标机器 ${label} 当前离线，请稍后重试或到 Calli 查看` } };
@@ -1224,18 +1282,23 @@ export class PushService {
   }
 
   test(): PushRecord {
+    if (this.options.managedByHub) return this.droppedByHub('test', randomUUID(), null);
     return this.enqueue('test', null, randomUUID());
   }
 
   /** A snooze the person set has run out: they asked to be reminded, so the master switch is the only gate. */
   snoozeWake(threadId: string, wokeFrom: string): PushRecord | null {
-    if (this.stopped || !this.settings().enabled) return null;
+    if (this.stopped) return null;
+    if (this.options.managedByHub) return this.droppedByHub('snooze', `${threadId}:snooze:${wokeFrom}`, threadId, this.store.getThread(threadId)?.title ?? 'Calli');
+    if (!this.settings().enabled) return null;
     return this.enqueue('snooze', threadId, `${threadId}:snooze:${wokeFrom}`);
   }
 
   /** A deterministic digest is a hub message, not an agent notice. Respect the push master switch. */
   brief(kind: BriefKind, brief: PersonalBrief, key: string): PushRecord | null {
-    if (this.stopped || !this.settings().enabled) return null;
+    if (this.stopped) return null;
+    if (this.options.managedByHub) return this.droppedByHub(kind, key, null, brief.title);
+    if (!this.settings().enabled) return null;
     return this.enqueue(kind, null, key, undefined, brief);
   }
 
@@ -1263,7 +1326,9 @@ export class PushService {
     replyTarget?: ResearchReplySource | MentionDraftBriefMetadata,
     decision?: PushDecisionAction,
   ): PushRecord | null {
-    if (this.stopped || !this.settings().enabled) return null;
+    if (this.stopped) return null;
+    if (this.options.managedByHub) return this.droppedByHub('notice', key, assistantThreadId, title);
+    if (!this.settings().enabled) return null;
     const settings = this.settings(), now = this.now();
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
     this.records.unshift(record);
@@ -1359,7 +1424,9 @@ export class PushService {
     assistantThreadId: string | null,
     decision?: SuperagentBatchDecision,
   ): PushRecord | null {
-    if (this.stopped || !this.settings().enabled) return null;
+    if (this.stopped) return null;
+    if (this.options.managedByHub) return this.droppedByHub('notice', key, assistantThreadId, title);
+    if (!this.settings().enabled) return null;
     const settings = this.settings(), now = this.now();
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
     this.records.unshift(record);
@@ -1559,6 +1626,14 @@ export class PushService {
     summary: string;
   }): PushRecord | null {
     if (this.stopped) return null;
+    if (this.options.managedByHub) {
+      return this.droppedByHub(
+        input.kind === 'summary' ? 'notice' : 'confirmation',
+        input.key,
+        input.threadId,
+        this.store.getThread(input.threadId)?.title ?? 'Calli',
+      );
+    }
     const settings = this.settings();
     if (!settings.enabled) return null;
     if (input.kind === 'fallback' && !settings.waiting) return null;
@@ -1884,7 +1959,7 @@ export class PushService {
   // --- 30-Minute Agent Done Digest Window (Persona agent_digest.go) ---
 
   private async deliverAgentDoneNative(entry: PushDigestEntry, key: string, settings: PushSettings): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.options.managedByHub) return;
     const now = this.now();
     const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'done', threadId: entry.threadId, title: entry.threadTitle, result: 'queued', reason: null };
     this.records.unshift(record);
@@ -2065,6 +2140,7 @@ export class PushService {
     requestId: string,
     route?: FeishuTurnRoute,
   ): void {
+    if (this.stopped || this.options.managedByHub) return;
     const settings = this.settings();
     const now = this.now();
     const thread = this.store.getThread(threadId);
@@ -2085,51 +2161,9 @@ export class PushService {
       return;
     }
 
-    let card: BuiltCard;
-    let askedSummary = '';
-    let nudgeTool = '';
-
-    if (kind === 'approval') {
-      const toolTitle = String(ev.data.title ?? '');
-      const options = Array.isArray(ev.data.options) ? (ev.data.options as PermissionOption[]) : [];
-      const toolCall = (ev.data.toolCall && typeof ev.data.toolCall === 'object' ? ev.data.toolCall : {}) as Record<string, unknown>;
-      askedSummary = settings.privacyMode ? '' : toolTitle;
-      nudgeTool = toolTitle;
-      card = buildApprovalCard({
-        approvalId: requestId,
-        threadId,
-        threadTitle,
-        agent,
-        time,
-        toolTitle,
-        options,
-        toolCall,
-        openUrl,
-        privacyMode: settings.privacyMode,
-      });
-    } else {
-      const req: UserInputRequest = {
-        id: typeof ev.data.id === 'string' ? ev.data.id : undefined,
-        title: String(ev.data.title ?? ''),
-        kind: kind === 'plan' ? 'plan' : 'question',
-        plan: typeof ev.data.plan === 'string' ? ev.data.plan : undefined,
-        questions: Array.isArray(ev.data.questions) ? (ev.data.questions as UserInputRequest['questions']) : [],
-        dispatch: ev.data.dispatch as UserInputRequest['dispatch'],
-      };
-      askedSummary = settings.privacyMode
-        ? ''
-        : (kind === 'plan' ? (req.plan ?? req.title) : (req.questions[0]?.question ?? req.title));
-      card = buildInputCard({
-        inputId: requestId,
-        threadId,
-        threadTitle,
-        agent,
-        time,
-        request: req,
-        openUrl,
-        privacyMode: settings.privacyMode,
-      });
-    }
+    const { card, askedSummary, nudgeTool } = this.buildInteractionCard(
+      kind, threadId, threadTitle, agent, time, openUrl, settings.privacyMode, ev, requestId,
+    );
 
     const body = [
       `[Calli] ${labels[kind]} · ${threadTitle}`,
@@ -2189,9 +2223,7 @@ export class PushService {
 
     const resolvedBaseUrl = this.effectiveBaseUrl(s);
     const hostId = normalizeHostId(card.hostId);
-    const subtitle = hostId
-      ? this.remoteAgentLabel(this.remoteHostLabel(hostId, card.hostLabel), card.agent ?? 'Calli')
-      : undefined;
+    const subtitle = this.remoteSubtitle(hostId, card.hostLabel, card.agent);
     const grey = buildResolvedCard({
       threadTitle: card.threadTitle,
       kindLabel: card.kind === 'approval' ? '审批' : card.kind === 'plan' ? '计划' : '提问',
@@ -2348,7 +2380,7 @@ export class PushService {
     requestId: string,
     route?: FeishuTurnRoute,
   ): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.options.managedByHub) return;
     const thread = await this.fetchRemoteThread(hostId, threadId);
     if (this.stopped) return;
     if (requestId && this.resolvedIds.has(requestId)) return;
@@ -2377,50 +2409,9 @@ export class PushService {
       return;
     }
 
-    let card: BuiltCard;
-    let askedSummary = '';
-    let nudgeTool = '';
-    if (kind === 'approval') {
-      const toolTitle = String(ev.data.title ?? '');
-      const options = Array.isArray(ev.data.options) ? (ev.data.options as PermissionOption[]) : [];
-      const toolCall = (ev.data.toolCall && typeof ev.data.toolCall === 'object' ? ev.data.toolCall : {}) as Record<string, unknown>;
-      askedSummary = settings.privacyMode ? '' : toolTitle;
-      nudgeTool = toolTitle;
-      card = buildApprovalCard({
-        approvalId: requestId,
-        threadId,
-        threadTitle,
-        agent,
-        time,
-        toolTitle,
-        options,
-        toolCall,
-        openUrl,
-        privacyMode: settings.privacyMode,
-      });
-    } else {
-      const req: UserInputRequest = this.remoteInputRequests.get(requestId) ?? {
-        id: typeof ev.data.id === 'string' ? ev.data.id : undefined,
-        title: String(ev.data.title ?? ''),
-        kind: kind === 'plan' ? 'plan' : 'question',
-        plan: typeof ev.data.plan === 'string' ? ev.data.plan : undefined,
-        questions: Array.isArray(ev.data.questions) ? (ev.data.questions as UserInputRequest['questions']) : [],
-        dispatch: ev.data.dispatch as UserInputRequest['dispatch'],
-      };
-      askedSummary = settings.privacyMode
-        ? ''
-        : (kind === 'plan' ? (req.plan ?? req.title) : (req.questions[0]?.question ?? req.title));
-      card = buildInputCard({
-        inputId: requestId,
-        threadId,
-        threadTitle,
-        agent,
-        time,
-        request: req,
-        openUrl,
-        privacyMode: settings.privacyMode,
-      });
-    }
+    const { card, askedSummary, nudgeTool } = this.buildInteractionCard(
+      kind, threadId, threadTitle, agent, time, openUrl, settings.privacyMode, ev, requestId, this.remoteInputRequests.get(requestId),
+    );
 
     const body = [
       `[Calli] ${labels[kind]} · ${threadTitle}`,
@@ -2463,7 +2454,7 @@ export class PushService {
     notice?: string,
     errorMessage?: string,
   ): Promise<PushRecord | null> {
-    if (this.stopped) return null;
+    if (this.stopped || this.options.managedByHub) return null;
     const settings = this.settings();
     if (!settings.enabled) return null;
     const thread = await this.fetchRemoteThread(hostId, threadId);
@@ -2662,7 +2653,7 @@ export class PushService {
     end: NonNullable<ReturnType<typeof turnOutcome>>,
     route: FeishuTurnRoute,
   ): Promise<void> {
-    if (route.finalSent || this.stopped) return;
+    if (route.finalSent || this.stopped || this.options.managedByHub) return;
     route.finalSent = true;
     const settings = this.settings();
     const client = this.ensureNativeClient(settings);
@@ -2784,6 +2775,9 @@ export class PushService {
   ): PushRecord {
     const settings = this.settings(), now = this.now();
     const thread = threadId ? this.store.getThread(threadId) : null;
+    if (this.options.managedByHub) {
+      return this.droppedByHub(kind, key, threadId, brief?.title ?? thread?.title ?? 'Calli');
+    }
     const record: PushRecord = {
       key,
       at: new Date(now).toISOString(),
@@ -3014,7 +3008,7 @@ export class PushService {
     end: NonNullable<ReturnType<typeof turnOutcome>>,
     route: FeishuTurnRoute,
   ): Promise<void> {
-    if (route.finalSent || this.stopped) return;
+    if (route.finalSent || this.stopped || this.options.managedByHub) return;
     route.finalSent = true;
     const settings = this.settings();
     const client = this.ensureNativeClient(settings);
@@ -3131,6 +3125,15 @@ export class PushService {
 
   private async drain(): Promise<void> {
     if (this.working || this.stopped) return;
+    if (this.options.managedByHub) {
+      while (this.queue.length) {
+        const item = this.queue.shift()!;
+        item.record.result = 'dropped';
+        item.record.reason = 'managed_by_hub';
+        this.dropped++;
+      }
+      return;
+    }
     this.working = true;
     try {
       while (this.queue.length && !this.stopped) {
@@ -3173,9 +3176,7 @@ export class PushService {
                 const openHostId = normalizeHostId(openCardMeta.hostId ?? item.hostId);
                 if (this.resolvedIds.has(openCardMeta.requestId)) {
                   const immediateBaseUrl = this.effectiveBaseUrl(settings);
-                  const subtitle = openHostId
-                    ? this.remoteAgentLabel(this.remoteHostLabel(openHostId, openCardMeta.hostLabel), openCardMeta.agent ?? 'Calli')
-                    : undefined;
+                  const subtitle = this.remoteSubtitle(openHostId, openCardMeta.hostLabel, openCardMeta.agent);
                   const grey = buildResolvedCard({
                     threadTitle: openCardMeta.threadTitle,
                     kindLabel: openCardMeta.kind === 'approval' ? '审批' : openCardMeta.kind === 'plan' ? '计划' : '提问',
@@ -3527,9 +3528,7 @@ export class PushService {
     const openCard = this.openCards.get(id);
     const threadId = openCard?.threadId ?? (kind === 'resume' ? id : null);
     const cardHostId = normalizeHostId(openCard?.hostId ?? (kind === 'resume' ? (parsed.value.host || null) : null));
-    const cardSubtitle = cardHostId
-      ? this.remoteAgentLabel(this.remoteHostLabel(cardHostId, openCard?.hostLabel), openCard?.agent ?? 'Calli')
-      : undefined;
+    const cardSubtitle = this.remoteSubtitle(cardHostId, openCard?.hostLabel, openCard?.agent);
     const threadTitle = openCard?.threadTitle ?? (threadId && !cardHostId ? this.store.getThread(threadId)?.title : null) ?? 'Calli';
     const callbackBaseUrl = this.effectiveBaseUrl(s);
     const openUrl = this.signedOwnerUrl(
@@ -4047,6 +4046,7 @@ export class PushService {
     body: string,
     opts: { key: string; tone?: 'info' | 'warning'; tag?: string; threadId?: string; hostId?: string | null; action?: { label: string; value: Record<string, unknown> }; openUrl?: string } = { key: 'notice' },
   ): Promise<void> {
+    if (this.options.managedByHub) return;
     const s = this.settings();
     const client = this.ensureNativeClient(s);
     if (!client) return;
@@ -4262,6 +4262,7 @@ export class PushService {
   }
 
   private async sendCommandAck(msg: ParsedDmMessage, threadId: string, text: string): Promise<void> {
+    if (this.options.managedByHub) return;
     const client = this.ensureNativeClient(this.settings());
     if (!client) return;
     const inThread = msg.chatType === 'group' && Boolean(msg.threadId);
@@ -4548,9 +4549,7 @@ export class PushService {
         this.saveOpenCards();
         this.remoteInputRequests.delete(card.requestId);
         const nudgeBaseUrl = this.effectiveBaseUrl(s);
-        const subtitle = cardHostId
-          ? this.remoteAgentLabel(this.remoteHostLabel(cardHostId, card.hostLabel), card.agent ?? 'Calli')
-          : undefined;
+        const subtitle = this.remoteSubtitle(cardHostId, card.hostLabel, card.agent);
         const grey = buildResolvedCard({
           threadTitle: card.threadTitle,
           kindLabel: card.kind === 'approval' ? '审批' : card.kind === 'plan' ? '计划' : '提问',
