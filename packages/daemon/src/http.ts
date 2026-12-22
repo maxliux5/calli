@@ -1780,7 +1780,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         if (parts[4] === 'collect' && !parts[5] && method === 'POST') {
           const body = await readJson(req).catch(() => ({}));
           const sourceId = typeof body.sourceId === 'string' && body.sourceId.trim() ? body.sourceId.trim() : undefined;
-          return sendJson(res, 200, manager.goalLoop.collectSignals(threadId, sourceId ? { sourceId } : {}));
+          return sendJson(res, 200, await manager.goalLoop.collectSignals(threadId, sourceId ? { sourceId } : {}));
         }
         if (parts[4] === 'suggestions' && !parts[5] && method === 'POST') {
           const result = manager.goalLoop.addSuggestion(threadId, await readJson(req));

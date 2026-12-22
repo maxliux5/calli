@@ -1,11 +1,20 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
+import {
+  isNoiseText,
+  triageCandidates,
+  type GoalSuggestionRisk,
+  type GoalTriageMode,
+  type TriageCandidate,
+} from './goal-loop-triage.js';
 import type { Store } from './store.js';
 import type { ThreadRecord } from './store.js';
+
+export type { GoalSuggestionRisk, GoalTriageMode } from './goal-loop-triage.js';
 
 function clip(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
@@ -45,6 +54,10 @@ const MAX_ATTEMPTS_LIMIT = 10;
 const DEFAULT_TRACE_RSI_HOURS = 24;
 const DEFAULT_GIT_SINCE_DAYS = 7;
 const DEFAULT_GIT_MAX_ITEMS = 10;
+const MAX_FEISHU_MESSAGES = 40;
+const FEISHU_COLLECT_TIMEOUT_MS = 15_000;
+const VERIFY_CMD_TIMEOUT_MS = 120_000;
+const VERIFY_CMD_MAX_BUFFER = 512 * 1024;
 const UNRESOLVED_APPROVAL_MS = 30 * 60_000;
 const SAFE_THREAD_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_ITEM_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -87,6 +100,8 @@ export interface GoalSuggestion {
   sourceLabel: string;
   evidence: string;
   priority: GoalSuggestionPriority;
+  risk?: GoalSuggestionRisk;
+  triageNote?: string;
   status: GoalSuggestionStatus;
   fingerprint: string;
   adoptedItemId?: string;
@@ -129,8 +144,43 @@ export interface GoalLoopRecord {
 export interface CollectSignalsResult {
   collected: number;
   skippedDuplicates: number;
+  filteredNoise: number;
+  mergedDuplicates: number;
+  triageMode: GoalTriageMode;
   errors: Array<{ sourceId: string; error: string }>;
   goalLoop: GoalLoopRecord;
+}
+
+export interface FeishuChatMessage {
+  id: string;
+  text: string;
+  sender?: string | null;
+  senderType?: string | null;
+  msgType?: string | null;
+  at?: string | null;
+  deleted?: boolean;
+}
+
+export type FeishuCollector = (input: {
+  chatId: string;
+  since?: string;
+  query?: string;
+  source: GoalSignalSource;
+}) => Promise<FeishuChatMessage[]>;
+
+export interface VerifyCommandResult {
+  exitCode: number;
+  stdout?: string;
+  stderr?: string;
+  timedOut?: boolean;
+}
+
+export type VerifyRunner = (cmd: string, cwd: string) => Promise<VerifyCommandResult>;
+
+export interface GoalLoopOptions {
+  feishuCollector?: FeishuCollector;
+  verifyRunner?: VerifyRunner;
+  triageTimeoutMs?: number;
 }
 
 export type GoalLoopAction = 'start' | 'step' | 'pause' | 'resume' | 'clear';
@@ -149,6 +199,13 @@ export interface GoalLoopHost {
   getThread(id: string): ThreadRecord;
   subscribe(listener: (ev: StoredEvent) => void): () => void;
   emitGoalLoopUpdated(threadId: string, goalLoop: GoalLoopRecord | null): void;
+  askOnce?: (
+    agent: string,
+    text: string,
+    opts?: { model?: string | null; title?: string; timeoutMs?: number; recordPrompt?: boolean },
+  ) => Promise<string>;
+  listAgents?: () => Promise<Array<{ id: string; available?: boolean; capabilities?: { modelSwitch?: boolean } }>>;
+  listModels?: (agent: string) => Promise<Array<{ id: string; label?: string }>>;
   topicSupervision: {
     spawn(owner: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
     dispatchSettings(): { global: { agent: string; model: string | null; effort: string | null } | null; threads: Record<string, { agent: string; model: string | null; effort: string | null }> };
@@ -257,9 +314,11 @@ export function renderGoalLoopMarkdown(loop: GoalLoopRecord): string {
     lines.push('', '## Suggestions', '');
     for (const sug of loop.suggestions) {
       const adopted = sug.adoptedItemId ? ` -> \`${sug.adoptedItemId}\`` : '';
-      lines.push(`- [${sug.status}] **${sug.id}** [${sug.priority}] ${sug.title} — ${sug.sourceLabel}${adopted}`);
+      const risk = sug.risk === 'needs_human' ? ' [needs_human]' : '';
+      lines.push(`- [${sug.status}] **${sug.id}** [${sug.priority}]${risk} ${sug.title} — ${sug.sourceLabel}${adopted}`);
       if (sug.detail) lines.push(`  - Detail: ${sug.detail.replace(/\n+/g, ' ')}`);
       if (sug.evidence) lines.push(`  - Evidence: ${sug.evidence.replace(/\n+/g, ' ')}`);
+      if (sug.triageNote) lines.push(`  - Triage: ${sug.triageNote.replace(/\n+/g, ' ')}`);
     }
   }
   lines.push('');
@@ -708,6 +767,202 @@ function digestOf(block: string): string {
   return createHash('sha256').update(block).digest('hex').slice(0, 16);
 }
 
+function feishuContentText(value: unknown): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try { return feishuContentText(JSON.parse(trimmed)); } catch { return value; }
+    }
+    return value;
+  }
+  if (Array.isArray(value)) return value.map(feishuContentText).filter(Boolean).join(' ');
+  if (!value || typeof value !== 'object') return '';
+  const row = value as Record<string, unknown>;
+  if (typeof row.text === 'string') return row.text;
+  if (typeof row.title === 'string' && Array.isArray(row.content)) {
+    return `${row.title} ${feishuContentText(row.content)}`.trim();
+  }
+  if (row.content !== undefined) return feishuContentText(row.content);
+  if (row.zh_cn || row.en_us || row.ja_jp) return feishuContentText(row.zh_cn ?? row.en_us ?? row.ja_jp);
+  if (typeof row.image_key === 'string') return `[Image:${row.image_key}]`;
+  return '';
+}
+
+function parseFeishuMessageRows(rawJson: string): FeishuChatMessage[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (err) {
+    throw new Error(`invalid lark-cli JSON output: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const root = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
+  if (root.ok === false || (typeof root.code === 'number' && root.code !== 0)) {
+    const errObj = root.error && typeof root.error === 'object' ? (root.error as Record<string, unknown>) : null;
+    const msg = String(errObj?.message ?? root.msg ?? root.error ?? `lark-cli error ${String(root.code ?? '')}`).trim();
+    throw new Error(`lark-cli returned error: ${clip(msg, 240)}`);
+  }
+  const data = (root.data && typeof root.data === 'object' ? root.data : root) as Record<string, unknown>;
+  const rows: unknown[] = Array.isArray(data)
+    ? data
+    : Array.isArray(data.messages)
+      ? data.messages
+      : Array.isArray(data.items)
+        ? data.items
+        : Array.isArray(data.message_list)
+          ? data.message_list
+          : [];
+  const out: FeishuChatMessage[] = [];
+  for (const entry of rows) {
+    if (!entry || typeof entry !== 'object') continue;
+    const outer = entry as Record<string, unknown>;
+    const nested = outer.message && typeof outer.message === 'object' && !Array.isArray(outer.message)
+      ? (outer.message as Record<string, unknown>)
+      : null;
+    const row = nested ? { ...outer, ...nested } : outer;
+    const id = String(row.message_id ?? row.id ?? '').trim();
+    if (!id) continue;
+    const senderObj = (row.sender && typeof row.sender === 'object' ? row.sender : {}) as Record<string, unknown>;
+    const senderType = typeof senderObj.sender_type === 'string'
+      ? senderObj.sender_type
+      : typeof row.sender_type === 'string'
+        ? row.sender_type
+        : null;
+    const sender = typeof row.sender_name === 'string'
+      ? row.sender_name
+      : typeof senderObj.name === 'string'
+        ? senderObj.name
+        : typeof senderObj.id === 'string'
+          ? senderObj.id
+          : null;
+    const msgType = typeof row.msg_type === 'string'
+      ? row.msg_type
+      : typeof row.type === 'string'
+        ? row.type
+        : null;
+    const bodyObj = (row.body && typeof row.body === 'object' ? row.body : {}) as Record<string, unknown>;
+    const text = feishuContentText(row.content ?? bodyObj.content ?? row.text ?? '').trim();
+    const rawTime = row.create_time ?? row.created_at ?? row.timestamp;
+    let at: string | null = null;
+    if (rawTime !== undefined && rawTime !== null && rawTime !== '') {
+      const n = Number(rawTime);
+      const d = new Date(Number.isFinite(n) ? n * (n < 1e11 ? 1000 : 1) : String(rawTime));
+      if (Number.isFinite(d.getTime())) at = d.toISOString();
+    }
+    out.push({ id, text, sender, senderType, msgType, at, deleted: row.deleted === true });
+  }
+  return out;
+}
+
+function defaultFeishuCollector(input: { chatId: string; since?: string }): Promise<FeishuChatMessage[]> {
+  const args = [
+    'im', '+chat-messages-list',
+    '--as', 'user',
+    '--chat-id', input.chatId,
+    '--page-size', '50',
+    '--order', 'desc',
+    '--no-reactions',
+    '--format', 'json',
+    ...(input.since ? ['--start', input.since] : []),
+  ];
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      'lark-cli',
+      args,
+      { timeout: FEISHU_COLLECT_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = String(stderr ?? '').trim() || err.message;
+          rejectPromise(new Error(`lark-cli failed: ${clip(detail, 240)}`));
+          return;
+        }
+        try {
+          resolvePromise(parseFeishuMessageRows(String(stdout ?? '')));
+        } catch (parseErr) {
+          rejectPromise(parseErr);
+        }
+      },
+    );
+  });
+}
+
+function matchesFeishuQuery(text: string, query?: string): boolean {
+  if (!query || !query.trim()) return true;
+  const hay = text.toLocaleLowerCase();
+  const terms = query.split(/[\s,，/|]+/).map((s) => s.trim().toLocaleLowerCase()).filter(Boolean);
+  if (!terms.length) return true;
+  return terms.some((term) => hay.includes(term));
+}
+
+function isBotOrPlaceholderFeishuMessage(msg: FeishuChatMessage): boolean {
+  if (msg.deleted) return true;
+  const msgType = (msg.msgType ?? '').toLowerCase();
+  if (msgType === 'sticker' || msgType === 'system' || msgType === 'interactive') return true;
+  const senderType = (msg.senderType ?? '').toLowerCase();
+  if (senderType === 'app' || senderType === 'bot') return true;
+  return isNoiseText(msg.text);
+}
+
+async function collectFeishuChatCandidates(
+  source: GoalSignalSource,
+  collector: FeishuCollector,
+): Promise<CandidateSuggestion[]> {
+  const chatId = source.config.chatId;
+  if (!chatId) throw new Error('feishu_chat source is missing chatId');
+  const query = source.config.query?.trim() || undefined;
+  const since = source.lastCollectedAt || undefined;
+  const messages = await collector({ chatId, since, query, source });
+  const candidates: CandidateSuggestion[] = [];
+  for (const msg of messages) {
+    if (!msg.id) continue;
+    if (isBotOrPlaceholderFeishuMessage(msg)) continue;
+    if (!matchesFeishuQuery(msg.text, query)) continue;
+    const text = msg.text.trim();
+    const firstLine = text.split('\n').map((l) => l.trim()).find(Boolean) ?? text;
+    const detailPrefix = msg.sender ? `${msg.sender}: ` : '';
+    const evidenceParts = [`feishu:${chatId}:${msg.id}`, msg.at ?? ''].filter(Boolean);
+    candidates.push({
+      title: clip(firstLine, 120),
+      detail: clip(`${detailPrefix}${text}`, MAX_DETAIL_CHARS),
+      evidence: clip(evidenceParts.join(' @ '), MAX_EVIDENCE_CHARS),
+      priority: 'medium',
+      fingerprint: `feishu_chat:${source.id}:${msg.id}`,
+    });
+    if (candidates.length >= MAX_FEISHU_MESSAGES) break;
+  }
+  return candidates;
+}
+
+function defaultVerifyRunner(cmd: string, cwd: string): Promise<VerifyCommandResult> {
+  return new Promise((resolvePromise) => {
+    execFile(
+      '/bin/sh',
+      ['-c', cmd],
+      { cwd, timeout: VERIFY_CMD_TIMEOUT_MS, maxBuffer: VERIFY_CMD_MAX_BUFFER },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolvePromise({ exitCode: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+          return;
+        }
+        const execErr = err as { code?: number | string; killed?: boolean; signal?: string; message?: string };
+        const timedOut = Boolean(execErr.killed && execErr.signal === 'SIGTERM');
+        const exitCode = typeof execErr.code === 'number' ? execErr.code : 1;
+        resolvePromise({
+          exitCode,
+          stdout: String(stdout ?? ''),
+          stderr: String(stderr ?? '') || execErr.message || '',
+          timedOut,
+        });
+      },
+    );
+  });
+}
+
+function summarizeVerifyFailure(result: VerifyCommandResult): string {
+  const raw = (result.stderr?.trim() || result.stdout?.trim() || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return '';
+  return raw.length <= 300 ? raw : `…${raw.slice(-299)}`;
+}
+
 /**
  * Externalized Goal Loop engine: stores structured goal + todo state in SQLite (`goal_loops`)
  * plus a read-only Markdown mirror under `<dataDir>/goals/<threadId>.md` (never writing into
@@ -716,6 +971,7 @@ function digestOf(block: string): string {
 export class GoalLoopEngine {
   private unsubscribe: (() => void) | null = null;
   private readonly workers = new Map<string, { ownerThreadId: string; itemId: string }>();
+  private readonly verifying = new Set<string>();
   private readonly stepping = new Set<string>();
   private readonly advanceTimers = new Map<string, NodeJS.Timeout>();
   private readonly injectedDigests = new Map<string, string>();
@@ -725,10 +981,19 @@ export class GoalLoopEngine {
   constructor(
     private readonly store: Store,
     private readonly host: GoalLoopHost,
+    private readonly options: GoalLoopOptions = {},
   ) {}
 
   setAlertHandler(handler: ((alert: GoalLoopAlertPayload) => void) | null): void {
     this.onAlert = handler;
+  }
+
+  setVerifyRunner(runner: VerifyRunner | null): void {
+    this.options.verifyRunner = runner ?? undefined;
+  }
+
+  setFeishuCollector(collector: FeishuCollector | null): void {
+    this.options.feishuCollector = collector ?? undefined;
   }
 
   start(): void {
@@ -1125,8 +1390,11 @@ export class GoalLoopEngine {
     return { duplicate: false, suggestion, goalLoop: saved };
   }
 
-  /** Collects signals read-only across enabled sources (or one sourceId) into the suggestions pool. */
-  collectSignals(threadId: string, opts: { sourceId?: string } = {}): CollectSignalsResult {
+  /** Collects signals read-only across enabled sources (or one sourceId), triages noise/duplicates, and writes suggestions. */
+  async collectSignals(
+    threadId: string,
+    opts: { sourceId?: string; feishuCollector?: FeishuCollector } = {},
+  ): Promise<CollectSignalsResult> {
     const loop = this.requireLoop(threadId);
     const targetSources = opts.sourceId
       ? loop.sources.filter((s) => s.id === opts.sourceId)
@@ -1136,9 +1404,10 @@ export class GoalLoopEngine {
     }
 
     const existingFingerprints = new Set(loop.suggestions.map((s) => s.fingerprint));
-    const added: GoalSuggestion[] = [];
-    let skippedDuplicates = 0;
+    const rawCandidates: TriageCandidate[] = [];
+    const okSources: GoalSignalSource[] = [];
     const errors: Array<{ sourceId: string; error: string }> = [];
+    const feishuCollector = opts.feishuCollector ?? this.options.feishuCollector ?? defaultFeishuCollector;
     const now = new Date().toISOString();
 
     for (const source of targetSources) {
@@ -1149,43 +1418,23 @@ export class GoalLoopEngine {
         } else if (source.kind === 'git_repo') {
           candidates = collectGitRepoCandidates(source);
         } else if (source.kind === 'feishu_chat') {
-          if (!source.config.chatId) {
-            throw new Error('feishu_chat source is missing chatId');
-          }
-          // Anchor-only: external push/CLI fills suggestions without unsolicited network calls.
-          candidates = [];
+          candidates = await collectFeishuChatCandidates(source, feishuCollector);
         } else {
           candidates = [];
         }
 
-        let sourceAdded = 0;
         for (const cand of candidates) {
-          if (existingFingerprints.has(cand.fingerprint)) {
-            skippedDuplicates += 1;
-            continue;
-          }
-          existingFingerprints.add(cand.fingerprint);
-          const suggestion: GoalSuggestion = {
-            id: nextSuggestionId([...loop.suggestions, ...added]),
-            title: cand.title,
-            detail: cand.detail,
+          rawCandidates.push({
+            ...cand,
             sourceId: source.id,
             sourceKind: source.kind,
             sourceLabel: source.label,
-            evidence: cand.evidence,
-            priority: cand.priority,
-            status: 'new',
-            fingerprint: cand.fingerprint,
-            createdAt: now,
-            updatedAt: now,
-          };
-          added.push(suggestion);
-          sourceAdded += 1;
+          });
         }
         source.lastCollectedAt = now;
-        source.lastCount = sourceAdded;
         delete source.lastError;
         source.updatedAt = now;
+        okSources.push(source);
       } catch (err) {
         const message = clip(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS);
         source.lastCollectedAt = now;
@@ -1196,13 +1445,66 @@ export class GoalLoopEngine {
       }
     }
 
+    const triageResult = await triageCandidates(
+      rawCandidates,
+      {
+        objective: loop.objective,
+        doneWhen: loop.doneWhen,
+        items: loop.items.map((i) => ({ id: i.id, title: i.title, status: i.status })),
+        suggestions: loop.suggestions.slice(0, 30).map((s) => ({ title: s.title, status: s.status })),
+      },
+      existingFingerprints,
+      {
+        askOnce: this.host.askOnce?.bind(this.host),
+        listAgents: this.host.listAgents?.bind(this.host),
+        listModels: this.host.listModels?.bind(this.host),
+        getAutotitleSettings: () => this.store.hubSetting<{ agent: string | null; model: string | null }>('autotitle', { agent: null, model: null }),
+      },
+      { timeoutMs: this.options.triageTimeoutMs },
+    );
+
+    const added: GoalSuggestion[] = [];
+    const addedPerSource = new Map<string, number>();
+    for (const cand of triageResult.accepted) {
+      const suggestion: GoalSuggestion = {
+        id: nextSuggestionId([...loop.suggestions, ...added]),
+        title: cand.title,
+        detail: cand.detail,
+        sourceId: cand.sourceId,
+        sourceKind: cand.sourceKind,
+        sourceLabel: cand.sourceLabel,
+        evidence: cand.evidence,
+        priority: cand.priority,
+        ...(cand.risk ? { risk: cand.risk } : {}),
+        ...(cand.triageNote ? { triageNote: cand.triageNote } : {}),
+        status: 'new',
+        fingerprint: cand.fingerprint,
+        createdAt: now,
+        updatedAt: now,
+      };
+      added.push(suggestion);
+      addedPerSource.set(cand.sourceId, (addedPerSource.get(cand.sourceId) ?? 0) + 1);
+    }
+
+    for (const source of okSources) {
+      source.lastCount = addedPerSource.get(source.id) ?? 0;
+    }
+
     if (added.length) {
       loop.suggestions = pruneSuggestions([...added, ...loop.suggestions], MAX_SUGGESTIONS);
       this.injectedDigests.delete(threadId);
     }
     loop.updatedAt = now;
     const saved = this.persist(loop);
-    return { collected: added.length, skippedDuplicates, errors, goalLoop: saved };
+    return {
+      collected: added.length,
+      skippedDuplicates: triageResult.skippedDuplicates,
+      filteredNoise: triageResult.filteredNoise,
+      mergedDuplicates: triageResult.mergedDuplicates,
+      triageMode: triageResult.triageMode,
+      errors,
+      goalLoop: saved,
+    };
   }
 
   adoptSuggestion(
@@ -1563,7 +1865,42 @@ export class GoalLoopEngine {
         this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, extractEvidenceSummary(rawText) || 'worker reported failure');
         return;
       }
-      this.settleWorkerSuccess(ref.ownerThreadId, ref.itemId, extractEvidenceSummary(rawText));
+      const evidence = extractEvidenceSummary(rawText);
+      const loop = this.get(ref.ownerThreadId);
+      const item = loop?.items.find((i) => i.id === ref.itemId);
+      if (item?.verifyCmd && item.verifyCmd.trim()) {
+        const verifyKey = `${ref.ownerThreadId}:${ref.itemId}:${ev.threadId}`;
+        if (this.verifying.has(verifyKey)) return;
+        this.verifying.add(verifyKey);
+        const workerCwd = this.store.getThread(ev.threadId)?.cwd
+          ?? this.store.getThread(ref.ownerThreadId)?.cwd
+          ?? process.cwd();
+        const runner = this.options.verifyRunner ?? defaultVerifyRunner;
+        void runner(item.verifyCmd, workerCwd)
+          .then((result) => {
+            if (this.disposed) return;
+            if (!result.timedOut && result.exitCode === 0) {
+              const verifiedEvidence = evidence ? `${evidence} | [verify ok]` : '[verify ok]';
+              this.settleWorkerSuccess(ref.ownerThreadId, ref.itemId, verifiedEvidence);
+              return;
+            }
+            const detail = summarizeVerifyFailure(result);
+            const msg = result.timedOut
+              ? `verify timed out${detail ? `: ${detail}` : ''}`
+              : `verify failed (exit ${result.exitCode})${detail ? `: ${detail}` : ''}`;
+            this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, msg);
+          })
+          .catch((err) => {
+            if (this.disposed) return;
+            const msg = clip(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS);
+            this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, `verify failed: ${msg}`);
+          })
+          .finally(() => {
+            this.verifying.delete(verifyKey);
+          });
+        return;
+      }
+      this.settleWorkerSuccess(ref.ownerThreadId, ref.itemId, evidence);
       return;
     }
 

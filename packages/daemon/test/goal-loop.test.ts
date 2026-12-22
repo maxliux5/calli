@@ -233,6 +233,7 @@ test('auto-advances structured todos via clean worker branches, writes mirror ou
     },
   });
   try {
+    h.manager.goalLoop.setVerifyRunner(async () => ({ exitCode: 0 }));
     const thread = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: 'Main Goal' });
 
     // Create goal loop with dependency: t2 depends on t1, t3 depends on t2.
@@ -557,6 +558,7 @@ test('signal sources validate config, collect trace_rsi & git_repo read-only, de
       config: { chatId: 'oc_demo_123', query: 'bug' },
     });
     assert.equal(sChat.status, 201);
+    h.manager.goalLoop.setFeishuCollector(async () => []);
 
     // Update source (toggle label/enabled check).
     const patched = await h.req('PATCH', `/api/threads/${thread.id}/goal-loop/sources/${badId}`, { label: 'Missing Repo Renamed' });

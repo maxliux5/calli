@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { Api, GoalLoopRecord, Thread } from '../src/api';
 import { ComposerMenu } from '../src/components/ComposerMenu';
 import { composerGoalLoopAction } from '../src/components/Composer';
-import { GoalLoopCard, GoalLoopDialog, GoalLoopPanel, GoalLoopSourceDialog, goalLoopNewSuggestions, goalLoopProgress, pageGoalLoopEntry } from '../src/components/GoalCard';
+import { GoalLoopCard, GoalLoopDialog, GoalLoopPanel, GoalLoopSourceDialog, formatGoalLoopCollectNotice, goalLoopNewSuggestions, goalLoopProgress, pageGoalLoopEntry } from '../src/components/GoalCard';
 import { IconCheck, IconTarget } from '../src/components/icons';
 import { setLocale, t } from '../src/i18n';
 
@@ -423,4 +423,74 @@ test('composerGoalLoopAction provides distinct create/edit labels and searchable
 
   const edit = composerGoalLoopAction({ active: true, onOpen: () => undefined });
   assert.equal(edit.label, t('goalLoop.edit'));
+});
+
+test('GoalLoopCard displays needs_human badge only for risky suggestions and formats triage collect notice', () => {
+  setLocale('zh');
+  const triagedLoop: GoalLoopRecord = {
+    ...sampleLoopWithSignals,
+    suggestions: [
+      {
+        ...sampleLoopWithSignals.suggestions![0]!,
+        id: 'sg-risk',
+        title: '重构主界面视觉层次',
+        risk: 'needs_human',
+        triageNote: '涉及 UI 审美取舍',
+      },
+      {
+        ...sampleLoopWithSignals.suggestions![1]!,
+        id: 'sg-routine',
+        title: '修复分页参数越界',
+        risk: 'routine',
+      },
+    ],
+  };
+
+  const notice = formatGoalLoopCollectNotice({
+    collected: 2,
+    skippedDuplicates: 0,
+    filteredNoise: 5,
+    mergedDuplicates: 1,
+  });
+  assert.equal(notice, '新增 2 条 · 过滤 5 条噪音 · 合并 1 条重复');
+
+  const noticeOnlyNoise = formatGoalLoopCollectNotice({
+    collected: 2,
+    skippedDuplicates: 0,
+    filteredNoise: 5,
+    mergedDuplicates: 0,
+  });
+  assert.equal(noticeOnlyNoise, '新增 2 条 · 过滤 5 条噪音');
+
+  const noticePlain = formatGoalLoopCollectNotice({
+    collected: 2,
+    skippedDuplicates: 3,
+    filteredNoise: 0,
+    mergedDuplicates: 0,
+  });
+  assert.equal(noticePlain, '新增 2，跳过重复 3');
+
+  const html = renderToStaticMarkup(
+    createElement(GoalLoopCard, {
+      loop: triagedLoop,
+      defaultOpen: true,
+      defaultTab: 'suggestions',
+      notice,
+      onAction: () => undefined,
+      onAddItem: () => undefined,
+      onUpdateItem: () => undefined,
+      onDeleteItem: () => undefined,
+      onCollect: () => undefined,
+    }),
+  );
+  assert.match(html, /新增 2 条 · 过滤 5 条噪音 · 合并 1 条重复/);
+  assert.equal((html.match(/goal-loop-risk needs-human/g) ?? []).length, 1);
+  assert.match(html, /需拍板/);
+  assert.match(html, /title="涉及 UI 审美取舍"/);
+
+  setLocale('en');
+  assert.equal(
+    formatGoalLoopCollectNotice({ collected: 2, skippedDuplicates: 0, filteredNoise: 5, mergedDuplicates: 1 }),
+    'Added 2 · filtered 5 noise · merged 1 duplicate',
+  );
 });

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type {
   Api,
   GoalLoopAction,
+  GoalLoopCollectResult,
   GoalLoopItem,
   GoalLoopRecord,
   GoalSignalSourceConfig,
@@ -209,6 +210,21 @@ function suggestionPriorityLabel(priority: GoalSuggestionPriority): string {
     low: t('goalLoop.priority.low'),
   };
   return map[priority];
+}
+
+/** Formats collection feedback compactly, showing noise/merge counts only when triage acted. */
+export function formatGoalLoopCollectNotice(
+  res: Pick<GoalLoopCollectResult, 'collected' | 'skippedDuplicates' | 'filteredNoise' | 'mergedDuplicates'>,
+): string {
+  const filtered = res.filteredNoise ?? 0;
+  const merged = res.mergedDuplicates ?? 0;
+  if (filtered <= 0 && merged <= 0) {
+    return t('goalLoop.collectResult', res.collected, res.skippedDuplicates);
+  }
+  const parts = [t('goalLoop.collectAdded', res.collected)];
+  if (filtered > 0) parts.push(t('goalLoop.collectFilteredNoise', filtered));
+  if (merged > 0) parts.push(t('goalLoop.collectMerged', merged));
+  return parts.join(' · ');
 }
 
 export interface GoalLoopCardProps {
@@ -551,10 +567,15 @@ export function GoalLoopCard({
                   {newSuggestions.map((sug) => (
                     <li key={sug.id} className="goal-loop-sug-item">
                       <div className="goal-loop-sug-main">
-                        <div className="goal-loop-sug-head">
+                        <div className="goal-loop-sug-head" title={sug.triageNote || undefined}>
                           <span className={`goal-loop-priority ${sug.priority}`}>
                             {suggestionPriorityLabel(sug.priority)}
                           </span>
+                          {sug.risk === 'needs_human' && (
+                            <span className="goal-loop-risk needs-human">
+                              {t('goalLoop.riskNeedsHuman')}
+                            </span>
+                          )}
                           <span className="goal-loop-sug-source">{sug.sourceLabel}</span>
                           <span className="goal-loop-sug-title">{sug.title}</span>
                         </div>
@@ -905,7 +926,7 @@ export function GoalLoopPanel({
           void api.collectGoalLoopSignals(threadId)
             .then((res) => {
               onChange(res.goalLoop);
-              setNotice(t('goalLoop.collectResult', res.collected, res.skippedDuplicates));
+              setNotice(formatGoalLoopCollectNotice(res));
             })
             .catch(onError)
             .finally(() => setBusy(false));

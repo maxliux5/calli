@@ -590,6 +590,7 @@ export type GoalLoopItemStatus = 'pending' | 'running' | 'done' | 'blocked' | 's
 export type GoalLoopAction = 'start' | 'step' | 'pause' | 'resume' | 'clear';
 export type GoalSignalSourceKind = 'trace_rsi' | 'git_repo' | 'feishu_chat' | 'webhook' | 'manual';
 export type GoalSuggestionPriority = 'high' | 'medium' | 'low';
+export type GoalSuggestionRisk = 'routine' | 'needs_human';
 export type GoalSuggestionStatus = 'new' | 'adopted' | 'dismissed';
 
 export interface GoalSignalSourceConfig {
@@ -624,6 +625,8 @@ export interface GoalSuggestion {
   sourceLabel: string;
   evidence: string;
   priority: GoalSuggestionPriority;
+  risk?: GoalSuggestionRisk;
+  triageNote?: string;
   status: GoalSuggestionStatus;
   fingerprint: string;
   adoptedItemId?: string;
@@ -634,6 +637,9 @@ export interface GoalSuggestion {
 export interface GoalLoopCollectResult {
   collected: number;
   skippedDuplicates: number;
+  filteredNoise?: number;
+  mergedDuplicates?: number;
+  triageMode?: 'model' | 'rule_fallback' | 'skipped';
   errors: Array<{ sourceId: string; error: string }>;
   goalLoop: GoalLoopRecord;
 }
