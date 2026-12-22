@@ -798,3 +798,133 @@ test('GoalLoopEngine only emits alerts when entering blocked or done and dedupli
     await h.close(true);
   }
 });
+
+test('Quint/TLC counterexample regressions: clear/pause during spawn, stale verifyCmd, restart recovery, and silent deadlock', async () => {
+  const h = await setupHarness({
+    async onTurn(_sess, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: 'worker done' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  try {
+    // 1) clear() during await spawn() must NOT resurrect the deleted GoalLoop.
+    const tClear = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: 'Clear Race' });
+    h.manager.goalLoop.put(tClear.id, { objective: 'Clear race', autoAdvance: false, items: [{ id: 't1', title: 'Step 1' }] });
+    const origSpawn = h.manager.topicSupervision.spawn.bind(h.manager.topicSupervision);
+    let releaseClearSpawn!: () => void;
+    const clearGate = new Promise<void>((r) => { releaseClearSpawn = r; });
+    h.manager.topicSupervision.spawn = (async (owner: string, input: Record<string, unknown>) => {
+      await clearGate;
+      return origSpawn(owner, input);
+    }) as typeof h.manager.topicSupervision.spawn;
+    const clearStep = h.manager.goalLoop.step(tClear.id);
+    await new Promise((r) => setTimeout(r, 15));
+    await h.manager.goalLoop.action(tClear.id, 'clear');
+    releaseClearSpawn();
+    await clearStep;
+    assert.equal(h.manager.goalLoop.get(tClear.id), null, 'cleared goal loop must stay deleted');
+
+    // 2) pause() during await spawn() must NOT be overwritten back to active.
+    const tPause = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: 'Pause Race' });
+    h.manager.goalLoop.put(tPause.id, { objective: 'Pause race', autoAdvance: true, items: [{ id: 't1', title: 'Step 1' }, { id: 't2', title: 'Step 2' }] });
+    let releasePauseSpawn!: () => void;
+    const pauseGate = new Promise<void>((r) => { releasePauseSpawn = r; });
+    h.manager.topicSupervision.spawn = (async (owner: string, input: Record<string, unknown>) => {
+      await pauseGate;
+      return origSpawn(owner, input);
+    }) as typeof h.manager.topicSupervision.spawn;
+    const pauseStep = h.manager.goalLoop.step(tPause.id);
+    await new Promise((r) => setTimeout(r, 15));
+    await h.manager.goalLoop.action(tPause.id, 'pause');
+    releasePauseSpawn();
+    await pauseStep;
+    assert.equal(h.manager.goalLoop.get(tPause.id)?.status, 'paused', 'pause must not be overwritten by in-flight spawn');
+    h.manager.topicSupervision.spawn = origSpawn;
+
+    // 3) Stale verifyCmd from worker #1 must NOT settle worker #2 after manual reset.
+    const tVerify = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: 'Stale Verify Race' });
+    h.manager.goalLoop.put(tVerify.id, {
+      objective: 'Stale verify',
+      autoAdvance: false,
+      items: [{ id: 't1', title: 'Flaky verify', verifyCmd: 'echo ok' }],
+    });
+    let releaseFirstVerify!: (res: { exitCode: number; stdout: string }) => void;
+    let verifyCalls = 0;
+    h.manager.goalLoop.setVerifyRunner(async () => {
+      verifyCalls += 1;
+      if (verifyCalls === 1) {
+        return new Promise((resolve) => { releaseFirstVerify = resolve; });
+      }
+      return new Promise(() => { /* keep second verify pending */ });
+    });
+    await h.manager.goalLoop.step(tVerify.id);
+    await waitFor(() => verifyCalls === 1, 2000);
+    // User manually resets t1 to pending and dispatches worker #2 while worker #1 verify is still in flight.
+    h.manager.goalLoop.updateItem(tVerify.id, 't1', { status: 'pending' });
+    await h.manager.goalLoop.step(tVerify.id);
+    const secondWorker = h.manager.goalLoop.get(tVerify.id)?.items[0]?.workerThreadId;
+    assert.ok(secondWorker);
+    // Now stale worker #1 verify resolves with exit 0; must be ignored!
+    releaseFirstVerify({ exitCode: 0, stdout: 'stale ok' });
+    await new Promise((r) => setTimeout(r, 40));
+    const afterStale = h.manager.goalLoop.get(tVerify.id);
+    assert.equal(afterStale?.items[0]?.status, 'running', 'stale verifyCmd must not hijack newer worker');
+    assert.equal(afterStale?.items[0]?.workerThreadId, secondWorker);
+    h.manager.goalLoop.setVerifyRunner(null);
+
+    // 4) Silent active deadlock: marking the only pending items blocked (even without lastError) transitions active -> blocked.
+    const tDeadlock = await h.manager.createThread({ agent: 'fake', cwd: h.dir, title: 'No Silent Deadlock' });
+    const alerts: Array<{ status: string }> = [];
+    h.manager.goalLoop.setAlertHandler((a) => alerts.push({ status: a.status }));
+    h.manager.goalLoop.put(tDeadlock.id, {
+      objective: 'No deadlock',
+      status: 'active',
+      items: [{ id: 't1', title: 'A' }, { id: 't2', title: 'B' }],
+    });
+    h.manager.goalLoop.updateItem(tDeadlock.id, 't1', { status: 'blocked' });
+    h.manager.goalLoop.updateItem(tDeadlock.id, 't2', { status: 'blocked' });
+    const deadlocked = h.manager.goalLoop.get(tDeadlock.id);
+    assert.equal(deadlocked?.status, 'blocked', 'active loop with zero runnable items must transition to blocked');
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0]!.status, 'blocked');
+  } finally {
+    await h.close(true);
+  }
+});
+
+test('Quint/TLC restart recovery: daemon start() reconciles settled workers stuck in running during verifyCmd', async () => {
+  const h1 = await setupHarness({
+    async onTurn(_sess, _input, hooks) {
+      hooks.emit({ type: 'message.delta', data: { text: 'done before crash' } });
+      return { stopReason: 'end_turn' };
+    },
+  });
+  const dir = h1.dir;
+  const thread = await h1.manager.createThread({ agent: 'fake', cwd: dir, title: 'Restart Verify Recovery' });
+  let verifyStarted = false;
+  h1.manager.goalLoop.setVerifyRunner(async () => {
+    verifyStarted = true;
+    return new Promise(() => { /* simulate daemon dying mid-verifyCmd */ });
+  });
+  h1.manager.goalLoop.put(thread.id, {
+    objective: 'Recover mid-verify',
+    autoAdvance: false,
+    items: [{ id: 't1', title: 'Step 1', verifyCmd: 'echo ok' }],
+  });
+  await h1.manager.goalLoop.step(thread.id);
+  await waitFor(() => verifyStarted, 2000);
+  // Daemon dies while t1 is still persisted as 'running' even though worker already emitted turn.done.
+  assert.equal(h1.manager.goalLoop.get(thread.id)?.items[0]?.status, 'running');
+  await h1.close(false);
+
+  const h2 = await setupHarness({}, dir);
+  try {
+    // On restart, start() must reconcile the already-settled worker instead of leaving t1 stuck in 'running'.
+    await waitFor(() => h2.manager.goalLoop.get(thread.id)?.items[0]?.status === 'done', 3000);
+    const recovered = h2.manager.goalLoop.get(thread.id);
+    assert.equal(recovered?.status, 'done');
+    assert.equal(recovered?.items[0]?.evidence?.includes('[verify ok]'), true);
+  } finally {
+    await h2.close(true);
+  }
+});

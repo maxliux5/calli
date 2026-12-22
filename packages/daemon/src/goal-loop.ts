@@ -1002,6 +1002,7 @@ export class GoalLoopEngine {
     if (!this.unsubscribe) {
       this.unsubscribe = this.host.subscribe((ev) => this.handleEvent(ev));
     }
+    this.reconcilePersistedWorkers();
   }
 
   dispose(): void {
@@ -1239,8 +1240,9 @@ export class GoalLoopEngine {
     if (loop.activeItemId === itemId && next.status !== 'running') {
       loop.activeItemId = null;
     }
-    if (next.status === 'pending' && patch.status === 'pending' && patch.attempts === undefined && prev.status === 'blocked') {
-      next.attempts = 0;
+    if (next.status === 'pending' && patch.status === 'pending') {
+      if (prev.status !== 'pending') delete next.workerThreadId;
+      if (patch.attempts === undefined && prev.status === 'blocked') next.attempts = 0;
     }
     const cycle = detectDependencyCycle(loop.items);
     if (cycle) {
@@ -1254,6 +1256,8 @@ export class GoalLoopEngine {
     } else if (next.status === 'blocked' && patch.status === 'blocked' && next.lastError) {
       loop.status = 'blocked';
       loop.blockedReason = `${next.title}: ${clip(next.lastError, 200)}`;
+    } else {
+      this.reconcileActiveDeadlock(loop);
     }
     loop.updatedAt = now;
     this.injectedDigests.delete(threadId);
@@ -1688,25 +1692,83 @@ export class GoalLoopEngine {
       });
 
       const workerThreadId = typeof spawned.id === 'string' ? spawned.id : undefined;
-      const fresh = this.get(threadId) ?? loop;
+      const fresh = this.get(threadId);
+      if (!fresh) {
+        // Goal loop was cleared while spawn() was awaiting; never resurrect a deleted loop.
+        return { goalLoop: loop, spawned };
+      }
       const item = fresh.items.find((i) => i.id === next.id);
-      if (item) {
+      const stillPending = Boolean(item && item.status === 'pending');
+      if (item && stillPending) {
         item.status = 'running';
         item.attempts += 1;
         if (workerThreadId) item.workerThreadId = workerThreadId;
         item.updatedAt = now;
+        fresh.activeItemId = next.id;
+        fresh.roundsUsed += 1;
       }
-      fresh.status = 'active';
-      fresh.activeItemId = next.id;
-      fresh.roundsUsed += 1;
-      delete fresh.blockedReason;
+      if (fresh.status !== 'paused') {
+        if (stillPending) {
+          fresh.status = 'active';
+          delete fresh.blockedReason;
+        } else {
+          this.reconcileActiveDeadlock(fresh);
+        }
+      }
       fresh.updatedAt = now;
       this.injectedDigests.delete(threadId);
       const saved = this.persist(fresh);
-      if (workerThreadId) this.reconcileWorkerIfSettled(threadId, next.id, workerThreadId);
+      if (workerThreadId && stillPending) this.reconcileWorkerIfSettled(threadId, next.id, workerThreadId);
       return { goalLoop: this.get(threadId) ?? saved, spawned };
     } finally {
       this.stepping.delete(threadId);
+    }
+  }
+
+  /** Transitions an active loop with zero running or runnable items into blocked instead of silently deadlocking. */
+  private reconcileActiveDeadlock(loop: GoalLoopRecord): void {
+    if (loop.status !== 'active') return;
+    if (loop.items.some((i) => i.status === 'running')) return;
+    if (allItemsSettled(loop)) {
+      loop.status = 'done';
+      delete loop.blockedReason;
+      return;
+    }
+    if (!pickNextItem(loop)) {
+      const cycle = detectDependencyCycle(loop.items);
+      if (cycle) {
+        loop.status = 'blocked';
+        loop.blockedReason = `依赖存在环：${cycle.join(' -> ')}`;
+      } else {
+        const pending = loop.items.filter((i) => i.status === 'pending');
+        loop.status = 'blocked';
+        loop.blockedReason = pending.length
+          ? `无可执行 Todo：${pending[0]!.id} 的依赖尚未完成或已阻塞`
+          : '存在阻塞 Todo，请人工处理后继续';
+      }
+    }
+  }
+
+  /** Reconciles persisted running items on daemon restart so settled or missing workers never leave zombie locks. */
+  private reconcilePersistedWorkers(): void {
+    for (const [workerId, ref] of [...this.workers.entries()]) {
+      const workerThread = this.store.getThread(workerId);
+      if (!workerThread) {
+        this.workers.delete(workerId);
+        const loop = this.get(ref.ownerThreadId);
+        if (!loop) continue;
+        const item = loop.items.find((i) => i.id === ref.itemId && i.status === 'running' && i.workerThreadId === workerId);
+        if (!item) continue;
+        item.status = 'pending';
+        delete item.workerThreadId;
+        item.updatedAt = new Date().toISOString();
+        if (loop.activeItemId === item.id) loop.activeItemId = null;
+        this.reconcileActiveDeadlock(loop);
+        loop.updatedAt = item.updatedAt;
+        this.persist(loop);
+        continue;
+      }
+      this.reconcileWorkerIfSettled(ref.ownerThreadId, ref.itemId, workerId);
     }
   }
 
@@ -1770,11 +1832,12 @@ export class GoalLoopEngine {
     return chunks.join('');
   }
 
-  private settleWorkerSuccess(ownerThreadId: string, itemId: string, evidence: string): void {
+  private settleWorkerSuccess(ownerThreadId: string, itemId: string, evidence: string, expectedWorkerThreadId?: string): void {
     const loop = this.get(ownerThreadId);
     if (!loop) return;
     const item = loop.items.find((i) => i.id === itemId);
     if (!item || item.status === 'done' || item.status === 'skipped') return;
+    if (expectedWorkerThreadId && item.workerThreadId !== expectedWorkerThreadId) return;
     const now = new Date().toISOString();
     item.status = 'done';
     if (evidence) item.evidence = clip(evidence, MAX_EVIDENCE_CHARS);
@@ -1784,6 +1847,8 @@ export class GoalLoopEngine {
     if (allItemsSettled(loop)) {
       loop.status = 'done';
       delete loop.blockedReason;
+    } else {
+      this.reconcileActiveDeadlock(loop);
     }
     loop.updatedAt = now;
     this.injectedDigests.delete(ownerThreadId);
@@ -1793,11 +1858,12 @@ export class GoalLoopEngine {
     }
   }
 
-  private settleWorkerFailure(ownerThreadId: string, itemId: string, errorMessage: string): void {
+  private settleWorkerFailure(ownerThreadId: string, itemId: string, errorMessage: string, expectedWorkerThreadId?: string): void {
     const loop = this.get(ownerThreadId);
     if (!loop) return;
     const item = loop.items.find((i) => i.id === itemId);
     if (!item || item.status !== 'running') return;
+    if (expectedWorkerThreadId && item.workerThreadId !== expectedWorkerThreadId) return;
     const now = new Date().toISOString();
     const cleanedError = clip(errorMessage.trim() || 'worker turn failed', MAX_ERROR_CHARS);
     item.lastError = cleanedError;
@@ -1858,11 +1924,11 @@ export class GoalLoopEngine {
       }
       const rawText = this.latestAssistantText(ev.threadId, ev.turnId);
       if (!rawText.trim()) {
-        this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, 'worker returned empty output');
+        this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, 'worker returned empty output', ev.threadId);
         return;
       }
       if (EXPLICIT_FAILURE_RE.test(rawText)) {
-        this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, extractEvidenceSummary(rawText) || 'worker reported failure');
+        this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, extractEvidenceSummary(rawText) || 'worker reported failure', ev.threadId);
         return;
       }
       const evidence = extractEvidenceSummary(rawText);
@@ -1881,26 +1947,26 @@ export class GoalLoopEngine {
             if (this.disposed) return;
             if (!result.timedOut && result.exitCode === 0) {
               const verifiedEvidence = evidence ? `${evidence} | [verify ok]` : '[verify ok]';
-              this.settleWorkerSuccess(ref.ownerThreadId, ref.itemId, verifiedEvidence);
+              this.settleWorkerSuccess(ref.ownerThreadId, ref.itemId, verifiedEvidence, ev.threadId);
               return;
             }
             const detail = summarizeVerifyFailure(result);
             const msg = result.timedOut
               ? `verify timed out${detail ? `: ${detail}` : ''}`
               : `verify failed (exit ${result.exitCode})${detail ? `: ${detail}` : ''}`;
-            this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, msg);
+            this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, msg, ev.threadId);
           })
           .catch((err) => {
             if (this.disposed) return;
             const msg = clip(err instanceof Error ? err.message : String(err), MAX_ERROR_CHARS);
-            this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, `verify failed: ${msg}`);
+            this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, `verify failed: ${msg}`, ev.threadId);
           })
           .finally(() => {
             this.verifying.delete(verifyKey);
           });
         return;
       }
-      this.settleWorkerSuccess(ref.ownerThreadId, ref.itemId, evidence);
+      this.settleWorkerSuccess(ref.ownerThreadId, ref.itemId, evidence, ev.threadId);
       return;
     }
 
@@ -1929,7 +1995,7 @@ export class GoalLoopEngine {
           : typeof ev.data.code === 'string' && ev.data.code.trim()
             ? ev.data.code
             : 'worker turn error';
-      this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, msg);
+      this.settleWorkerFailure(ref.ownerThreadId, ref.itemId, msg, ev.threadId);
     }
   }
 
