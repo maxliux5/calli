@@ -453,6 +453,7 @@ test('read-only checker gate allows git ls-remote, lark-cli and bytedcli read-on
     'lark-cli config init',
     'lark-cli auth login',
     'lark-cli docs +fetch --doc d1 --output-file /tmp/a.md',
+    'lark-cli im +chat-messages-list --chat-id oc_1 --download-resources',
     'lark-cli docs +fetch --doc d1 -o /tmp/a.md',
     'lark-cli docs +fetch --doc d1 > /tmp/a.md',
     'lark-cli im +chat-messages-list --chat-id $(whoami)',

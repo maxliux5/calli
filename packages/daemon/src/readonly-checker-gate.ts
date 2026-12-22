@@ -888,7 +888,7 @@ const LARK_CONTENT_READ_ACTIONS = new Set([
   '+fetch', '+search', '+list', '+get', 'get', 'list', 'search', 'info', 'read',
 ]);
 const LARK_WRITE_TOKEN_RE = /(?:^|[-_+:])(?:send|reply|forward|create|update|delete|remove|patch|write|upload|batch[-_]?delete|add[-_]?member|kick|grant|apply)(?:$|[-_+:])/i;
-const LARK_BAD_FLAG_RE = /^(?:-o|--output(?:-[a-z-]+)?(?:=|$)|--out(?:=|$)|--save(?:-[a-z-]+)?(?:=|$)|--dest(?:=|$)|--write(?:=|$)|--download(?:=|$)|--upload(?:=|$)|--config(?:-file)?(?:=|$)|--exec(?:=|$)|--script(?:=|$)|--body-file(?:=|$)|--data-file(?:=|$)|--input-file(?:=|$)|--params-file(?:=|$)|--cookie(?:=|$)|--app[-_]?secret(?:=|$)|--(?:access|auth|refresh|api)[-_]?token(?:=|$))/i;
+const LARK_BAD_FLAG_RE = /^(?:-o|--output(?:-[a-z-]+)?(?:=|$)|--out(?:=|$)|--save(?:-[a-z-]+)?(?:=|$)|--dest(?:=|$)|--write(?:=|$)|--download(?:-[a-z-]+)?(?:=|$)|--upload(?:=|$)|--config(?:-file)?(?:=|$)|--exec(?:=|$)|--script(?:=|$)|--body-file(?:=|$)|--data-file(?:=|$)|--input-file(?:=|$)|--params-file(?:=|$)|--cookie(?:=|$)|--app[-_]?secret(?:=|$)|--(?:access|auth|refresh|api)[-_]?token(?:=|$))/i;
 
 const BYTEDCLI_SINGLE_READ_ACTIONS: Record<string, Set<string>> = {
   log: new Set(['search-psm-log', 'get', 'search', 'query', 'list']),
