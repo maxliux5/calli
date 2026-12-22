@@ -654,3 +654,31 @@ test('first page treats supervise turns with unresolved approval or branch card 
     assert.equal(page.hasOlder, true);
   } finally { f.close(); }
 });
+
+test('first page preserves hasOlder when exactly PAGE_TURNS+1 scanned turns reach two visible turns', async () => {
+  const f = fixture();
+  try {
+    const turnsOf = (page: Awaited<ReturnType<typeof f.store.history.page>>) =>
+      page.events.filter(e => e.type === 'turn.started').map(e => e.turnId);
+    // 1 older visible turn + 2 visible turns + 7 trailing silent turns = 10 turns total.
+    // The initial PAGE_TURNS + 1 (= 9) fetch hits visible=2 on index 8; hasOlder must stay true.
+    for (const turn of ['v0', 'v1', 'v2']) {
+      f.add(turn, 'turn.started', { text: turn });
+      f.add(turn, 'message.delta', { text: `ans ${turn}` });
+      f.add(turn, 'turn.done', {});
+    }
+    for (let i = 1; i <= 7; i++) {
+      const turn = `s${i}`;
+      f.add(turn, 'turn.started', { text: `patrol ${i}`, channel: { kind: 'supervise', count: 1, mode: 'watch' } });
+      f.add(turn, 'supervision.action', { action: 'finish', visibility: 'silent', summary: `ok ${i}`, at: '2026-12-22T00:00:00.000Z' });
+      f.add(turn, 'turn.done', {});
+    }
+    const page = await f.store.history.page('thread');
+    assert.deepEqual(turnsOf(page), ['v1', 'v2', 's1', 's2', 's3', 's4', 's5', 's6', 's7']);
+    assert.equal(page.hasOlder, true);
+    assert.notEqual(page.nextCursor, null);
+    const older = await f.store.history.page('thread', page.nextCursor!);
+    assert.deepEqual(turnsOf(older), ['v0']);
+    assert.equal(older.hasOlder, false);
+  } finally { f.close(); }
+});

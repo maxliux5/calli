@@ -634,10 +634,10 @@ export class HistoryStore {
           starts = more;
         }
       }
-      if (scanned >= MAX_FIRST_PAGE_SCAN && visible < FIRST_PAGE_TURNS && !fetchedMax) {
-        starts = this.starts(thread, end, after, 'DESC', MAX_FIRST_PAGE_SCAN + 1);
-      }
       take = Math.max(FIRST_PAGE_TURNS, scanned);
+      if (take >= starts.length && starts.length > PAGE_TURNS && !fetchedMax) {
+        starts = this.starts(thread, end, after, 'DESC', take + 1);
+      }
     }
     const selected = starts.slice(0, take).reverse();
     const hasOlder = starts.length > take;
