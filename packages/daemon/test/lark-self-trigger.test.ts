@@ -586,7 +586,13 @@ test('research coordinator inherits global permission, shows source messages vis
   const result = await h.coordinator.start(context);
   assert.deepEqual(result, { threadId: 'research-1', turnId: 'turn-1' });
   assert.equal(h.creates[0].title, context.title);
-  assert.deepEqual(h.creates[0].researchTrigger, { phrase: '我看看', kind: 'self_trigger' });
+  assert.deepEqual(h.creates[0].researchTrigger, {
+    phrase: '我看看',
+    kind: 'self_trigger',
+    chatId: 'oc_test',
+    topicKey: 'root:om_parent',
+    senderId: '同事',
+  });
   assert.equal(h.creates[0].forkGroup, null, 'research stays a top-level independent conversation');
   assert.equal(h.creates[0].sectionId, null);
   assert.equal(h.creates[0].model, 'model-a');
@@ -697,7 +703,13 @@ test('remote research creates an independent thread, sends visible context witho
   assert.equal(create.body.scratch, true);
   assert.equal(create.body.permissionMode, undefined);
   assert.equal(create.body.title, context.title);
-  assert.deepEqual(create.body.researchTrigger, { phrase: '我看看', kind: 'self_trigger' });
+  assert.deepEqual(create.body.researchTrigger, {
+    phrase: '我看看',
+    kind: 'self_trigger',
+    chatId: 'oc_test',
+    topicKey: 'root:om_parent',
+    senderId: '同事',
+  });
   assert.equal(create.body.forkGroup, null);
   assert.equal(create.body.sectionId, null);
   const turn = hosts.calls.find(call => call.method === 'POST' && call.path === '/api/threads/remote-1/turns')!;
@@ -1014,15 +1026,24 @@ test('research titles hide high-entropy path ids, recognize document suites and 
   assert.ok(!withBracket.includes('】'));
 });
 
-test('research trigger metadata prefers the matched phrase and records the draft kind', () => {
-  assert.deepEqual(researchContextTrigger(researchContext({ triggerPhrase: '严肃学习' })), { phrase: '严肃学习', kind: 'self_trigger' });
-  assert.deepEqual(researchContextTrigger(researchContext({ kind: 'mention_draft', trigger: { ...researchContext().trigger, text: '  帮忙查一下  ' } })), {
+test('research trigger metadata prefers the matched phrase and records the draft kind and source keys', () => {
+  const sourceKeys = { chatId: 'oc_test', topicKey: 'root:om_parent', senderId: '同事' };
+  assert.deepEqual(researchContextTrigger(researchContext({ triggerPhrase: '严肃学习' })), {
+    phrase: '严肃学习',
+    kind: 'self_trigger',
+    ...sourceKeys,
+  });
+  assert.deepEqual(researchContextTrigger(researchContext({ kind: 'mention_draft', trigger: { ...researchContext().trigger, text: '  帮忙查一下  ', senderId: 'ou_colleague' } })), {
     phrase: '帮忙查一下',
     kind: 'mention_draft',
+    chatId: 'oc_test',
+    topicKey: 'root:om_parent',
+    senderId: 'ou_colleague',
   });
   assert.deepEqual(researchContextTrigger(researchContext({ trigger: { ...researchContext().trigger, text: 'x'.repeat(80) } })), {
     phrase: 'x'.repeat(40),
     kind: 'self_trigger',
+    ...sourceKeys,
   });
   assert.deepEqual(researchContextTrigger(researchContext({
     kind: 'mention_draft',
@@ -1030,6 +1051,7 @@ test('research trigger metadata prefers the matched phrase and records the draft
   })), {
     phrase: '请'.repeat(40),
     kind: 'mention_draft',
+    ...sourceKeys,
   });
   assert.deepEqual(researchContextTrigger(researchContext({
     kind: 'mention_draft',
@@ -1037,6 +1059,7 @@ test('research trigger metadata prefers the matched phrase and records the draft
   })), {
     phrase: '😀'.repeat(40),
     kind: 'mention_draft',
+    ...sourceKeys,
   });
   assert.equal(researchContextTrigger(researchContext({
     kind: 'mention_draft',

@@ -1903,6 +1903,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           collaboration: body.collaboration,
           workMode: body.workMode,
           ...(typeof body.displayText === 'string' ? { displayText: body.displayText.slice(0, 30_000) } : {}),
+          ...(typeof body.originRef === 'string' && body.originRef.length > 0 && body.originRef.length <= 256 ? { originRef: body.originRef } : {}),
           ...(body.origin !== undefined ? { origin: body.origin } : {}),
           ...(body.attachedContext !== undefined ? { attachedContext: body.attachedContext } : {}),
           ...(body.proactive === true ? { proactive: true } : { fromUser: true }),

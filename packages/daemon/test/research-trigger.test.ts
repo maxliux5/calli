@@ -4,7 +4,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
-import { clipResearchPhrase, parseResearchTrigger } from '../src/research-trigger.js';
+import {
+  clipResearchPhrase,
+  deriveResearchTopicKey,
+  parseResearchTrigger,
+} from '../src/research-trigger.js';
 
 const rootOf = () => mkdtempSync(join(tmpdir(), 'calli-research-trigger-'));
 
@@ -52,14 +56,60 @@ test('researchTrigger validates and persists as JSON without assigning a fork gr
     assert.equal(thread.forkGroup, null);
 
     create(store, 'mention', '[调研] 某个 @ 问题', {
-      researchTrigger: { phrase: '请查一下', kind: 'mention_draft', readonlyAuto: true },
+      researchTrigger: {
+        phrase: '请查一下',
+        kind: 'mention_draft',
+        readonlyAuto: true,
+        chatId: 'oc_group_1',
+        topicKey: 'thread:omt_1',
+        senderId: 'ou_colleague_1',
+      },
     });
     assert.deepEqual(store.getThread('mention')!.researchTrigger,
-      { phrase: '请查一下', kind: 'mention_draft', readonlyAuto: true }, 'the gate flag survives JSON persistence');
+      {
+        phrase: '请查一下',
+        kind: 'mention_draft',
+        readonlyAuto: true,
+        chatId: 'oc_group_1',
+        topicKey: 'thread:omt_1',
+        senderId: 'ou_colleague_1',
+      }, 'source location metadata and gate flag survive JSON persistence');
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('researchTrigger validates optional source location fields and stays backward compatible with legacy JSON', () => {
+  assert.deepEqual(
+    parseResearchTrigger({ phrase: '我看看', kind: 'self_trigger' }),
+    { phrase: '我看看', kind: 'self_trigger' },
+  );
+  assert.deepEqual(
+    parseResearchTrigger({
+      phrase: '帮忙查下',
+      kind: 'mention_draft',
+      chatId: ' oc_chat_1 ',
+      topicKey: 'root:om_root_1',
+      senderId: '  ou_sender_1  ',
+    }),
+    {
+      phrase: '帮忙查下',
+      kind: 'mention_draft',
+      chatId: 'oc_chat_1',
+      topicKey: 'root:om_root_1',
+      senderId: 'ou_sender_1',
+    },
+  );
+  assert.throws(() => parseResearchTrigger({ phrase: 'a', chatId: 'bad chat' }), /chatId/);
+  assert.throws(() => parseResearchTrigger({ phrase: 'a', topicKey: 'chat:oc_1' }), /topicKey/);
+  assert.throws(() => parseResearchTrigger({ phrase: 'a', senderId: '   ' }), /senderId/);
+  assert.throws(() => parseResearchTrigger({ phrase: 'a', senderId: 'x'.repeat(121) }), /senderId/);
+
+  assert.equal(deriveResearchTopicKey({ threadId: 'omt_1', rootId: 'om_r', parentId: 'om_p' }), 'thread:omt_1');
+  assert.equal(deriveResearchTopicKey({ threadId: null, rootId: 'om_r', parentId: 'om_p' }), 'root:om_r');
+  assert.equal(deriveResearchTopicKey({ threadId: null, rootId: null, parentId: 'om_p' }), 'root:om_p');
+  assert.equal(deriveResearchTopicKey({ threadId: null, rootId: null, parentId: null }), null);
 });
 
 test('startup backfill reads only the first turn start of a bounded active research candidate', () => {

@@ -31,12 +31,114 @@ import {
   type LarkMentionDraftSettings,
   type MentionDraftPermissionMode,
 } from './channels/lark-mention-draft.js';
-import type { ResearchTrigger } from './research-trigger.js';
+import {
+  deriveResearchTopicKey,
+  researchChatId,
+  researchSenderId,
+  researchTopicKey,
+  type ResearchTrigger,
+  type ResearchTriggerKind,
+} from './research-trigger.js';
 
 const MAX_CARD_ANSWER_CHARS = 1800;
 const DEFAULT_REMOTE_POLL_MS = 5_000;
 const DEFAULT_REMOTE_TIMEOUT_MS = 30 * 60_000;
+const MAX_REMOTE_INDEX_ENTRIES = 200;
+export const MENTION_REUSE_WINDOW_MS = 2 * 60 * 60 * 1000;
+export const REMOTE_RESEARCH_INDEX_KEY = 'larkResearchRemoteThreads';
 const clip = (text: string, max: number) => [...text.trim()].slice(0, max).join('');
+
+export interface ResearchReuseCandidate {
+  threadId: string;
+  hostId: string;
+  hostLabel?: string;
+  kind: ResearchTriggerKind;
+  chatId?: string | null;
+  topicKey?: string | null;
+  senderId?: string | null;
+  updatedAt: string | number;
+  archivedAt?: string | null;
+}
+
+export interface ResearchReuseTarget {
+  kind: ResearchTriggerKind;
+  chatId?: string | null;
+  topicKey?: string | null;
+  senderId?: string | null;
+}
+
+export interface ResearchReuseMatch {
+  candidate: ResearchReuseCandidate;
+  reason: 'topic' | 'chat_sender_window';
+}
+
+function updatedAtMs(value: string | number): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/** Extract canonical reuse matching keys from a Lark research trigger context. */
+export function researchTargetOf(context: LarkResearchContext): ResearchReuseTarget {
+  return {
+    kind: context.kind ?? 'self_trigger',
+    chatId: researchChatId(context.trigger.chatId),
+    topicKey: deriveResearchTopicKey(context.trigger),
+    senderId: researchSenderId(context.trigger.senderId) ?? researchSenderId(context.trigger.sender),
+  };
+}
+
+/**
+ * Pure matching logic for reusing an existing unarchived `[调研]` thread:
+ * 1) Strong match: same kind + same Lark topic/reply-chain key (no time cap), rejecting cross-chat conflicts.
+ * 2) Window match: for `mention_draft`, same chatId + same senderId within `windowMs` (default 2h)
+ *    without conflicting topic keys.
+ */
+export function findReusableResearchThread(
+  candidates: readonly ResearchReuseCandidate[],
+  target: ResearchReuseTarget,
+  now = Date.now(),
+  windowMs = MENTION_REUSE_WINDOW_MS,
+): ResearchReuseMatch | null {
+  const active = candidates.filter(candidate => !candidate.archivedAt && candidate.kind === target.kind);
+  if (!active.length) return null;
+
+  if (target.topicKey) {
+    const topicMatches = active
+      .filter(candidate => {
+        if (candidate.topicKey !== target.topicKey) return false;
+        if (target.chatId && candidate.chatId && candidate.chatId !== target.chatId) return false;
+        return true;
+      })
+      .sort((a, b) => updatedAtMs(b.updatedAt) - updatedAtMs(a.updatedAt));
+    if (topicMatches.length) return { candidate: topicMatches[0], reason: 'topic' };
+  }
+
+  if (target.kind === 'mention_draft' && !target.topicKey && target.chatId && target.senderId) {
+    const windowMatches = active
+      .filter(candidate => {
+        if (candidate.chatId !== target.chatId || candidate.senderId !== target.senderId) return false;
+        const ts = updatedAtMs(candidate.updatedAt);
+        return ts > 0 && now - ts <= windowMs;
+      })
+      .sort((a, b) => updatedAtMs(b.updatedAt) - updatedAtMs(a.updatedAt));
+    if (windowMatches.length) return { candidate: windowMatches[0], reason: 'chat_sender_window' };
+  }
+
+  return null;
+}
+
+function canReuseTarget(target: ResearchReuseTarget): boolean {
+  return Boolean(target.topicKey || (target.kind === 'mention_draft' && target.chatId && target.senderId));
+}
+
+function isThreadUnavailableError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  if (status === 404) return true;
+  const message = error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
+  if (status === 409 && message.includes('archived')) return true;
+  return /\b404\b/.test(message) || message.includes('not found') || message.includes('archived') || message.includes('no such thread');
+}
 
 function researchReplySource(context: LarkResearchContext): ResearchReplySource | undefined {
   const trigger = context.trigger;
@@ -75,8 +177,17 @@ type Manager = Pick<ThreadManager, 'personal' | 'listAgents' | 'createThread' | 
       mentionDraftSettings?: () => Pick<LarkMentionDraftSettings, 'permissionMode'>;
     };
   };
-type Job = { context: LarkResearchContext; threadId: string; turnId: string | null; settled: boolean };
+type Job = {
+  id: string;
+  context: LarkResearchContext;
+  threadId: string;
+  turnId: string | null;
+  queuedId: string | null;
+  originRef: string;
+  settled: boolean;
+};
 type RemoteJob = Job & {
+  key: string;
   hostId: string;
   hostLabel: string;
   startedAt: number;
@@ -88,6 +199,8 @@ type RemoteAgent = {
   capabilities?: { images?: boolean; approvals?: boolean; permissionModes?: readonly string[]; workModes?: readonly string[] };
 };
 type PermissionCapability = { approvals?: boolean; permissionModes?: readonly string[]; workModes?: readonly string[] };
+type ResearchStore = Pick<Store, 'listTurnEvents'>
+  & Partial<Pick<Store, 'listThreads' | 'getThread' | 'hubSetting' | 'saveHubSetting'>>;
 export type MentionThreadOptions = {
   permissionMode?: 'ask' | 'auto_edit' | 'full_access';
   workMode?: 'plan';
@@ -137,35 +250,60 @@ export function mentionResearchThreadOptions(
 
 function storedResearchTrigger(context: Parameters<typeof researchContextTrigger>[0], readonlyAuto: boolean | undefined): ResearchTrigger | null {
   const trigger = researchContextTrigger(context);
-  if (readonlyAuto === true) {
-    return trigger
-      ? { ...trigger, readonlyAuto: true }
-      : { phrase: '@提及调研', kind: 'mention_draft', readonlyAuto: true };
+  if (trigger) {
+    return readonlyAuto === true ? { ...trigger, readonlyAuto: true } : trigger;
   }
-  return trigger;
+  if (readonlyAuto === true || context.kind === 'mention_draft') {
+    const chatId = researchChatId(context.trigger.chatId);
+    const topicKey = deriveResearchTopicKey(context.trigger);
+    const senderId = researchSenderId(context.trigger.senderId) ?? researchSenderId(context.trigger.sender);
+    return {
+      phrase: '@提及调研',
+      kind: 'mention_draft',
+      ...(readonlyAuto === true ? { readonlyAuto: true } : {}),
+      ...(chatId ? { chatId } : {}),
+      ...(topicKey ? { topicKey } : {}),
+      ...(senderId ? { senderId } : {}),
+    };
+  }
+  return null;
 }
-type RemoteThread = { id?: string; status?: string; waiting?: boolean; failure?: unknown };
+type RemoteThread = {
+  id?: string;
+  status?: string;
+  waiting?: boolean;
+  failure?: unknown;
+  archivedAt?: string | null;
+  agent?: string | null;
+  researchTrigger?: ResearchTrigger | null;
+  updatedAt?: string;
+};
 type RemoteTurnStart = { turnId?: string; queued?: boolean; id?: string };
 
 export interface LarkResearchCoordinatorOptions {
   remotePollIntervalMs?: number;
   remoteTimeoutMs?: number;
+  reuseWindowMs?: number;
   now?: () => number;
   routeCache?: ResearchRouteCache;
 }
 
-/** Owns only the first turn of each visible research thread and its single completion card. */
+/** Owns research thread creation/reuse and one completion card per research turn. */
 export class LarkResearchCoordinator {
-  private readonly jobs = new Map<string, Job>();
+  private readonly jobs = new Map<string, Job[]>();
   private readonly remoteJobs = new Map<string, RemoteJob>();
+  private readonly remoteIndex = new Map<string, ResearchReuseCandidate>();
+  private readonly localTouch = new Map<string, number>();
+  private remoteIndexLoaded = false;
+  private jobSeq = 0;
   private readonly routeCache: ResearchRouteCache;
-  private readonly options: Required<Pick<LarkResearchCoordinatorOptions, 'remotePollIntervalMs' | 'remoteTimeoutMs'>> & LarkResearchCoordinatorOptions;
+  private readonly options: Required<Pick<LarkResearchCoordinatorOptions, 'remotePollIntervalMs' | 'remoteTimeoutMs' | 'reuseWindowMs'>> & LarkResearchCoordinatorOptions;
   private hosts: ResearchRouteHosts | null;
   private readonly unsubscribe: () => void;
   private stopped = false;
 
   constructor(
-    private readonly store: Pick<Store, 'listTurnEvents'>,
+    private readonly store: ResearchStore,
     private readonly manager: Manager,
     private readonly push: Pick<PushService, 'sendResearchBrief'>,
     private readonly onError?: (code: string) => void,
@@ -175,12 +313,15 @@ export class LarkResearchCoordinator {
     const hosts = hostsOrOptions && typeof (hostsOrOptions as ResearchRouteHosts).call === 'function'
       ? hostsOrOptions as ResearchRouteHosts
       : null;
-    const options = hosts ? maybeOptions : (hostsOrOptions as LarkResearchCoordinatorOptions | undefined) ?? {};
+    const options = hosts
+      ? maybeOptions
+      : (hostsOrOptions as LarkResearchCoordinatorOptions | undefined) ?? maybeOptions;
     this.hosts = hosts;
     this.options = {
       ...options,
       remotePollIntervalMs: options.remotePollIntervalMs ?? DEFAULT_REMOTE_POLL_MS,
       remoteTimeoutMs: options.remoteTimeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS,
+      reuseWindowMs: options.reuseWindowMs ?? MENTION_REUSE_WINDOW_MS,
     };
     this.routeCache = options.routeCache ?? new Map();
     this.unsubscribe = manager.subscribe(event => {
@@ -205,6 +346,15 @@ export class LarkResearchCoordinator {
     let personal: { agent?: string | null; model?: string | null; directory?: string | null } | null = null;
     try { personal = await this.manager.personal.resolvedSettings(); }
     catch { /* A reachable remote target does not depend on this machine's personal agent. */ }
+
+    const target = researchTargetOf(context);
+    let reuseFallbackNote: string | undefined;
+    if (canReuseTarget(target)) {
+      const reused = await this.tryReuse(context, target, personal);
+      if (reused.started) return reused.started;
+      reuseFallbackNote = reused.fallbackNote;
+    }
+
     const route = await resolveResearchRoute({
       context,
       settings,
@@ -217,7 +367,8 @@ export class LarkResearchCoordinator {
 
     if (route.hostId !== 'local') {
       try {
-        return await this.startRemote(context, route, personal?.agent ?? null);
+        const nextRoute = reuseFallbackNote && !route.fallbackNote ? { ...route, fallbackNote: reuseFallbackNote } : route;
+        return await this.startRemote(context, nextRoute, personal?.agent ?? null);
       } catch {
         const fallback: ResearchRoute = {
           ...this.localRoute(settings.cwd ?? null, route),
@@ -226,7 +377,375 @@ export class LarkResearchCoordinator {
         return this.startLocal(context, fallback, personal);
       }
     }
-    return this.startLocal(context, route, personal);
+    const localRoute = reuseFallbackNote && !route.fallbackNote ? { ...route, fallbackNote: reuseFallbackNote } : route;
+    return this.startLocal(context, localRoute, personal);
+  }
+
+  private async tryReuse(
+    context: LarkResearchContext,
+    target: ResearchReuseTarget,
+    personal: { agent?: string | null; model?: string | null; directory?: string | null } | null,
+  ): Promise<{ started: LarkResearchStart | null; fallbackNote?: string }> {
+    this.ensureRemoteIndexLoaded();
+    const skipped = new Set<string>();
+    let fallbackNote: string | undefined;
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const candidates = this.knownReuseCandidates(skipped);
+      const match = findReusableResearchThread(candidates, target, this.now(), this.options.reuseWindowMs);
+      if (!match) break;
+      const { candidate, reason } = match;
+      const key = this.remoteKey(candidate.hostId, candidate.threadId);
+      skipped.add(key);
+      if (candidate.hostId === 'local') {
+        const started = await this.continueLocal(context, candidate.threadId, personal, reason);
+        if (started) return { started };
+        this.localTouch.delete(candidate.threadId);
+        continue;
+      }
+      const host = this.hosts?.list().find(item => item.id === candidate.hostId);
+      if (!host || host.status !== 'online') {
+        fallbackNote = `原复用线程所在机器「${candidate.hostLabel || host?.label || candidate.hostId}」当前离线/不可达，已新建调研线程`;
+        continue;
+      }
+      const started = await this.continueRemote(context, candidate, host.label || candidate.hostLabel || host.id, reason);
+      if (started) return { started };
+    }
+
+    // Fall back to scanning online remote nodes only when local + persisted index had no usable match.
+    const onlineRemote = (this.hosts?.list() ?? []).filter(host => host.status === 'online');
+    if (onlineRemote.length && this.hosts) {
+      const discovered = await this.discoverRemoteReuseCandidates(onlineRemote, skipped);
+      const match = findReusableResearchThread(discovered, target, this.now(), this.options.reuseWindowMs);
+      if (match) {
+        const { candidate, reason } = match;
+        const started = await this.continueRemote(context, candidate, candidate.hostLabel || candidate.hostId, reason);
+        if (started) return { started };
+      }
+    }
+
+    return { started: null, ...(fallbackNote ? { fallbackNote } : {}) };
+  }
+
+  private knownReuseCandidates(skipped: ReadonlySet<string>): ResearchReuseCandidate[] {
+    const out: ResearchReuseCandidate[] = [];
+    const localThreads = this.store.listThreads?.() ?? [];
+    for (const thread of localThreads) {
+      if (thread.archivedAt || !thread.researchTrigger) continue;
+      if (skipped.has(this.remoteKey('local', thread.id))) continue;
+      const touched = this.localTouch.get(thread.id) ?? 0;
+      const updatedMs = Math.max(updatedAtMs(thread.updatedAt), touched);
+      const candidate = this.candidateFromTrigger(thread.id, 'local', '本机', thread.researchTrigger, updatedMs);
+      if (candidate) out.push(candidate);
+    }
+    for (const candidate of this.remoteIndex.values()) {
+      if (candidate.archivedAt) continue;
+      if (skipped.has(this.remoteKey(candidate.hostId, candidate.threadId))) continue;
+      out.push(candidate);
+    }
+    return out;
+  }
+
+  private async discoverRemoteReuseCandidates(
+    hosts: ReadonlyArray<{ id: string; label: string }>,
+    skipped: ReadonlySet<string>,
+  ): Promise<ResearchReuseCandidate[]> {
+    const registry = this.hosts;
+    if (!registry) return [];
+    const groups = await Promise.all(hosts.map(async host => {
+      try {
+        const rows = await registry.call<RemoteThread[]>(host.id, 'GET', '/api/threads');
+        if (!Array.isArray(rows)) return [];
+        const found: ResearchReuseCandidate[] = [];
+        for (const row of rows) {
+          if (!row?.id || row.archivedAt || !row.researchTrigger) continue;
+          if (skipped.has(this.remoteKey(host.id, row.id))) continue;
+          const candidate = this.candidateFromTrigger(row.id, host.id, host.label || host.id, row.researchTrigger, row.updatedAt ?? 0);
+          if (candidate) found.push(candidate);
+        }
+        return found;
+      } catch {
+        return [];
+      }
+    }));
+    return groups.flat();
+  }
+
+  private candidateFromTrigger(
+    threadId: string,
+    hostId: string,
+    hostLabel: string,
+    trigger: ResearchTrigger,
+    updatedAt: string | number,
+  ): ResearchReuseCandidate | null {
+    const kind: ResearchTriggerKind = trigger.kind === 'mention_draft' ? 'mention_draft' : 'self_trigger';
+    const chatId = researchChatId(trigger.chatId);
+    const topicKey = researchTopicKey(trigger.topicKey);
+    const senderId = researchSenderId(trigger.senderId);
+    if (!chatId && !topicKey && !senderId) return null;
+    return {
+      threadId,
+      hostId,
+      hostLabel,
+      kind,
+      ...(chatId ? { chatId } : {}),
+      ...(topicKey ? { topicKey } : {}),
+      ...(senderId ? { senderId } : {}),
+      updatedAt,
+    };
+  }
+
+  private ensureRemoteIndexLoaded(): void {
+    if (this.remoteIndexLoaded) return;
+    this.remoteIndexLoaded = true;
+    try {
+      const saved = this.store.hubSetting?.<unknown>(REMOTE_RESEARCH_INDEX_KEY, []);
+      if (!Array.isArray(saved)) return;
+      for (const item of saved) {
+        if (!item || typeof item !== 'object') continue;
+        const row = item as Partial<ResearchReuseCandidate>;
+        if (typeof row.threadId !== 'string' || !row.threadId) continue;
+        if (typeof row.hostId !== 'string' || !row.hostId || row.hostId === 'local') continue;
+        const kind: ResearchTriggerKind = row.kind === 'mention_draft' ? 'mention_draft' : 'self_trigger';
+        const chatId = researchChatId(row.chatId);
+        const topicKey = researchTopicKey(row.topicKey);
+        const senderId = researchSenderId(row.senderId);
+        const updatedAt = typeof row.updatedAt === 'string' || typeof row.updatedAt === 'number' ? row.updatedAt : 0;
+        if (!chatId && !topicKey && !senderId) continue;
+        this.remoteIndex.set(this.remoteKey(row.hostId, row.threadId), {
+          threadId: row.threadId,
+          hostId: row.hostId,
+          ...(typeof row.hostLabel === 'string' && row.hostLabel ? { hostLabel: row.hostLabel } : {}),
+          kind,
+          ...(chatId ? { chatId } : {}),
+          ...(topicKey ? { topicKey } : {}),
+          ...(senderId ? { senderId } : {}),
+          updatedAt,
+        });
+      }
+    } catch { /* Corrupted index degrades to fresh thread creation. */ }
+  }
+
+  private recordRemoteIndex(
+    hostId: string,
+    hostLabel: string,
+    threadId: string,
+    context: LarkResearchContext,
+    trigger: ResearchTrigger | null,
+  ): void {
+    this.ensureRemoteIndexLoaded();
+    const fallbackTarget = researchTargetOf(context);
+    const kind: ResearchTriggerKind = trigger?.kind ?? fallbackTarget.kind;
+    const chatId = researchChatId(trigger?.chatId ?? fallbackTarget.chatId);
+    const topicKey = researchTopicKey(trigger?.topicKey ?? fallbackTarget.topicKey);
+    const senderId = researchSenderId(trigger?.senderId ?? fallbackTarget.senderId);
+    if (!chatId && !topicKey && !senderId) return;
+    this.remoteIndex.set(this.remoteKey(hostId, threadId), {
+      threadId,
+      hostId,
+      hostLabel,
+      kind,
+      ...(chatId ? { chatId } : {}),
+      ...(topicKey ? { topicKey } : {}),
+      ...(senderId ? { senderId } : {}),
+      updatedAt: new Date(this.now()).toISOString(),
+    });
+    this.saveRemoteIndex();
+  }
+
+  private removeRemoteIndex(hostId: string, threadId: string): void {
+    this.ensureRemoteIndexLoaded();
+    if (this.remoteIndex.delete(this.remoteKey(hostId, threadId))) {
+      this.saveRemoteIndex();
+    }
+  }
+
+  private saveRemoteIndex(): void {
+    if (!this.store.saveHubSetting) return;
+    const entries = [...this.remoteIndex.values()]
+      .sort((a, b) => updatedAtMs(b.updatedAt) - updatedAtMs(a.updatedAt))
+      .slice(0, MAX_REMOTE_INDEX_ENTRIES);
+    this.remoteIndex.clear();
+    for (const entry of entries) {
+      this.remoteIndex.set(this.remoteKey(entry.hostId, entry.threadId), entry);
+    }
+    try { this.store.saveHubSetting(REMOTE_RESEARCH_INDEX_KEY, entries); }
+    catch { /* Persistence errors must not block research execution. */ }
+  }
+
+  private originRef(context: LarkResearchContext): string {
+    const id = context.trigger.id?.trim();
+    if (id) return `lark-research:${id}`;
+    return `lark-research:${this.now()}-${++this.jobSeq}`;
+  }
+
+  private addLocalJob(job: Job): void {
+    const list = this.jobs.get(job.threadId) ?? [];
+    list.push(job);
+    this.jobs.set(job.threadId, list);
+  }
+
+  private removeLocalJob(job: Job): void {
+    const list = this.jobs.get(job.threadId);
+    if (!list) return;
+    const next = list.filter(item => item !== job);
+    if (next.length) this.jobs.set(job.threadId, next);
+    else this.jobs.delete(job.threadId);
+  }
+
+  private reuseRoute(hostId: string, hostLabel: string, reason: 'topic' | 'chat_sender_window'): ResearchRoute {
+    return {
+      hostId,
+      hostLabel,
+      cwd: null,
+      agent: null,
+      reason: reason === 'topic' ? '复用同一飞书话题线程' : '复用同群同人 2h 内线程',
+    };
+  }
+
+  private async continueLocal(
+    context: LarkResearchContext,
+    threadId: string,
+    settings: { agent?: string | null; model?: string | null; directory?: string | null } | null,
+    reason: 'topic' | 'chat_sender_window',
+  ): Promise<LarkResearchStart | null> {
+    const existing = this.store.getThread?.(threadId);
+    if (this.store.getThread && (!existing || existing.archivedAt)) return null;
+    const agentId = existing?.agent ?? settings?.agent ?? null;
+    const model = existing?.model ?? settings?.model ?? null;
+    const originRef = this.originRef(context);
+    const job: Job = {
+      id: `local-${++this.jobSeq}`,
+      context,
+      threadId,
+      turnId: null,
+      queuedId: null,
+      originRef,
+      settled: false,
+    };
+    this.addLocalJob(job);
+    try {
+      let modelSupportsImages = false;
+      if (agentId && context.imageCount > 0) {
+        try { modelSupportsImages = await this.manager.canSeeImages(agentId, model); }
+        catch { modelSupportsImages = false; }
+      }
+      const images: LarkResearchImage[] = [];
+      if (agentId && modelSupportsImages) {
+        for (const image of context.images) {
+          try {
+            await this.manager.checkImages(agentId, model, [{ data: image.data }]);
+            images.push(image);
+          } catch { /* Skip an invalid picture without blocking the textual investigation. */ }
+        }
+      }
+      const promptContext = { ...context, images };
+      const route = this.reuseRoute('local', '本机', reason);
+      const result = await this.manager.startTurn(threadId, {
+        text: context.kind === 'mention_draft'
+          ? buildMentionDraftPrompt(promptContext, { followUp: true })
+          : buildResearchPrompt(promptContext, modelSupportsImages, { followUp: true }),
+        ...researchTurnMetadata(promptContext, this.displayRoute(route)),
+        ...(images.length ? { images: images.map(image => ({ data: image.data })) } : {}),
+        queue: true,
+        originRef,
+        proactive: true,
+      }, undefined, false, undefined, turnId => { job.turnId = turnId; });
+      this.localTouch.set(threadId, this.now());
+      if ('turnId' in result) {
+        job.turnId = result.turnId;
+        this.recoverTerminal(job);
+        return { threadId, turnId: result.turnId, reused: true, hostId: 'local' };
+      }
+      if ('queued' in result && result.queued) {
+        job.queuedId = result.id;
+        return { threadId, turnId: '', reused: true, queued: true, queuedId: result.id, hostId: 'local' };
+      }
+      throw new Error('research_start_failed');
+    } catch (error) {
+      this.removeLocalJob(job);
+      if (isThreadUnavailableError(error)) return null;
+      if (error instanceof Error && /^(?:personal|research|lark)_[a-z_]+$/.test(error.message)) throw error;
+      throw new Error('research_start_failed');
+    }
+  }
+
+  private async continueRemote(
+    context: LarkResearchContext,
+    candidate: ResearchReuseCandidate,
+    hostLabel: string,
+    reason: 'topic' | 'chat_sender_window',
+  ): Promise<LarkResearchStart | null> {
+    const hosts = this.hosts;
+    if (!hosts) return null;
+    const { hostId, threadId } = candidate;
+    let view: RemoteThread;
+    try {
+      view = await hosts.call<RemoteThread>(hostId, 'GET', `/api/threads/${encodeURIComponent(threadId)}`);
+    } catch (error) {
+      if (isThreadUnavailableError(error)) this.removeRemoteIndex(hostId, threadId);
+      return null;
+    }
+    if (!view || view.archivedAt) {
+      this.removeRemoteIndex(hostId, threadId);
+      return null;
+    }
+
+    let vision = false;
+    if (context.imageCount > 0 && view.agent) {
+      try {
+        const agents = await hosts.call<RemoteAgent[]>(hostId, 'GET', '/api/agents');
+        const matched = Array.isArray(agents) ? agents.find(agent => agent?.id === view.agent) : undefined;
+        vision = matched?.capabilities?.images === true;
+      } catch { vision = false; }
+    }
+    const images = vision ? context.images : [];
+    const promptContext = { ...context, images };
+    const route = this.reuseRoute(hostId, hostLabel, reason);
+    const originRef = this.originRef(context);
+    let result: RemoteTurnStart;
+    try {
+      result = await hosts.call<RemoteTurnStart>(hostId, 'POST', `/api/threads/${encodeURIComponent(threadId)}/turns`, {
+        text: context.kind === 'mention_draft'
+          ? buildMentionDraftPrompt(promptContext, { followUp: true })
+          : buildResearchPrompt(promptContext, vision, { followUp: true }),
+        ...researchTurnMetadata(promptContext, this.displayRoute(route)),
+        ...(images.length ? { images: images.map(image => ({ data: image.data })) } : {}),
+        queue: true,
+        originRef,
+        proactive: true,
+      });
+    } catch (error) {
+      if (isThreadUnavailableError(error)) this.removeRemoteIndex(hostId, threadId);
+      return null;
+    }
+    if (!result?.turnId && !result?.queued) return null;
+
+    this.recordRemoteIndex(hostId, hostLabel, threadId, context, view.researchTrigger ?? null);
+    const id = `remote-${++this.jobSeq}`;
+    const job: RemoteJob = {
+      id,
+      key: `${hostId}\0${threadId}\0${id}`,
+      context,
+      threadId,
+      turnId: result.turnId ?? null,
+      queuedId: result.queued ? (result.id ?? null) : null,
+      originRef,
+      settled: false,
+      hostId,
+      hostLabel,
+      startedAt: this.now(),
+      timer: null,
+    };
+    this.remoteJobs.set(job.key, job);
+    void this.pollRemote(job);
+    return {
+      threadId,
+      turnId: result.turnId ?? '',
+      reused: true,
+      hostId,
+      ...(result.queued ? { queued: true, ...(result.id ? { queuedId: result.id } : {}) } : {}),
+    };
   }
 
   private localRoute(cwd: string | null, route: ResearchRoute): ResearchRoute {
@@ -252,6 +771,7 @@ export class LarkResearchCoordinator {
     // A remote path must not be handed to the local daemon after an offline fallback.
     const configuredCwd = route.fallbackNote ? this.usableLocalCwd(route.cwd) : route.cwd;
     const useScratch = !configuredCwd && Boolean(this.manager.workdirsConfig?.().scratch);
+    const researchTrigger = storedResearchTrigger(context, readonlyAuto);
     const thread = await this.manager.createThread({
       agent: agentId,
       cwd: configuredCwd ?? (useScratch ? '' : settings.directory),
@@ -260,11 +780,20 @@ export class LarkResearchCoordinator {
       model,
       forkGroup: null,
       sectionId: null,
-      researchTrigger: storedResearchTrigger(context, readonlyAuto),
+      researchTrigger,
       ...threadSafety,
     });
-    const job: Job = { context, threadId: thread.id, turnId: null, settled: false };
-    this.jobs.set(thread.id, job);
+    const originRef = this.originRef(context);
+    const job: Job = {
+      id: `local-${++this.jobSeq}`,
+      context,
+      threadId: thread.id,
+      turnId: null,
+      queuedId: null,
+      originRef,
+      settled: false,
+    };
+    this.addLocalJob(job);
     try {
       let modelSupportsImages = false;
       if (context.imageCount > 0) {
@@ -287,15 +816,17 @@ export class LarkResearchCoordinator {
           : buildResearchPrompt(promptContext, modelSupportsImages),
         ...researchTurnMetadata(promptContext, this.displayRoute(route)),
         ...(images.length ? { images: images.map(image => ({ data: image.data })) } : {}),
+        originRef,
         proactive: true,
       }, undefined, false, undefined, turnId => { job.turnId = turnId; });
       if (!('turnId' in result)) throw new Error('research_start_failed');
       job.turnId = result.turnId;
+      this.localTouch.set(thread.id, this.now());
       // A very fast turn can finish before startTurn resolves. Re-read its terminal event.
       this.recoverTerminal(job);
       return { threadId: thread.id, turnId: result.turnId };
     } catch (error) {
-      this.jobs.delete(thread.id);
+      this.removeLocalJob(job);
       if (error instanceof Error && /^(?:personal|research|lark)_[a-z_]+$/.test(error.message)) throw error;
       throw new Error('research_start_failed');
     }
@@ -325,6 +856,7 @@ export class LarkResearchCoordinator {
       ? mentionResearchThreadOptions(agent.capabilities ?? {}, this.mentionPermissionMode())
       : {};
     const { readonlyAuto, ...threadSafety } = safety;
+    const researchTrigger = storedResearchTrigger(context, readonlyAuto);
     const thread = await hosts.call<{ id?: string }>(hostId, 'POST', '/api/threads', {
       agent: agent.id,
       cwd,
@@ -332,7 +864,7 @@ export class LarkResearchCoordinator {
       title: context.title,
       forkGroup: null,
       sectionId: null,
-      researchTrigger: storedResearchTrigger(context, readonlyAuto),
+      researchTrigger,
       ...threadSafety,
     });
     if (!thread?.id) throw new Error('research_start_failed');
@@ -340,27 +872,35 @@ export class LarkResearchCoordinator {
     const vision = agent.capabilities?.images === true;
     const images = vision ? context.images : [];
     const promptContext = { ...context, images };
+    const originRef = this.originRef(context);
     const result = await hosts.call<RemoteTurnStart>(hostId, 'POST', `/api/threads/${encodeURIComponent(thread.id)}/turns`, {
       text: context.kind === 'mention_draft'
         ? buildMentionDraftPrompt(promptContext)
         : buildResearchPrompt(promptContext, vision),
       ...researchTurnMetadata(promptContext, this.displayRoute(route)),
       ...(images.length ? { images: images.map(image => ({ data: image.data })) } : {}),
+      originRef,
       proactive: true,
     });
     if (!result?.turnId) throw new Error('research_start_failed');
 
+    this.recordRemoteIndex(hostId, route.hostLabel, thread.id, context, researchTrigger);
+    const id = `remote-${++this.jobSeq}`;
     const job: RemoteJob = {
+      id,
+      key: `${hostId}\0${thread.id}\0${id}`,
       context,
       threadId: thread.id,
       turnId: result.turnId,
+      queuedId: null,
+      originRef,
       settled: false,
       hostId,
       hostLabel: route.hostLabel,
       startedAt: this.now(),
       timer: null,
     };
-    this.remoteJobs.set(this.remoteKey(hostId, thread.id), job);
+    this.remoteJobs.set(job.key, job);
     void this.pollRemote(job);
     return { threadId: thread.id, turnId: result.turnId };
   }
@@ -386,13 +926,41 @@ export class LarkResearchCoordinator {
   }
   private remoteKey(hostId: string, threadId: string): string { return `${hostId}\0${threadId}`; }
 
+  private hasSiblingRemoteJob(job: RemoteJob): boolean {
+    for (const other of this.remoteJobs.values()) {
+      if (other !== job && !other.settled && other.hostId === job.hostId && other.threadId === job.threadId) return true;
+    }
+    return false;
+  }
+
   private onEvent(event: StoredEvent): void {
     if (this.stopped || !event.threadId) return;
-    const job = this.jobs.get(event.threadId);
-    if (!job || job.settled) return;
-    if (job.turnId && event.turnId && event.turnId !== job.turnId) return;
-    if (!job.turnId && event.turnId) job.turnId = event.turnId;
+    const list = this.jobs.get(event.threadId);
+    if (!list?.length) return;
+    const active = list.filter(job => !job.settled);
+    if (!active.length) return;
+
+    if (event.type === 'turn.started' && event.turnId) {
+      if (active.some(job => job.turnId === event.turnId)) return;
+      const eventOriginRef = typeof event.data?.originRef === 'string' ? event.data.originRef : null;
+      const matched = (eventOriginRef
+        ? active.find(job => !job.turnId && job.originRef === eventOriginRef)
+        : undefined)
+        ?? active.find(job => !job.turnId);
+      if (matched) matched.turnId = event.turnId;
+      return;
+    }
+
     if (!turnOutcome(event)) return;
+    let job = event.turnId ? active.find(item => item.turnId === event.turnId) : undefined;
+    if (!job) {
+      if (event.turnId && active.some(item => item.turnId && item.turnId !== event.turnId) && !active.some(item => !item.turnId)) {
+        return;
+      }
+      job = active.find(item => !item.turnId);
+      if (job && event.turnId) job.turnId = event.turnId;
+    }
+    if (!job) return;
     this.settleLocal(job, event);
   }
 
@@ -414,7 +982,7 @@ export class LarkResearchCoordinator {
     const outcome = turnOutcome(event);
     if (!outcome) return;
     job.settled = true;
-    this.jobs.delete(job.threadId);
+    this.removeLocalJob(job);
     if (outcome.outcome !== 'ok') {
       if (outcome.outcome === 'error' || outcome.outcome === 'interrupted') this.noteError('research_turn_failed');
       return;
@@ -451,16 +1019,23 @@ export class LarkResearchCoordinator {
     this.clearRemoteTimer(job);
     if (this.now() - job.startedAt >= this.options.remoteTimeoutMs) {
       job.settled = true;
-      this.remoteJobs.delete(this.remoteKey(job.hostId, job.threadId));
+      this.remoteJobs.delete(job.key);
       this.noteError('research_turn_timeout');
       return;
     }
     try {
       const view = await this.hosts!.call<RemoteThread>(job.hostId, 'GET', `/api/threads/${encodeURIComponent(job.threadId)}`);
       if (job.settled || this.stopped) return;
-      if (view.waiting === true || view.status === 'running') { this.scheduleRemote(job); return; }
-      if (view.status === 'error') { this.failRemote(job); return; }
-      if (view.status !== 'idle' && view.status !== 'done' && view.status !== 'completed') {
+      const siblings = this.hasSiblingRemoteJob(job);
+      if (job.turnId && (view.waiting === true || view.status === 'running') && !siblings) {
+        this.scheduleRemote(job);
+        return;
+      }
+      if (view.status === 'error' && !siblings) {
+        this.failRemote(job);
+        return;
+      }
+      if (job.turnId && view.status !== 'error' && view.status !== 'idle' && view.status !== 'done' && view.status !== 'completed' && !siblings) {
         this.scheduleRemote(job);
         return;
       }
@@ -469,8 +1044,21 @@ export class LarkResearchCoordinator {
       );
       if (job.settled || this.stopped) return;
       const rows = Array.isArray(events) ? events : [];
+      if (!job.turnId) {
+        const started = rows.find(event =>
+          event?.type === 'turn.started'
+          && typeof event.turnId === 'string'
+          && event.turnId.length > 0
+          && event.data?.originRef === job.originRef);
+        if (!started?.turnId) {
+          this.scheduleRemote(job);
+          return;
+        }
+        job.turnId = started.turnId;
+      }
       const terminal = [...rows].reverse().find(event => event?.turnId === job.turnId && turnOutcome(event));
       if (!terminal) {
+        if (view.status === 'error' && !siblings) { this.failRemote(job); return; }
         // A briefly idle view can race the first stored turn events. Never send an empty success card.
         this.scheduleRemote(job);
         return;
@@ -488,7 +1076,7 @@ export class LarkResearchCoordinator {
     if (job.settled) return;
     job.settled = true;
     this.clearRemoteTimer(job);
-    this.remoteJobs.delete(this.remoteKey(job.hostId, job.threadId));
+    this.remoteJobs.delete(job.key);
     this.noteError('research_turn_failed');
   }
 
@@ -496,7 +1084,7 @@ export class LarkResearchCoordinator {
     if (job.settled) return;
     job.settled = true;
     this.clearRemoteTimer(job);
-    this.remoteJobs.delete(this.remoteKey(job.hostId, job.threadId));
+    this.remoteJobs.delete(job.key);
     if (!job.turnId) return;
     const fullAnswer = turnAnswer(events, job.turnId, Number.MAX_SAFE_INTEGER);
     const answer = clip(fullAnswer, MAX_CARD_ANSWER_CHARS)

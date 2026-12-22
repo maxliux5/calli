@@ -115,7 +115,7 @@ test('local mention research stores readonlyAuto inside researchTrigger and keep
     assert.equal(h.creates[0].permissionMode, 'ask');
     assert.equal(h.creates[0].readonlyAuto, undefined);
     assert.deepEqual(h.creates[0].researchTrigger,
-      { phrase: '请查一下这个问题', kind: 'mention_draft', readonlyAuto: true });
+      { phrase: '请查一下这个问题', kind: 'mention_draft', readonlyAuto: true, chatId: 'oc_test', senderId: '同事' });
     assert.equal(h.starts[0].proactive, true);
   } finally { h.coordinator.dispose(); }
 
@@ -123,7 +123,7 @@ test('local mention research stores readonlyAuto inside researchTrigger and keep
   try {
     await ask.coordinator.start(mentionContext());
     assert.equal(ask.creates[0].permissionMode, 'ask');
-    assert.deepEqual(ask.creates[0].researchTrigger, { phrase: '请查一下这个问题', kind: 'mention_draft' });
+    assert.deepEqual(ask.creates[0].researchTrigger, { phrase: '请查一下这个问题', kind: 'mention_draft', chatId: 'oc_test', senderId: '同事' });
     assert.equal(ask.creates[0].researchTrigger.readonlyAuto, undefined);
   } finally { ask.coordinator.dispose(); }
 
@@ -157,6 +157,8 @@ test('long or empty mention triggers still preserve readonlyAuto and produce val
       phrase: [...longText].slice(0, 40).join('').trim(),
       kind: 'mention_draft',
       readonlyAuto: true,
+      chatId: 'oc_test',
+      senderId: '同事',
     });
     assert.deepEqual(parseResearchTrigger(h.creates[0].researchTrigger), h.creates[0].researchTrigger);
   } finally { h.coordinator.dispose(); }
@@ -184,6 +186,8 @@ test('long or empty mention triggers still preserve readonlyAuto and produce val
       phrase: '@提及调研',
       kind: 'mention_draft',
       readonlyAuto: true,
+      chatId: 'oc_test',
+      senderId: '同事',
     });
     assert.deepEqual(parseResearchTrigger(eh.creates[0].researchTrigger), eh.creates[0].researchTrigger);
   } finally { eh.coordinator.dispose(); }
@@ -225,6 +229,8 @@ test('remote mention research sends the same permission mapping and nested reado
         phrase: '请查一下这个问题',
         kind: 'mention_draft',
         ...(expected[mode].readonlyAuto ? { readonlyAuto: true } : {}),
+        chatId: 'oc_test',
+        senderId: '同事',
       });
       const turn = remote.calls.find(call => call.method === 'POST' && call.path === '/api/threads/remote-1/turns');
       assert.equal(turn.body.proactive, true);
