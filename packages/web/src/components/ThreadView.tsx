@@ -646,7 +646,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                 />
               )}
               <ReferenceChips references={draft.references} />
-              {draft.notes.length > 0 && <SentNotes notes={draft.notes} loadFile={loadFile} loadImage={loadImage} onOpen={show} />}
+              {draft.notes.length > 0 && <SentNotes notes={draft.notes} images={item.images} loadFile={loadFile} loadImage={loadImage} onOpen={show} onOpenImage={(index) => openSentGallery(item.images, index)} />}
               {item.videos?.map(video => <SentVideo key={video.id} video={video} load={loadImage} />)}
               {quote !== null && (
                 <div className="bubble-quote" title={quote}>
@@ -2326,20 +2326,28 @@ export function optionLabel(option: ApprovalOption): string {
 /** The notes a message went out with: one quiet chip, opened to read them, like Codex. */
 function SentNotes({
   notes,
+  images,
   loadFile,
   loadImage,
   onOpen,
+  onOpenImage,
 }: {
   notes: Note[];
+  images?: ImageRef[];
   loadFile: (path: string) => Promise<Blob>;
   loadImage: (id: string) => Promise<Blob>;
   onOpen: (url: string, name?: string, quoteImage?: NoteImage) => void;
+  onOpenImage?: (index: number) => void;
 }) {
   const [open, setOpen] = useState(false);
   const singleImage = notes.length === 1 ? notes[0].image : undefined;
-  const chipLabel = singleImage
+  const attachedCount = new Set(notes.flatMap((n) => n.attachedImages ?? [])).size;
+  const baseLabel = singleImage
     ? t('view.quotedImageChip', noteImageLabel(singleImage, t('composer.quotedImage')))
     : t('composer.notes', notes.length);
+  const chipLabel = attachedCount > 0
+    ? `${baseLabel} · ${t('composer.noteAttached', attachedCount)}`
+    : baseLabel;
   return (
     <>
       <button type="button" className="notes-chip" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
@@ -2352,6 +2360,10 @@ function SentNotes({
           {notes.map((n, i) => {
             const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
             const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+            const attached = n.attachedImages?.length ? n.attachedImages : null;
+            const attachedList = attached ? attached.join(t('view.noteAttachedSep')) : '';
+            const firstImageIndex = attached ? attached[0] - 1 : -1;
+            const canOpenAttached = Boolean(onOpenImage && images && firstImageIndex >= 0 && firstImageIndex < images.length);
             return (
               <li key={i} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
                 <span className="note-num">{i + 1}</span>
@@ -2361,6 +2373,19 @@ function SentNotes({
                   {(n.quote || imgLabel) && <span className="note-quote">{n.quote || imgLabel}</span>}
                   {n.comment && <span className="note-comment">{n.comment}</span>}
                 </span>
+                {attached && (
+                  <button
+                    type="button"
+                    className="note-attached-chip"
+                    disabled={!canOpenAttached}
+                    aria-label={t('view.noteAttachedLabel', attachedList)}
+                    title={canOpenAttached ? t('view.enlarge') : t('view.noteAttachedLabel', attachedList)}
+                    onClick={() => canOpenAttached && onOpenImage?.(firstImageIndex)}
+                  >
+                    <IconImage size={11} />
+                    <span>{t('view.noteAttached', attachedList)}</span>
+                  </button>
+                )}
               </li>
             );
           })}

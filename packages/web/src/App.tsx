@@ -3703,7 +3703,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           else { setRouterThreadId(threadId); void api.thread(threadId).then(openThread).catch(handleError); }
         }} />}
       <SelectionMenu
-        onNote={(quote, comment, range, file) => {
+        onNote={(quote, comment, range, file, attachedImages) => {
           const id = `note-${Date.now()}`;
           if (range) noteRanges.current.set(id, range);
           const startNode = range?.startContainer ?? null;
@@ -3713,7 +3713,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           const receiver = targetEl ? (targetEl.dataset.noteThread || undefined) : (file && filesThreadId) || selectedId;
           // A passage quoted from another conversation says where it came from.
           const source = noteSource(range, receiver);
-          setNoteSignal({ draftKey: targetDraftKey, note: { id, quote, comment, nonce: Date.now(), ...(file ? { file } : {}), ...(source ? { source } : {}) } });
+          setNoteSignal({ draftKey: targetDraftKey, note: { id, quote, comment, nonce: Date.now(), ...(file ? { file } : {}), ...(source ? { source } : {}), ...(attachedImages?.length ? { pendingImages: attachedImages } : {}) } });
           if (file) setFilesNotePulse((v) => v + 1);
         }}
         onSideAsk={(text, threadId) => {

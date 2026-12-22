@@ -43,6 +43,7 @@ import {
   IconPaperclip,
   IconPen,
   IconFile,
+  IconImage,
   IconPlay,
   IconPin,
   IconPlus,
@@ -60,6 +61,10 @@ import { t } from '../i18n';
 /** A passage noted for the next message. The id ties it to its highlight in the conversation. */
 export interface DraftNote extends Note {
   id: string;
+  /** Draft-local PreparedImage ids bound to this note. */
+  attachedImageIds?: string[];
+  /** Newly attached images carried in from SelectionMenu until Composer merges them into Draft.images. */
+  pendingImages?: PreparedImage[];
 }
 
 /** What is left unsent in a box: the words, noted passages and pictures. */
@@ -76,8 +81,118 @@ interface Draft {
   focus?: boolean;
 }
 
+/** Merges a note (with any images carried from SelectionMenu) into the draft's notes and image list. */
+export function addNoteWithImages(
+  currentNotes: readonly DraftNote[],
+  currentImages: readonly PreparedImage[],
+  incoming: DraftNote,
+  maxImages = MAX_IMAGES,
+  preparingCount = 0,
+): {
+  notes: DraftNote[];
+  images: PreparedImage[];
+  addedNote: boolean;
+  droppedCount: number;
+  rejectedUrls: string[];
+} {
+  const { pendingImages, ...clean } = incoming;
+  const dupImage = clean.image && !clean.comment.trim()
+    && currentNotes.some((existing) => existing.image && !existing.comment.trim() && noteImageKey(existing.image) === noteImageKey(clean.image!));
+  if (dupImage || currentNotes.some((existing) => existing.id === clean.id)) {
+    return {
+      notes: [...currentNotes],
+      images: [...currentImages],
+      addedNote: false,
+      droppedCount: 0,
+      rejectedUrls: (pendingImages ?? []).filter((img) => !currentImages.some((cur) => cur.id === img.id)).map((img) => img.previewUrl),
+    };
+  }
+  const existingIds = new Set(currentImages.map((img) => img.id));
+  const incomingPending = (pendingImages ?? []).filter((img) => !existingIds.has(img.id));
+  const room = Math.max(0, maxImages - currentImages.length - preparingCount);
+  const accepted = incomingPending.slice(0, room);
+  const dropped = incomingPending.slice(room);
+  const alreadyBound = (pendingImages ?? []).filter((img) => existingIds.has(img.id)).map((img) => img.id);
+  const boundIds = [...new Set([...(clean.attachedImageIds ?? []), ...alreadyBound, ...accepted.map((img) => img.id)])];
+  const nextNote: DraftNote = {
+    ...clean,
+    ...(boundIds.length ? { attachedImageIds: boundIds } : {}),
+  };
+  return {
+    notes: [...currentNotes, nextNote],
+    images: accepted.length ? [...currentImages, ...accepted] : [...currentImages],
+    addedNote: true,
+    droppedCount: dropped.length,
+    rejectedUrls: dropped.map((img) => img.previewUrl),
+  };
+}
+
+/** Removes an image from Draft.images and strips its binding from every DraftNote. */
+export function removeDraftImage(
+  notes: readonly DraftNote[],
+  images: readonly PreparedImage[],
+  imageId: string,
+): { notes: DraftNote[]; images: PreparedImage[]; removed: PreparedImage | undefined } {
+  const removed = images.find((img) => img.id === imageId);
+  const nextImages = images.filter((img) => img.id !== imageId);
+  const nextNotes = notes.map((note) => {
+    if (!note.attachedImageIds?.includes(imageId)) return note;
+    const filtered = note.attachedImageIds.filter((id) => id !== imageId);
+    if (filtered.length) return { ...note, attachedImageIds: filtered };
+    const { attachedImageIds: _dropped, ...rest } = note;
+    return rest;
+  });
+  return { notes: nextNotes, images: nextImages, removed };
+}
+
+/** Removes a DraftNote and any images that were bound solely to that note. */
+export function removeDraftNote(
+  notes: readonly DraftNote[],
+  images: readonly PreparedImage[],
+  targetNoteId: string,
+): { notes: DraftNote[]; images: PreparedImage[]; removedImages: PreparedImage[] } {
+  const target = notes.find((note) => note.id === targetNoteId);
+  const nextNotes = notes.filter((note) => note.id !== targetNoteId);
+  const boundToTarget = new Set(target?.attachedImageIds ?? []);
+  if (boundToTarget.size === 0) {
+    return { notes: nextNotes, images: [...images], removedImages: [] };
+  }
+  const stillBound = new Set(nextNotes.flatMap((note) => note.attachedImageIds ?? []));
+  const toRemove = new Set([...boundToTarget].filter((id) => !stillBound.has(id)));
+  if (toRemove.size === 0) {
+    return { notes: nextNotes, images: [...images], removedImages: [] };
+  }
+  return {
+    notes: nextNotes,
+    images: images.filter((img) => !toRemove.has(img.id)),
+    removedImages: images.filter((img) => toRemove.has(img.id)),
+  };
+}
+
+/** Computes 1-based attachedImages indices against the final outgoing Draft.images order. */
+export function resolveDraftNotesForSend(
+  notes: readonly DraftNote[],
+  images: readonly PreparedImage[],
+): Note[] {
+  const indexById = new Map<string, number>();
+  images.forEach((img, idx) => indexById.set(img.id, idx + 1));
+  return notes.map((note) => {
+    const { id: _id, attachedImageIds, pendingImages: _pending, attachedImages: _stale, ...rest } = note;
+    const attachedImages = [...new Set(
+      (attachedImageIds ?? [])
+        .map((imgId) => indexById.get(imgId))
+        .filter((n): n is number => n !== undefined),
+    )].sort((a, b) => a - b);
+    return {
+      ...rest,
+      ...(attachedImages.length ? { attachedImages } : {}),
+    };
+  });
+}
+
 /** A box's content as the one text it is sent as: the notes, numbered, then the words. */
-const asMessage = (text: string, notes: Note[], references: ContextReference[] = []) => withNotes(notes, withReferences(attachedReferences(references, notes), text));
+const asMessage = (text: string, notes: DraftNote[], references: ContextReference[] = [], images: PreparedImage[] = []) =>
+  withNotes(resolveDraftNotesForSend(notes, images), withReferences(attachedReferences(references, notes), text));
 
 /** How long a send may take before the button says it is still going. */
 const SLOW_SEND_MS = 400;
@@ -582,7 +697,7 @@ export function Composer({
   const scopeRef = useRef(scope); scopeRef.current = scope;
   const loadedScope = useRef(scope);
   const inFlight = useRef<Sending | null>(null);
-  const unsettled = inFlight.current !== null && sameReferencedMessage(asMessage(text, notes, references), inFlight.current.text);
+  const unsettled = inFlight.current !== null && sameReferencedMessage(asMessage(text, notes, references, images), inFlight.current.text);
   const draftRef = useRef<Draft>({ text, notes, references, images, videos });
   // A navigation renders before its layout cleanup. Keep the departing draft, not the arriving key's stale state.
   if (loadedScope.current === scope) draftRef.current = { text, notes, references, images, videos, mentions, ...(unsettled ? { sending: inFlight.current! } : {}) };
@@ -591,7 +706,7 @@ export function Composer({
   keyRef.current = draftKey;
   const updateDraft = (change: Partial<Draft>, durable = true) => {
     const next = { ...draftRef.current, ...change };
-    if (next.sending && !sameReferencedMessage(asMessage(next.text, next.notes, next.references), next.sending.text)) delete next.sending;
+    if (next.sending && !sameReferencedMessage(asMessage(next.text, next.notes, next.references, next.images), next.sending.text)) delete next.sending;
     draftRef.current = next;
     if (change.text !== undefined) setText(change.text);
     if (change.references !== undefined) setReferences(change.references);
@@ -831,11 +946,26 @@ export function Composer({
     setMentionDismissed(true);
     ref.current?.focus();
   };
-  const restoreMessage = (value: string) => {
+  const restoreMessage = (value: string, restoredImages: readonly PreparedImage[] = []) => {
     referencePaste.invalidate();
     const restored = messageDraft(value);
+    const boundNotes = restoredImages.length
+      ? restored.notes.map((n) => {
+          const { attachedImages, ...rest } = n;
+          if (!attachedImages?.length) return rest;
+          const ids = attachedImages
+            .map((idx) => restoredImages[idx - 1]?.id)
+            .filter((id): id is string => Boolean(id));
+          return ids.length ? { ...rest, attachedImageIds: ids } : rest;
+        })
+      : restored.notes;
     const current = draftRef.current;
-    updateDraft({ references: mergeReferences(restored.references ?? [], current.references ?? []), notes: [...restored.notes, ...current.notes], text: [restored.text, current.text].filter(s => s.trim()).join('\n\n') });
+    updateDraft({
+      references: mergeReferences(restored.references ?? [], current.references ?? []),
+      notes: [...boundNotes, ...current.notes],
+      text: [restored.text, current.text].filter(s => s.trim()).join('\n\n'),
+      ...(restoredImages.length ? { images: [...restoredImages, ...current.images] } : {}),
+    }, restoredImages.length === 0);
   };
   const taskRefs = useRef<Array<HTMLTextAreaElement | null>>([]);
   const mentionListRef = useRef<HTMLDivElement>(null);
@@ -871,10 +1001,20 @@ export function Composer({
     if (!note) return;
     const { nonce: _nonce, ...added } = note;
     const current = draftRef.current;
-    const dupImage = added.image && !added.comment.trim()
-      && current.notes.some((existing) => existing.image && !existing.comment.trim() && noteImageKey(existing.image) === noteImageKey(added.image!));
-    if (attachedReferences(current.references ?? [], [...current.notes, added]).length > 12) onError(t('references.limit', 12));
-    else if (!dupImage && !current.notes.some(existing => existing.id === added.id)) updateDraft({ notes: [...current.notes, added] });
+    if (attachedReferences(current.references ?? [], [...current.notes, added]).length > 12) {
+      added.pendingImages?.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+      onError(t('references.limit', 12));
+    } else {
+      const merged = addNoteWithImages(current.notes, current.images, added, MAX_IMAGES, preparing);
+      merged.rejectedUrls.forEach((url) => URL.revokeObjectURL(url));
+      if (merged.droppedCount > 0) onError(t('composer.maxImagesDropped', MAX_IMAGES));
+      if (merged.addedNote) {
+        updateDraft({
+          notes: merged.notes,
+          ...(merged.images.length !== current.images.length ? { images: merged.images } : {}),
+        });
+      }
+    }
     onNoteConsumed?.(added.id);
     ref.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -955,7 +1095,7 @@ export function Composer({
     if (sendingRef.current) return '';
     commitNoteEdit(undefined, false);
     const current = draftRef.current;
-    const message = asMessage(current.text, current.notes, current.references);
+    const message = asMessage(current.text, current.notes, current.references, current.images);
     referencePaste.invalidate();
     setReferenceSignal(0);
     // The box may be gone before it renders again; its last word on the draft must be the empty one.
@@ -1076,7 +1216,7 @@ export function Composer({
     const ready = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
     const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (failed) onError(failed.reason instanceof Error ? failed.reason.message : t('composer.imageFailed'));
-    if (ready.length) setImages((prev) => [...prev, ...ready]);
+    if (ready.length) updateDraft({ images: [...draftRef.current.images, ...ready] }, false);
     ref.current?.focus();
   };
 
@@ -1087,11 +1227,10 @@ export function Composer({
     try {
       const taken = await onEditQueued(id);
       if (taken.mentions?.length) setMentions(current => [...taken.mentions!, ...current]);
-      restoreMessage(taken.text);
-      const room = MAX_IMAGES - images.length - preparing;
+      const room = MAX_IMAGES - draftRef.current.images.length - preparing;
       if (taken.images.length > room) onError(t('composer.maxImagesNotRestored', MAX_IMAGES));
       const back = taken.images.slice(0, Math.max(0, room)).map(restoreImage);
-      if (back.length) setImages((prev) => [...back, ...prev]);
+      restoreMessage(taken.text, back);
       ref.current?.focus();
       const returnedVideos = await (taken.videos ?? []);
       // What is in the box by now, not when the edit began: these may arrive a while later.
@@ -1110,11 +1249,9 @@ export function Composer({
   };
 
   const removeImage = (id: string) => {
-    setImages((prev) => {
-      const gone = prev.find((img) => img.id === id);
-      if (gone) URL.revokeObjectURL(gone.previewUrl);
-      return prev.filter((img) => img.id !== id);
-    });
+    const next = removeDraftImage(draftRef.current.notes, draftRef.current.images, id);
+    if (next.removed) URL.revokeObjectURL(next.removed.previewUrl);
+    updateDraft({ images: next.images, notes: next.notes });
   };
 
   const choose = (row: Selectable) => {
@@ -1346,7 +1483,7 @@ export function Composer({
     sendOwner.current = owner;
     setBusy(true);
     sendingRef.current = true;
-    const message = asMessage(sent.text, sent.notes, sent.references);
+    const message = asMessage(sent.text, sent.notes, sent.references, sent.images);
     const mark: Sending = { text: message, after: lastSent?.turnId ?? null };
     const sentFrom = draftKey;
     const delegate = Boolean(supervise && delegateMode);
@@ -1754,6 +1891,12 @@ export function Composer({
               {notes.map((n, i) => {
                 const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
                 const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+                const boundImages = (n.attachedImageIds ?? [])
+                  .map((imgId) => {
+                    const idx = images.findIndex((img) => img.id === imgId);
+                    return idx >= 0 ? { image: images[idx], index: idx + 1 } : null;
+                  })
+                  .filter((entry): entry is { image: PreparedImage; index: number } => entry !== null);
                 const editing = editingNoteId === n.id;
                 return (
                 <div key={n.id} className={`note-strip${n.image ? ' has-thumb' : ''}${editing ? ' editing' : ''}`}>
@@ -1811,6 +1954,24 @@ export function Composer({
                       n.comment && <span className="note-comment">{n.comment}</span>
                     )}
                   </span>
+                  {boundImages.length > 0 && (
+                    <button
+                      type="button"
+                      className="note-attached-chip with-thumbs"
+                      aria-label={t('composer.noteAttachedLabel', boundImages.length)}
+                      title={t('files.preview')}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setPreview(boundImages[0].image)}
+                    >
+                      <span className="note-attached-thumbs">
+                        {boundImages.slice(0, 3).map((entry) => (
+                          <img key={entry.image.id} src={entry.image.previewUrl} alt="" draggable={false} />
+                        ))}
+                      </span>
+                      <IconImage size={11} />
+                      <span>{t('composer.noteAttached', boundImages.length)}</span>
+                    </button>
+                  )}
                   <span className="note-actions">
                     <button
                       type="button"
@@ -1837,7 +1998,9 @@ export function Composer({
                       onClick={() => {
                         if (noteEditRef.current.id === n.id) resetNoteEdit();
                         if (notePreview?.noteId === n.id) setNotePreview(null);
-                        updateDraft({ notes: draftRef.current.notes.filter(value => value.id !== n.id) });
+                        const next = removeDraftNote(draftRef.current.notes, draftRef.current.images, n.id);
+                        next.removedImages.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+                        updateDraft({ notes: next.notes, images: next.images });
                       }}
                     >
                       <IconClose size={13} />

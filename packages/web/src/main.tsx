@@ -21,6 +21,7 @@ import './markdown-html.css';
 import './components/markdown-table.css';
 import './components/sent-images.css';
 import './components/image-quote.css';
+import './components/selection-menu.css';
 import './components/supervision-feed.css';
 import './components/agent-notice.css';
 import './components/thin-result.css';

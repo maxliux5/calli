@@ -31,22 +31,22 @@ export function makeImageNote(image: NoteImage): LocalDraftNote & { nonce: numbe
 }
 
 /** Coordinates image quotes between a `ThreadView` and its paired `Composer` in secondary panels. */
-export function useImageQuotes(
+export function useImageQuotes<T extends LocalDraftNote = LocalDraftNote>(
   externalNote?: (LocalDraftNote & { nonce: number }) | null,
   onExternalConsumed?: (id: string) => void,
-  onNotes?: (notes: LocalDraftNote[]) => void,
+  onNotes?: (notes: T[]) => void,
 ) {
   const [localNote, setLocalNote] = useState<(LocalDraftNote & { nonce: number }) | null>(null);
   const [quotedImageNumbers, setQuotedImageNumbers] = useState<Map<string, number>>(() => new Map());
   const quoteImage = useCallback((image: NoteImage) => {
     setLocalNote(makeImageNote(image));
   }, []);
-  const note = localNote ?? externalNote ?? null;
+  const note = (localNote ?? externalNote ?? null) as (T & { nonce: number }) | null;
   const onNoteConsumed = useCallback((id: string) => {
     setLocalNote((cur) => (cur?.id === id ? null : cur));
     onExternalConsumed?.(id);
   }, [onExternalConsumed]);
-  const onNotesChange = useCallback((notes: LocalDraftNote[]) => {
+  const onNotesChange = useCallback((notes: T[]) => {
     setQuotedImageNumbers(quotedImageNumbersOf(notes));
     onNotes?.(notes);
   }, [onNotes]);
