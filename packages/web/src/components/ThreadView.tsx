@@ -75,8 +75,9 @@ import { ImageStrip } from './ImageStrip';
 import { extractWorkImagePaths } from '../work-images';
 import { ImageQuoteOverlay, NoteImageThumb } from './NoteImageThumb';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
-import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconImage, IconInfo, IconPaperclip, IconQuote, IconRead, IconRefresh, IconSparkle, IconTray, IconWorktree } from './icons';
+import { ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconImage, IconInfo, IconPaperclip, IconQuote, IconRead, IconRefresh, IconSparkle, IconTray, IconWorktree } from './icons';
 import { combineSupervisionCounts, groupSupervisionItems, latestSupervisionStamp, planSupervisionTimeline, supervisionWakeLabel, visibleSupervisionItems, type SupervisionTurnModel } from '../supervision';
+import { AgentNoticeGroup, AgentNoticeItem } from './AgentNoticeGroup';
 import {
   SupervisionAcceptLine,
   SupervisionAnswerGroup,
@@ -501,6 +502,9 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           />
         );
       }
+      if (entry.kind === 'notice-group') {
+        return <AgentNoticeGroup key={entry.key} entries={entry.entries} />;
+      }
       const { item, originalIndex } = entry;
       const idx = originalIndexes.get(item.key) ?? originalIndex;
       switch (item.kind) {
@@ -521,7 +525,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           const title = item.confirmation ? item.text.replace(new RegExp(`^${PERSONAL_CONFIRMATION_TEXT}[：:]?`), '') : item.text;
           // In her own conversation a matter to confirm is looked at on the desk, among the new finds.
           const go = onOpenFinds ? <button type="button" className="agent-notice-link" onClick={onOpenFinds}>{t('personal.openFinds')}</button> : <a href="#/todos">{t('personal.openPlans')}</a>;
-          return <div key={item.key} className="agent-notice"><IconBell size={14} /><span>{item.confirmation ? (title ? t('personal.confirmTitle', title) : t('personal.confirm')) : <>{t('personal.notice')} {title}</>}{item.confirmation && <> · {go}</>}</span></div>;
+          return <AgentNoticeItem key={item.key} item={item} title={title} action={item.confirmation ? go : undefined} />;
         }
         case 'agent-warning': return <div key={item.key} className={'agent-notice agent-warning' + (item.warning ? ' warn' : '')}><IconInfo size={14} /><span>{item.text}</span></div>;
         case 'model-switch': return <div key={item.key} className="context-compaction handover-divider">{t('auto.switched', item.model, item.previous, t(item.reason === 'exhausted' ? 'auto.exhausted' : 'auto.near'))}</div>;

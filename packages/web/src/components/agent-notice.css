@@ -1,0 +1,168 @@
+/*
+ * Collapsible timeline notice pill and single long-notice disclosure.
+ * Reuses the visual tokens and geometry of supervision-feed.css without touching styles.css budgets.
+ */
+
+.agent-notice.agent-notice-inline {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.agent-notice.agent-notice-inline > svg {
+  align-self: flex-start;
+  margin-top: 3px;
+}
+
+.agent-notice.agent-notice-inline > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-notice-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  align-self: flex-start;
+  gap: 0;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--user-bg);
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.agent-notice-card:hover {
+  border-color: var(--border);
+}
+
+.agent-notice-card.open {
+  width: 100%;
+  border-radius: var(--radius);
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+
+.agent-notice-toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  line-height: 1.35;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.agent-notice-toggle:hover {
+  color: var(--text);
+}
+
+.agent-notice-toggle:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.agent-notice-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+}
+
+.agent-notice-label {
+  flex: none;
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.agent-notice-sep {
+  flex: none;
+  color: var(--faint);
+}
+
+.agent-notice-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.agent-notice-chevron {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  color: var(--faint);
+}
+
+.agent-notice-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 12px 8px;
+  border-top: 1px solid var(--border);
+}
+
+.agent-notice-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 0;
+  color: var(--text);
+  line-height: 1.6;
+}
+
+.agent-notice-row + .agent-notice-row {
+  border-top: 1px solid var(--border);
+}
+
+.agent-notice-index {
+  flex: none;
+  min-width: 1.4em;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-notice-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.agent-notice-detail {
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  color: var(--text);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}

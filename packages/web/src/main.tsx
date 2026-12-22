@@ -22,6 +22,7 @@ import './components/markdown-table.css';
 import './components/sent-images.css';
 import './components/image-quote.css';
 import './components/supervision-feed.css';
+import './components/agent-notice.css';
 import './components/thin-result.css';
 import './components/pending-decision.css';
 import './components/quiet-decisions.css';

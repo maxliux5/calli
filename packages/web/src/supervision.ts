@@ -3,6 +3,7 @@ import { channelLabel, type Item, type SupervisionAction, type TurnGroup } from 
 
 export type SupervisionAnswerEntry = Extract<SupervisionAction, { action: 'answer' }>;
 export type SupervisionBranchEntry = Extract<SupervisionAction, { action: 'branch' }>;
+export type AgentNoticeEntry = Extract<Item, { kind: 'notice' }>;
 
 /** Minimum consecutive branch handoff cards before collapsing behind a summary pill (matching Persona). */
 export const BRANCH_COLLAPSE_MIN = 3;
@@ -21,6 +22,11 @@ export type GroupedRenderEntry =
       kind: 'supervision-branches';
       key: string;
       entries: SupervisionBranchEntry[];
+    }
+  | {
+      kind: 'notice-group';
+      key: string;
+      entries: AgentNoticeEntry[];
     };
 
 export interface SilentSupervisionMeta {
@@ -487,6 +493,21 @@ export function groupSupervisionItems(list: Item[]): GroupedRenderEntry[] {
           key: item.key,
           entries: [branch],
         });
+      }
+      continue;
+    }
+    if (item.kind === 'notice' && !item.confirmation) {
+      const prev = out[out.length - 1];
+      if (prev?.kind === 'notice-group') {
+        prev.entries.push(item);
+      } else if (prev?.kind === 'item' && prev.item.kind === 'notice' && !prev.item.confirmation) {
+        out[out.length - 1] = {
+          kind: 'notice-group',
+          key: `notice-group:${prev.item.key}`,
+          entries: [prev.item, item],
+        };
+      } else {
+        out.push({ kind: 'item', item, originalIndex: i });
       }
       continue;
     }
