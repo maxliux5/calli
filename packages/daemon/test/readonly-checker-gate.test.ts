@@ -370,6 +370,7 @@ test('read-only checker gate rejects writes, red lines, sensitive paths and shel
     'ssh --help',
     'scp --help',
     'lark-cli im +messages-send --text hi --help',
+    'bytedcli release help',
   ];
   for (const command of commands) expectDecision(command, 'reject_write');
 
@@ -381,6 +382,106 @@ test('read-only checker gate rejects writes, red lines, sensitive paths and shel
     toolApproval('Read', { file_path: '.env' }, 'read').decision,
     'reject_write',
   );
+});
+
+test('read-only checker gate allows git ls-remote, lark-cli and bytedcli read-only queries and blocks mutations', () => {
+  const allowed = [
+    'git ls-remote origin',
+    'git ls-remote --heads origin main',
+    'git ls-remote --tags --refs origin',
+    'git ls-remote --sort=v:refname origin',
+    'lark-cli --profile calli im +chat-search --query 项目',
+    'lark-cli im +chat-list --page-size 20',
+    'lark-cli im +chat-messages-list --chat-id oc_123 --page-size 50 2>/dev/null',
+    'lark-cli im +messages-search --query 周报',
+    'lark-cli im +messages-mget --message-ids om_1,om_2',
+    'lark-cli im +chat-members-list --chat-id oc_123',
+    'lark-cli im chats list --page-size 10',
+    'lark-cli im messages list --container-id oc_123',
+    'lark-cli im messages get --message-id om_1',
+    'lark-cli docs +fetch --doc https://example.feishu.cn/docx/abc',
+    'lark-cli docx +get --doc-token doc_1',
+    'lark-cli wiki +search --query 架构',
+    'lark-cli drive +list --folder-token fld_1',
+    'lark-cli sheets read --spreadsheet-token sht_1 --range A1:B5',
+    'lark-cli bitable list --app-token app_1 --table-id tbl_1',
+    'lark-cli calendar list --calendar-id primary',
+    'lark-cli minutes info --minute-token min_1',
+    'lark-cli vc get --meeting-no 123456',
+    'lark-cli docs +search --query "update doc"',
+    'lark-cli im +messages-resources-download --help',
+    'bytedcli log search-psm-log --psm ecom.alliance.ai --request-id req_1',
+    'bytedcli log get --id 1',
+    'bytedcli log search --query error',
+    'bytedcli log query --sql "select 1"',
+    'bytedcli log list',
+    'bytedcli codebase search "create table"',
+    'bytedcli codebase get --repo foo',
+    'bytedcli codebase list',
+    'bytedcli codebase read --path src/a.ts',
+    'bytedcli codebase diff --id 1',
+    'bytedcli codebase mr get --id 42',
+    'bytedcli codebase mr list --repo foo',
+    'bytedcli meego get --id 123',
+    'bytedcli meego list --project p1',
+    'bytedcli meego search --query bug',
+    'bytedcli meego query --sql "x"',
+    'bytedcli tcc get --ns foo --key bar',
+    'bytedcli tcc list --ns foo',
+    'bytedcli tcc diff --ns foo --key bar',
+    'bytedcli bits get --id 1',
+    'bytedcli bits list',
+    'bytedcli bits status --id 1',
+    'bytedcli bits log --id 1',
+  ];
+  for (const command of allowed) expectDecision(command, 'allow_readonly');
+
+  const rejected = [
+    'git ls-remote --upload-pack=evil origin',
+    'git ls-remote -u /bin/sh origin',
+    'git ls-remote "ext::sh -c id"',
+    'lark-cli im +messages-send --chat-id oc_1 --text hi',
+    'lark-cli im +messages-reply --message-id om_1 --text hi',
+    'lark-cli im +messages-forward --message-id om_1 --chat-id oc_2',
+    'lark-cli im +chat-create --name test',
+    'lark-cli docs +update --doc-token d1',
+    'lark-cli docs +create --title test',
+    'lark-cli drive upload --file a.txt',
+    'lark-cli im +chat-members-add-member --chat-id oc_1',
+    'lark-cli im +messages-batch-delete --ids om_1',
+    'lark-cli im +chat-kick --chat-id oc_1',
+    'lark-cli config init',
+    'lark-cli auth login',
+    'lark-cli docs +fetch --doc d1 --output-file /tmp/a.md',
+    'lark-cli docs +fetch --doc d1 -o /tmp/a.md',
+    'lark-cli docs +fetch --doc d1 > /tmp/a.md',
+    'lark-cli im +chat-messages-list --chat-id $(whoami)',
+    'lark-cli im +chat-messages-list --chat-id oc_1 && cat .env',
+    'bytedcli codebase mr create --repo foo',
+    'bytedcli codebase mr merge --id 1',
+    'bytedcli tcc update --ns foo --key bar',
+    'bytedcli tcc release --id 1',
+    'bytedcli bits deploy --id 1',
+    'bytedcli bits trigger --id 1',
+    'bytedcli meego delete --id 1',
+    'bytedcli kani apply --role read',
+    'bytedcli iam grant --user a',
+    'bytedcli log search-psm-log --psm foo --output-file /tmp/a',
+    'bytedcli log search-psm-log --psm foo -o /tmp/a',
+    'bytedcli log search-psm-log --psm foo --output-dir /tmp/a',
+    'bytedcli log search-psm-log --psm foo > /tmp/a',
+    'bytedcli log search-psm-log --psm $(id)',
+    'bytedcli tcc get --ns foo && cat ~/.ssh/id_rsa',
+  ];
+  for (const command of rejected) expectDecision(command, 'reject_write');
+
+  const asked = [
+    'lark-cli im +messages-resources-download --message-id om_1',
+    'lark-cli docs +fetch --doc d1 --output-dir /tmp/x'.replace('--output-dir', '--unknown-weird-flag'),
+    'bytedcli unknown-service list',
+  ];
+  expectDecision(asked[0]!, 'ask_human');
+  expectDecision(asked[2]!, 'ask_human');
 });
 
 test('unknown or ambiguous checker operations wait for a human', () => {
@@ -439,7 +540,6 @@ test('unknown or ambiguous checker operations wait for a human', () => {
     '/tmp/lark-cli --help',
     '../lark-cli --help',
     'gh repo delete help',
-    'bytedcli release help',
     'lark-cli help a b c d',
     'lark-cli --help im',
     'lark-cli -h im',

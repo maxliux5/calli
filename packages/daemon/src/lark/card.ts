@@ -1659,6 +1659,42 @@ export function buildNoticeCard(opts: {
   return card.build(fallback, opts.openUrl);
 }
 
+export function buildGoalLoopAlertCard(opts: {
+  objective: string;
+  status: 'blocked' | 'done';
+  doneCount: number;
+  totalCount: number;
+  threadTitle?: string;
+  reason?: string | null;
+  openUrl: string;
+  nowMs?: number;
+}): BuiltCard {
+  const blocked = opts.status === 'blocked';
+  const shortObjective = clipRunes(oneLine(redactSensitive(opts.objective || '目标循环')), 36);
+  const head = `${blocked ? '目标循环卡住' : '目标循环已完成'} · ${shortObjective}`;
+  const color: CardColor = blocked ? 'orange' : 'green';
+  const tagLabel = blocked ? '卡住' : '已完成';
+  const progress = `${opts.doneCount}/${opts.totalCount}`;
+  const subtitle = `${opts.threadTitle?.trim() || 'Calli'} · 进度 ${progress}`;
+  const card = new CardBuilder(head, color, head)
+    .subtitle(subtitle)
+    .tag(tagLabel, color)
+    .markdown(`进度：**${progress}**`);
+  const cleanReason = opts.reason ? clipRunes(oneLine(redactSensitive(opts.reason)), 400) : '';
+  if (blocked && cleanReason) {
+    card.markdown(`卡点原因：${escapeMarkdown(cleanReason)}`);
+  }
+  if (opts.nowMs !== undefined) card.meta(localTime(opts.nowMs));
+  card.appendToLinks(pageButton('打开会话', opts.openUrl, 'default'));
+  const fallback = [
+    `[Calli] ${head}`,
+    `进度：${progress}`,
+    ...(blocked && cleanReason ? [`卡点原因：${cleanReason}`] : []),
+    ...(opts.openUrl ? [`打开：${opts.openUrl}`] : []),
+  ].join('\n');
+  return card.build(fallback, opts.openUrl);
+}
+
 export function buildTestCard(opts: { time: string; nowMs?: number; openUrl: string; botName?: string }): BuiltCard {
   const when = opts.nowMs !== undefined ? localTime(opts.nowMs) : escapeMarkdown(opts.time);
   const card = new CardBuilder('Calli 飞书通知已连通', 'blue', 'Calli 飞书通知已连通')

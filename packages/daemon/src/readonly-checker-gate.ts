@@ -348,6 +348,38 @@ const GIT_READ_SUBCOMMANDS = new Set([
   'show-ref', 'symbolic-ref',
 ]);
 
+function validateGitLsRemote(args: string[]): Verdict {
+  const allowedFlags = new Set(['--heads', '-h', '--tags', '-t', '--refs', '--quiet', '-q', '--exit-code', '--get-url', '--symref']);
+  let optionsEnded = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!optionsEnded && arg === '--') {
+      optionsEnded = true;
+      continue;
+    }
+    if (!optionsEnded && arg.startsWith('-')) {
+      if (arg === '-u' || arg.startsWith('-u')
+        || /^--(?:upload-pack|receive-pack|exec|config|output|ou|o$|open|ext(?:$|-d)|external|paginate|pager)/i.test(arg)) {
+        return reject(`git ls-remote 参数可能执行外部程序、注入配置或写文件：${arg}`);
+      }
+      if (arg === '--sort') {
+        if (!args[++i]) return ask('git ls-remote --sort 缺少参数值');
+        continue;
+      }
+      if (arg.startsWith('--sort=')) continue;
+      if (allowedFlags.has(arg)) continue;
+      return ask(`未确认的 git ls-remote 参数：${arg}`);
+    }
+    if (/^(?:ext|fd)::/i.test(arg)) {
+      return reject(`git ls-remote 禁止外部传输协议：${arg}`);
+    }
+    if (touchesSensitivePath(arg)) {
+      return reject('git ls-remote 目标指向敏感路径');
+    }
+  }
+  return allow('只读 git ls-remote');
+}
+
 function validateGitBranch(args: string[]): Verdict {
   const allowed = new Set(['--list', '-l', '-a', '--all', '-r', '--remotes', '--show-current']);
   const valueOptions = new Set(['--contains', '--merged', '--no-merged']);
@@ -439,6 +471,7 @@ function validateGit(args: string[]): Verdict {
   if (sub === 'branch') return validateGitBranch(rest);
   if (sub === 'symbolic-ref') return validateGitSymbolicRef(rest);
   if (sub === 'worktree') return validateGitWorktree(rest);
+  if (sub === 'ls-remote') return validateGitLsRemote(rest);
   if (!GIT_READ_SUBCOMMANDS.has(sub)) return ask(`未列入只读白名单的 git 子命令：${sub}`);
 
   for (const arg of rest) {
@@ -804,7 +837,7 @@ const SHORT_HELP_DENIED_COMMANDS = new Set([
   'mysql', 'mysqldump', 'psql', 'redis-cli', 'mongo', 'mongosh', 'sqlite3',
   'ldapsearch', 'ping', 'nc', 'dig', 'host',
 ]);
-const HELP_SUBCOMMAND_RE = /^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,40}$/;
+const HELP_SUBCOMMAND_RE = /^\+?[a-zA-Z0-9][a-zA-Z0-9:_-]{0,40}$/;
 const HELP_COMMAND_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const HELP_DENIED_COMMANDS = new Set([
   'sh', 'bash', 'zsh', 'dash', 'ksh', 'csh', 'tcsh', 'fish', 'ash',
@@ -844,6 +877,121 @@ function isPureHelpOrVersionCommand(command: string, args: string[]): boolean {
   return arePureHelpSubcommands(args.slice(0, -1), 4);
 }
 
+const LARK_IM_READ_ACTIONS = new Set([
+  '+chat-search', '+chat-list', '+chat-messages-list', '+messages-search', '+messages-mget', '+chat-members-list',
+]);
+const LARK_IM_READ_TWO_TOKEN = new Set(['chats list', 'messages list', 'messages get']);
+const LARK_CONTENT_READ_DOMAINS = new Set([
+  'docs', 'docx', 'wiki', 'drive', 'sheets', 'bitable', 'calendar', 'minutes', 'vc',
+]);
+const LARK_CONTENT_READ_ACTIONS = new Set([
+  '+fetch', '+search', '+list', '+get', 'get', 'list', 'search', 'info', 'read',
+]);
+const LARK_WRITE_TOKEN_RE = /(?:^|[-_+:])(?:send|reply|forward|create|update|delete|remove|patch|write|upload|batch[-_]?delete|add[-_]?member|kick|grant|apply)(?:$|[-_+:])/i;
+const LARK_BAD_FLAG_RE = /^(?:-o|--output(?:-[a-z-]+)?(?:=|$)|--out(?:=|$)|--save(?:-[a-z-]+)?(?:=|$)|--dest(?:=|$)|--write(?:=|$)|--download(?:=|$)|--upload(?:=|$)|--config(?:-file)?(?:=|$)|--exec(?:=|$)|--script(?:=|$)|--body-file(?:=|$)|--data-file(?:=|$)|--input-file(?:=|$)|--params-file(?:=|$)|--cookie(?:=|$)|--app[-_]?secret(?:=|$)|--(?:access|auth|refresh|api)[-_]?token(?:=|$))/i;
+
+const BYTEDCLI_SINGLE_READ_ACTIONS: Record<string, Set<string>> = {
+  log: new Set(['search-psm-log', 'get', 'search', 'query', 'list']),
+  codebase: new Set(['search', 'get', 'list', 'read', 'diff']),
+  meego: new Set(['get', 'list', 'search', 'query']),
+  tcc: new Set(['get', 'list', 'diff']),
+  bits: new Set(['get', 'list', 'status', 'log']),
+};
+const BYTEDCLI_TWO_TOKEN_READ_ACTIONS = new Set(['codebase mr get', 'codebase mr list']);
+const BYTEDCLI_WRITE_TOKEN_RE = /(?:^|[-_+:])(?:create|update|delete|release|deploy|publish|merge|apply|grant|request|approve|trigger|submit|write)(?:$|[-_+:])/i;
+const BYTEDCLI_BAD_FLAG_RE = /^(?:-o|--output(?:-[a-z-]+)?(?:=|$)|--out(?:=|$)|--save(?:-[a-z-]+)?(?:=|$)|--dest(?:=|$)|--write(?:=|$)|--download(?:=|$)|--upload(?:=|$)|--config(?:-file)?(?:=|$)|--exec(?:=|$)|--apply(?:=|$)|--submit(?:=|$)|--publish(?:=|$)|--deploy(?:=|$)|--app[-_]?secret(?:=|$)|--(?:access|auth|refresh|api)[-_]?token(?:=|$))/i;
+
+function leadingSubcommands(args: string[]): string[] {
+  const out: string[] = [];
+  for (const arg of args) {
+    if (arg.startsWith('-')) break;
+    out.push(arg);
+  }
+  return out;
+}
+
+function skipLeadingProfileFlag(args: string[]): string[] {
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i]!;
+    if (arg === '--profile') {
+      const value = args[i + 1];
+      if (!value || !/^[A-Za-z0-9._-]+$/.test(value) || touchesSensitivePath(value)) return args;
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith('--profile=')) {
+      const value = arg.slice('--profile='.length);
+      if (!value || !/^[A-Za-z0-9._-]+$/.test(value) || touchesSensitivePath(value)) return args;
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return args.slice(i);
+}
+
+function validateLarkCli(args: string[]): Verdict {
+  const trimmed = skipLeadingProfileFlag(args);
+  const subs = leadingSubcommands(trimmed);
+  const domain = subs[0]?.toLowerCase() ?? '';
+  const action = subs[1]?.toLowerCase() ?? '';
+  const third = subs[2]?.toLowerCase() ?? '';
+
+  const isAllowedRead = (domain === 'im' && (LARK_IM_READ_ACTIONS.has(action) || LARK_IM_READ_TWO_TOKEN.has(`${action} ${third}`)))
+    || (LARK_CONTENT_READ_DOMAINS.has(domain) && LARK_CONTENT_READ_ACTIONS.has(action));
+
+  if (isAllowedRead) {
+    for (const arg of args) {
+      if (arg.startsWith('-') && LARK_BAD_FLAG_RE.test(arg)) {
+        return reject(`lark-cli 参数可能写盘、修改配置或执行操作：${arg}`);
+      }
+    }
+    return allow(`只读 lark-cli ${domain} ${action}${domain === 'im' && LARK_IM_READ_TWO_TOKEN.has(`${action} ${third}`) ? ` ${third}` : ''}`);
+  }
+
+  if ((domain === 'config' && action === 'init') || (domain === 'auth' && action === 'login')) {
+    return reject(`lark-cli ${domain} ${action} 会修改配置或登录态`);
+  }
+  const hitWrite = subs.find((token) => LARK_WRITE_TOKEN_RE.test(token));
+  if (hitWrite) {
+    return reject(`lark-cli 写/发/申权子命令禁止自动放行：${hitWrite}`);
+  }
+  if (isPureHelpOrVersionCommand('lark-cli', args)) {
+    return allow('只读帮助或版本查询：lark-cli');
+  }
+  return ask(`未列入只读白名单的 lark-cli 命令：${subs.slice(0, 3).join(' ') || '(空)'}`);
+}
+
+function validateBytedCli(args: string[]): Verdict {
+  const subs = leadingSubcommands(args);
+  const service = subs[0]?.toLowerCase() ?? '';
+  const action = subs[1]?.toLowerCase() ?? '';
+  const third = subs[2]?.toLowerCase() ?? '';
+
+  const twoTokenKey = `${service} ${action} ${third}`;
+  const isTwoTokenRead = BYTEDCLI_TWO_TOKEN_READ_ACTIONS.has(twoTokenKey);
+  const isSingleRead = Boolean(BYTEDCLI_SINGLE_READ_ACTIONS[service]?.has(action));
+
+  if (isTwoTokenRead || isSingleRead) {
+    for (const arg of args) {
+      if (arg.startsWith('-') && BYTEDCLI_BAD_FLAG_RE.test(arg)) {
+        return reject(`bytedcli 参数可能写盘、修改配置或执行变更：${arg}`);
+      }
+    }
+    return allow(`只读 bytedcli ${isTwoTokenRead ? twoTokenKey : `${service} ${action}`}`);
+  }
+
+  const hitWrite = subs.find((token) => BYTEDCLI_WRITE_TOKEN_RE.test(token));
+  if (hitWrite) {
+    return reject(`bytedcli 写/发布/申权子命令禁止自动放行：${hitWrite}`);
+  }
+  if (isPureHelpOrVersionCommand('bytedcli', args)) {
+    return allow('只读帮助或版本查询：bytedcli');
+  }
+  return ask(`未列入只读白名单的 bytedcli 命令：${subs.slice(0, 3).join(' ') || '(空)'}`);
+}
+
 function validateBareCommand(command: string, args: string[]): Verdict {
   if (WRITE_COMMANDS.has(command)) return reject(`${command} 会修改文件、进程或系统状态`);
   if (command === 'git') {
@@ -853,6 +1001,8 @@ function validateBareCommand(command: string, args: string[]): Verdict {
     }
     return verdict;
   }
+  if (command === 'lark-cli') return validateLarkCli(args);
+  if (command === 'bytedcli') return validateBytedCli(args);
   if (command === 'npm') return validateNpm(args);
   if (command === 'npx') return validateNpx(args);
   if (command === 'node') return validateNodeTest('node', args);

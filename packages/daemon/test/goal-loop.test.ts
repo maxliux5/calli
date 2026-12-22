@@ -729,3 +729,70 @@ test('sources and suggestions persist across restart and work via CLI subcommand
     await h2.close(true);
   }
 });
+
+test('GoalLoopEngine only emits alerts when entering blocked or done and deduplicates same-status saves', async () => {
+  const h = await setupHarness();
+  try {
+    const thread = h.store.createThread({
+      id: 'gl-alert-thread',
+      agent: 'fake',
+      cwd: h.dir,
+      title: 'Alert test',
+      permissionMode: 'ask',
+      model: null,
+      effort: null,
+    });
+    const alerts: Array<{ status: string; doneCount: number; totalCount: number; reason?: string | null }> = [];
+    h.manager.goalLoop.setAlertHandler((alert) => {
+      alerts.push({
+        status: alert.status,
+        doneCount: alert.doneCount,
+        totalCount: alert.totalCount,
+        reason: alert.reason,
+      });
+    });
+
+    // Planning -> active -> intermediate item progress -> paused -> active stay completely silent.
+    h.manager.goalLoop.put(thread.id, {
+      objective: '完成上线前验收',
+      status: 'planning',
+      autoAdvance: false,
+      items: [
+        { id: 't1', title: '第一步' },
+        { id: 't2', title: '第二步', dependsOn: ['t1'] },
+      ],
+    });
+    h.manager.goalLoop.put(thread.id, { status: 'active' });
+    h.manager.goalLoop.updateItem(thread.id, 't1', { status: 'done' });
+    await h.manager.goalLoop.action(thread.id, 'pause');
+    await h.manager.goalLoop.action(thread.id, 'resume');
+    assert.equal(alerts.length, 0);
+
+    // active -> blocked fires once with reason.
+    h.manager.goalLoop.updateItem(thread.id, 't2', { status: 'blocked', lastError: '等待外部审批' });
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0]!.status, 'blocked');
+    assert.equal(alerts[0]!.doneCount, 1);
+    assert.equal(alerts[0]!.totalCount, 2);
+    assert.match(alerts[0]!.reason ?? '', /等待外部审批/);
+
+    // Re-saving while already blocked does not emit again.
+    h.manager.goalLoop.put(thread.id, { status: 'blocked', blockedReason: '仍是同一卡点' });
+    assert.equal(alerts.length, 1);
+
+    // Recover and complete all items -> active -> done fires once.
+    h.manager.goalLoop.updateItem(thread.id, 't2', { status: 'pending' });
+    await h.manager.goalLoop.action(thread.id, 'resume');
+    h.manager.goalLoop.updateItem(thread.id, 't2', { status: 'done' });
+    assert.equal(alerts.length, 2);
+    assert.equal(alerts[1]!.status, 'done');
+    assert.equal(alerts[1]!.doneCount, 2);
+    assert.equal(alerts[1]!.totalCount, 2);
+
+    // Re-saving while already done does not emit again.
+    h.manager.goalLoop.put(thread.id, { objective: '完成上线前验收（备注）' });
+    assert.equal(alerts.length, 2);
+  } finally {
+    await h.close(true);
+  }
+});

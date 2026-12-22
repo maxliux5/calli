@@ -135,6 +135,16 @@ export interface CollectSignalsResult {
 
 export type GoalLoopAction = 'start' | 'step' | 'pause' | 'resume' | 'clear';
 
+export interface GoalLoopAlertPayload {
+  threadId: string;
+  objective: string;
+  status: 'blocked' | 'done';
+  doneCount: number;
+  totalCount: number;
+  reason?: string | null;
+  updatedAt: string;
+}
+
 export interface GoalLoopHost {
   getThread(id: string): ThreadRecord;
   subscribe(listener: (ev: StoredEvent) => void): () => void;
@@ -709,12 +719,17 @@ export class GoalLoopEngine {
   private readonly stepping = new Set<string>();
   private readonly advanceTimers = new Map<string, NodeJS.Timeout>();
   private readonly injectedDigests = new Map<string, string>();
+  private onAlert: ((alert: GoalLoopAlertPayload) => void) | null = null;
   private disposed = false;
 
   constructor(
     private readonly store: Store,
     private readonly host: GoalLoopHost,
   ) {}
+
+  setAlertHandler(handler: ((alert: GoalLoopAlertPayload) => void) | null): void {
+    this.onAlert = handler;
+  }
 
   start(): void {
     this.disposed = false;
@@ -773,11 +788,32 @@ export class GoalLoopEngine {
   }
 
   private persist(loop: GoalLoopRecord, emit = true): GoalLoopRecord {
+    const prev = this.get(loop.threadId);
     const json = JSON.stringify(loop);
     this.store.saveGoalLoop(loop.threadId, json, loop.createdAt, loop.updatedAt);
     this.indexLoopWorkers(loop);
     this.writeMirror(loop);
     if (emit) this.host.emitGoalLoopUpdated(loop.threadId, loop);
+    if (
+      this.onAlert
+      && (loop.status === 'blocked' || loop.status === 'done')
+      && prev?.status !== loop.status
+    ) {
+      const doneCount = loop.items.filter((i) => isSettled(i.status)).length;
+      try {
+        this.onAlert({
+          threadId: loop.threadId,
+          objective: loop.objective,
+          status: loop.status,
+          doneCount,
+          totalCount: loop.items.length,
+          reason: loop.status === 'blocked' ? (loop.blockedReason ?? null) : null,
+          updatedAt: loop.updatedAt,
+        });
+      } catch {
+        // Notification failures must never break Goal Loop state persistence.
+      }
+    }
     return loop;
   }
 

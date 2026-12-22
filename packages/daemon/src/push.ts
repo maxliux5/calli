@@ -20,6 +20,7 @@ import {
   buildBriefCard,
   buildDecisionBriefCard,
   buildFailureCard,
+  buildGoalLoopAlertCard,
   buildInputCard,
   buildNoticeCard,
   buildResolvedCard,
@@ -236,6 +237,16 @@ export interface SuperagentBatchDecision {
   routerId?: string | null;
   recommendation?: string;
   kind: 'needs_user' | 'review' | 'batch';
+}
+
+export interface GoalLoopAlertInput {
+  threadId: string;
+  objective: string;
+  status: 'blocked' | 'done';
+  doneCount: number;
+  totalCount: number;
+  reason?: string | null;
+  updatedAt: string;
 }
 
 export interface PushServiceOptions {
@@ -520,6 +531,7 @@ export class PushService {
     this.store.resetClaimedLarkPending();
     this.off = manager.subscribe((e) => this.onEvent(e));
     manager.topicSupervision.attachPush(this);
+    manager.goalLoop.setAlertHandler((alert) => { this.sendGoalLoopAlert(alert); });
   }
 
   private now(): number {
@@ -1516,6 +1528,59 @@ export class PushService {
       decision: decisionAction ? this.prepareCardDecision(settings, key, decisionAction) : undefined,
     });
     this.queue.push({ record, body: fullBody, card, settings });
+    void this.drain();
+    return record;
+  }
+
+  /** Sends one minimal Feishu card when a Goal Loop transitions into `blocked` or `done`. */
+  sendGoalLoopAlert(input: GoalLoopAlertInput): PushRecord | null {
+    if (this.stopped) return null;
+    if (input.status !== 'blocked' && input.status !== 'done') return null;
+    const key = `goal-loop:${input.threadId}:${input.status}:${input.updatedAt}`;
+    const shortObjective = clipRunes(oneLine(redactSensitive(input.objective || '目标循环')), 36);
+    const title = `${input.status === 'blocked' ? '目标循环卡住' : '目标循环已完成'} · ${shortObjective}`;
+    const kind: PushKind = input.status === 'blocked' ? 'notice' : 'done';
+    if (this.options.managedByHub) return this.droppedByHub(kind, key, input.threadId, title);
+    if (!this.settings().enabled) return null;
+    if (this.sentKeys.has(key)) return null;
+    this.sentKeys.add(key);
+    if (this.sentKeys.size > 500) {
+      const oldest = this.sentKeys.values().next().value;
+      if (oldest !== undefined) this.sentKeys.delete(oldest);
+    }
+    const settings = this.settings(), now = this.now();
+    const record: PushRecord = {
+      key,
+      at: new Date(now).toISOString(),
+      kind,
+      threadId: input.threadId,
+      title,
+      result: 'queued',
+      reason: null,
+    };
+    this.records.unshift(record);
+    this.records.splice(20);
+    if (!this.consumeHourlyBudget(now)) {
+      record.result = 'dropped';
+      record.reason = 'hourly_rate_limit';
+      this.dropped++;
+      console.warn('[push] hourly_rate_limit');
+      return record;
+    }
+    const thread = this.store.getThread(input.threadId);
+    const baseUrl = this.effectiveBaseUrl(settings);
+    const openUrl = this.signedOwnerUrl(threadWebUrl(baseUrl, input.threadId), baseUrl);
+    const card = buildGoalLoopAlertCard({
+      objective: input.objective,
+      status: input.status,
+      doneCount: input.doneCount,
+      totalCount: input.totalCount,
+      threadTitle: thread?.title,
+      reason: input.reason,
+      openUrl,
+      nowMs: now,
+    });
+    this.queue.push({ record, body: card.fallback, card, settings });
     void this.drain();
     return record;
   }

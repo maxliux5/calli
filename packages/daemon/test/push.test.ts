@@ -507,3 +507,75 @@ test('outbound Feishu notice restores a truncated business URL from the same tur
     await h.close();
   }
 });
+
+test('sendGoalLoopAlert pushes blocked/done cards once, dedupes repeats, and stays silent on managedByHub', async () => {
+  const h = await setup();
+  try {
+    h.push.putSettings({ enabled: true, baseUrl: 'https://example.invalid' });
+    const ts = '2026-12-22T02:40:00.000Z';
+
+    const blocked = h.push.sendGoalLoopAlert({
+      threadId: h.thread.id,
+      objective: '补齐红线与白名单',
+      status: 'blocked',
+      doneCount: 1,
+      totalCount: 3,
+      reason: '需要确认发布窗口',
+      updatedAt: ts,
+    });
+    assert.equal(blocked?.result, 'queued');
+    await wait(() => h.sent().length === 1);
+    assert.match(h.sent()[0].input, /目标循环卡住/);
+    assert.match(h.sent()[0].input, /需要确认发布窗口/);
+    assert.match(h.sent()[0].input, /1\/3/);
+    assert.match(h.sent()[0].input, new RegExp(`/#/thread/${h.thread.id}`));
+
+    // Duplicate alert key is suppressed.
+    const dup = h.push.sendGoalLoopAlert({
+      threadId: h.thread.id,
+      objective: '补齐红线与白名单',
+      status: 'blocked',
+      doneCount: 1,
+      totalCount: 3,
+      reason: '需要确认发布窗口',
+      updatedAt: ts,
+    });
+    assert.equal(dup, null);
+    assert.equal(h.sent().length, 1);
+
+    // GoalLoopEngine end-to-end: intermediate progress stays silent, done pushes once.
+    h.manager.goalLoop.put(h.thread.id, {
+      objective: '联动测试目标',
+      status: 'active',
+      autoAdvance: false,
+      items: [{ id: 't1', title: '步骤一' }, { id: 't2', title: '步骤二' }],
+    });
+    h.manager.goalLoop.updateItem(h.thread.id, 't1', { status: 'done' });
+    assert.equal(h.sent().length, 1);
+    h.manager.goalLoop.updateItem(h.thread.id, 't2', { status: 'done' });
+    await wait(() => h.sent().length === 2);
+    assert.match(h.sent()[1].input, /目标循环已完成/);
+    assert.match(h.sent()[1].input, /2\/2/);
+  } finally {
+    await h.close();
+  }
+
+  const follower = await setup({ managedByHub: true });
+  try {
+    follower.push.putSettings({ enabled: true, baseUrl: 'https://example.invalid' });
+    const dropped = follower.push.sendGoalLoopAlert({
+      threadId: follower.thread.id,
+      objective: '从节点静默测试',
+      status: 'blocked',
+      doneCount: 0,
+      totalCount: 1,
+      reason: '不应外发',
+      updatedAt: '2026-12-22T02:41:00.000Z',
+    });
+    assert.equal(dropped?.result, 'dropped');
+    assert.equal(dropped?.reason, 'managed_by_hub');
+    assert.equal(follower.sent().length, 0);
+  } finally {
+    await follower.close();
+  }
+});
