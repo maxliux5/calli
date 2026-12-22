@@ -9,11 +9,12 @@ import type {
   GoalSuggestion,
   GoalSuggestionPriority,
   GoalView,
+  Thread,
 } from '../api';
 import { t } from '../i18n';
 import { clockLabel } from '../timeline';
 import { Dialog } from './Dialog';
-import { IconCheck, IconChevron, IconClose, IconFork, IconPause, IconPlay, IconPlus, IconRefresh, IconTrash } from './icons';
+import { IconCheck, IconChevron, IconClose, IconFork, IconPause, IconPlay, IconPlus, IconRefresh, IconTarget, IconTrash } from './icons';
 
 /** Which quick actions the card offers, from what the agent supports right now. */
 export type GoalCardAction = 'pause' | 'resume' | 'clear';
@@ -179,6 +180,17 @@ export function goalLoopNewSuggestions(loop: Pick<GoalLoopRecord, 'suggestions'>
   return (loop.suggestions ?? []).filter((s) => s.status === 'new');
 }
 
+/** Guarded Goal Loop entry for the open thread's overflow menu so it never edits a different thread. */
+export function pageGoalLoopEntry(
+  thread: Pick<Thread, 'id' | 'archivedAt'>,
+  onGoalLoop?: (thread: Thread) => void,
+  activeThreadId?: string | null,
+) {
+  if (!onGoalLoop || thread.archivedAt) return [];
+  if (activeThreadId !== undefined && thread.id !== activeThreadId) return [];
+  return [{ id: 'goal-loop', label: t('goalLoop.menuLabel'), icon: IconTarget, onSelect: () => onGoalLoop(thread as Thread) }];
+}
+
 function sourceKindLabel(kind: GoalSignalSourceKind): string {
   const map: Record<GoalSignalSourceKind, string> = {
     trace_rsi: t('goalLoop.sourceKind.trace_rsi'),
@@ -203,6 +215,7 @@ export interface GoalLoopCardProps {
   loop: GoalLoopRecord;
   busy?: boolean;
   defaultOpen?: boolean;
+  openNonce?: number;
   defaultTab?: 'todos' | 'suggestions';
   notice?: string | null;
   onAction: (action: GoalLoopAction) => void;
@@ -226,6 +239,7 @@ export function GoalLoopCard({
   loop,
   busy = false,
   defaultOpen = false,
+  openNonce = 0,
   defaultTab = 'todos',
   notice = null,
   onAction,
@@ -240,7 +254,10 @@ export function GoalLoopCard({
   onAddSource,
   onRemoveSource,
 }: GoalLoopCardProps) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(defaultOpen || openNonce > 0);
+  useEffect(() => {
+    if (openNonce > 0) setOpen(true);
+  }, [openNonce]);
   const [tab, setTab] = useState<'todos' | 'suggestions'>(defaultTab);
   const [showHandled, setShowHandled] = useState(false);
   const [draft, setDraft] = useState('');
@@ -353,6 +370,17 @@ export function GoalLoopCard({
                     >
                       <IconPlay size={12} />
                       <span>{t('goalLoop.action.step')}</span>
+                    </button>
+                  )}
+                  {sources.length === 0 && onAddSource && (
+                    <button
+                      type="button"
+                      className="goal-loop-chip-btn"
+                      disabled={busy}
+                      onClick={onAddSource}
+                    >
+                      <IconPlus size={12} />
+                      <span>{t('goalLoop.addSource')}</span>
                     </button>
                   )}
                   {onEdit && (
@@ -517,7 +545,7 @@ export function GoalLoopCard({
                 </div>
               )}
               {newSuggestions.length === 0 ? (
-                <p className="goal-loop-empty">{t('goalLoop.suggestionsEmpty')}</p>
+                <p className="goal-loop-empty">{sources.length === 0 ? t('goalLoop.suggestionsEmptyNoSources') : t('goalLoop.suggestionsEmpty')}</p>
               ) : (
                 <ul className="goal-loop-sug-list">
                   {newSuggestions.map((sug) => (
@@ -836,6 +864,7 @@ export function GoalLoopPanel({
   api,
   threadId,
   loop,
+  openNonce = 0,
   onChange,
   onOpenWorker,
   onEdit,
@@ -844,6 +873,7 @@ export function GoalLoopPanel({
   api: Api;
   threadId: string;
   loop: GoalLoopRecord;
+  openNonce?: number;
   onChange: (next: GoalLoopRecord | null) => void;
   onOpenWorker: (workerThreadId: string) => void;
   onEdit: () => void;
@@ -861,6 +891,7 @@ export function GoalLoopPanel({
       <GoalLoopCard
         loop={loop}
         busy={busy}
+        openNonce={openNonce}
         notice={notice}
         onAction={(action) => run(api.goalLoopAction(threadId, action))}
         onAddItem={(title) => run(api.addGoalLoopItem(threadId, { title }))}

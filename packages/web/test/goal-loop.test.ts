@@ -1,10 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createElement } from 'react';
+import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { GoalLoopRecord } from '../src/api';
-import { GoalLoopCard, GoalLoopDialog, GoalLoopSourceDialog, goalLoopNewSuggestions, goalLoopProgress } from '../src/components/GoalCard';
-import { setLocale } from '../src/i18n';
+import type { Api, GoalLoopRecord, Thread } from '../src/api';
+import { ComposerMenu } from '../src/components/ComposerMenu';
+import { composerGoalLoopAction } from '../src/components/Composer';
+import { GoalLoopCard, GoalLoopDialog, GoalLoopPanel, GoalLoopSourceDialog, goalLoopNewSuggestions, goalLoopProgress, pageGoalLoopEntry } from '../src/components/GoalCard';
+import { IconCheck, IconTarget } from '../src/components/icons';
+import { setLocale, t } from '../src/i18n';
 
 const sampleLoop: GoalLoopRecord = {
   threadId: 'thread-demo',
@@ -277,4 +280,147 @@ test('GoalLoopSourceDialog renders pill kind selector without native select', ()
   assert.match(html, /Trace 复盘/);
   assert.match(html, /Git 仓库/);
   assert.equal(html.includes('<select'), false);
+});
+
+function elements(node: ReactNode): ReactElement[] {
+  if (Array.isArray(node)) return node.flatMap(elements);
+  if (!isValidElement(node)) return [];
+  return [node, ...elements((node.props as { children?: ReactNode }).children)];
+}
+
+function nodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(nodeText).join('');
+  return isValidElement(node) ? nodeText((node.props as { children?: ReactNode }).children) : '';
+}
+
+test('ComposerMenu renders Goal Loop beside supervise without hiding native goal and triggers onOpen', () => {
+  setLocale('zh');
+  let opened = 0;
+  let closes = 0;
+  const inactive = ComposerMenu({
+    commands: [],
+    goal: { controls: ['show', 'pause', 'clear'], actions: ['set'] },
+    running: false,
+    attachTitle: 'attach',
+    onAttach: () => undefined,
+    onBrowse: () => undefined,
+    onGoal: () => undefined,
+    onSupervise: () => undefined,
+    goalLoop: { active: false, onOpen: () => { opened += 1; } },
+    close: () => { closes += 1; },
+  });
+  const items = elements(inactive).filter((el) => el.props.role === 'menuitem');
+  const goalSetIdx = items.findIndex((el) => nodeText(el.props.children).includes(t('goal.set')));
+  const supIdx = items.findIndex((el) => nodeText(el.props.children).includes(t('supervise.menuLabel')));
+  const loopIdx = items.findIndex((el) => nodeText(el.props.children).includes(t('goalLoop.menuLabel')));
+  assert.ok(goalSetIdx >= 0, 'native /goal entry stays visible');
+  assert.ok(supIdx >= 0, 'supervise entry stays visible');
+  assert.equal(loopIdx, supIdx + 1, 'goal loop sits beside supervise');
+  assert.ok(nodeText(items[loopIdx]!.props.children).includes(t('goalLoop.menuHint')));
+  assert.ok(elements(items[loopIdx]!.props.children).some((el) => el.type === IconTarget));
+  items[loopIdx]!.props.onClick();
+  assert.equal(opened, 1);
+  assert.equal(closes, 1);
+
+  const active = ComposerMenu({
+    commands: [],
+    running: false,
+    attachTitle: 'attach',
+    onAttach: () => undefined,
+    onBrowse: () => undefined,
+    onGoal: () => undefined,
+    goalLoop: { active: true, onOpen: () => undefined },
+    close: () => undefined,
+  });
+  const activeItem = elements(active).find((el) => nodeText(el.props.children).includes(t('goalLoop.edit')));
+  assert.ok(activeItem, 'active goal loop switches label to edit');
+  assert.ok(elements(activeItem.props.children).some((el) => el.type === IconCheck), 'active goal loop displays checkmark');
+});
+
+test('pageGoalLoopEntry only exposes Goal Loop for the active non-archived thread', () => {
+  setLocale('zh');
+  const baseThread = { id: 't-active', archivedAt: null } as Thread;
+  const otherThread = { id: 't-other', archivedAt: null } as Thread;
+  const archivedThread = { id: 't-active', archivedAt: '2026-12-22T00:00:00.000Z' } as Thread;
+  let picked: Thread | null = null;
+  const onGoalLoop = (thread: Thread) => { picked = thread; };
+
+  assert.deepEqual(pageGoalLoopEntry(otherThread, onGoalLoop, 't-active'), []);
+  assert.deepEqual(pageGoalLoopEntry(archivedThread, onGoalLoop, 't-active'), []);
+  assert.deepEqual(pageGoalLoopEntry(baseThread, undefined, 't-active'), []);
+
+  const entries = pageGoalLoopEntry(baseThread, onGoalLoop, 't-active');
+  assert.equal(entries.length, 1);
+  const entry = entries[0] as { id: string; label: string; icon: unknown; onSelect: () => void };
+  assert.equal(entry.id, 'goal-loop');
+  assert.equal(entry.label, t('goalLoop.menuLabel'));
+  assert.equal(entry.icon, IconTarget);
+  entry.onSelect();
+  assert.equal(picked, baseThread);
+});
+
+test('GoalLoopPanel auto-expands on openNonce and highlights adding data sources when empty', () => {
+  setLocale('zh');
+  const noSourcesLoop: GoalLoopRecord = { ...sampleLoop, sources: [], suggestions: [] };
+  const expanded = renderToStaticMarkup(
+    createElement(GoalLoopPanel, {
+      api: {} as Api,
+      threadId: 'thread-demo',
+      loop: noSourcesLoop,
+      openNonce: 1,
+      onChange: () => undefined,
+      onOpenWorker: () => undefined,
+      onEdit: () => undefined,
+      onError: () => undefined,
+    }),
+  );
+  assert.match(expanded, /goal-loop-body/, 'auto-expands immediately when openNonce > 0');
+  assert.match(expanded, /Todo/);
+  assert.match(expanded, /建议/);
+  assert.match(expanded, /添加数据源/);
+
+  const sugEmpty = renderToStaticMarkup(
+    createElement(GoalLoopCard, {
+      loop: noSourcesLoop,
+      defaultOpen: true,
+      defaultTab: 'suggestions',
+      onAction: () => undefined,
+      onAddItem: () => undefined,
+      onUpdateItem: () => undefined,
+      onDeleteItem: () => undefined,
+      onAddSource: () => undefined,
+    }),
+  );
+  assert.match(sugEmpty, /Trace 复盘/);
+  assert.match(sugEmpty, /Git 仓库/);
+  assert.match(sugEmpty, /飞书群/);
+  assert.match(sugEmpty, /Webhook/);
+  assert.match(sugEmpty, /添加数据源/);
+
+  const collapsed = renderToStaticMarkup(
+    createElement(GoalLoopPanel, {
+      api: {} as Api,
+      threadId: 'thread-demo',
+      loop: noSourcesLoop,
+      openNonce: 0,
+      onChange: () => undefined,
+      onOpenWorker: () => undefined,
+      onEdit: () => undefined,
+      onError: () => undefined,
+    }),
+  );
+  assert.equal(collapsed.includes('goal-loop-body'), false, 'stays collapsed when openNonce is 0');
+});
+
+test('composerGoalLoopAction provides distinct create/edit labels and searchable keywords for desktop + menu', () => {
+  setLocale('zh');
+  const create = composerGoalLoopAction({ active: false, onOpen: () => undefined });
+  assert.equal(create.id, 'composer:goal-loop');
+  assert.equal(create.label, t('goalLoop.menuLabel'));
+  assert.equal(create.hint, t('goalLoop.menuHint'));
+  assert.ok(create.keywords?.includes('数据源'));
+
+  const edit = composerGoalLoopAction({ active: true, onOpen: () => undefined });
+  assert.equal(edit.label, t('goalLoop.edit'));
 });

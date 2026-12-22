@@ -4,6 +4,7 @@ import { conversationPointer, copyText } from '../clipboard';
 import { referenceMachine, useReferenceMachine } from '../reference-input';
 import { folderName } from '../paths';
 import { Dialog, DialogSurface } from './Dialog';
+import { pageGoalLoopEntry } from './GoalCard';
 import { HandoffComposer, type HandoffChoice, type HandoffTarget } from './HandoffComposer';
 import { Menu, type MenuEntry } from './Menu';
 import { ChatQuotaMenu } from './ChatQuotaMenu';
@@ -58,6 +59,10 @@ interface Deps {
   board?: boolean;
   /** The durable assistant conversation id, never offered per-thread auto follow-up toggles. */
   routerThreadId?: string | null;
+  /** Opens the Goal Loop dialog for the active non-archived thread. */
+  onGoalLoop?: (thread: Thread) => void;
+  /** Active open thread id so Goal Loop only renders for the matching thread. */
+  activeThreadId?: string | null;
 }
 
 type MenuState = { x: number; y: number; where: 'list' | 'page' } & ({ thread: Thread } | { section: Section });
@@ -84,6 +89,8 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
   return null;
 }
 
+export { pageGoalLoopEntry };
+
 /**
  * Everything that can be done to a thread or a section from a menu: the menus themselves, the
  * dialogs they lead to, and the requests behind them. One instance serves the sidebar, the thread
@@ -92,7 +99,7 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
  * open thread's own menu serves the conversation being read.
  */
 export function useThreadActions(deps: Deps) {
-  const { api, agents, threads = [], sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenDesktop, onNewBeside, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, routerThreadId } = deps;
+  const { api, agents, threads = [], sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenDesktop, onNewBeside, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, routerThreadId, onGoalLoop, activeThreadId } = deps;
   const machineId = useReferenceMachine(api?.demo ? null : api);
   const warmReferenceMachine = () => { if (api && !api.demo) void referenceMachine(api).catch(() => {}); };
   const copyReference = async (thread: Thread) => {
@@ -498,6 +505,7 @@ export function useThreadActions(deps: Deps) {
     ...(onOpenDesktop ? [{ id: 'desktop', label: t('desktop.title'), icon: IconDesktop, onSelect: onOpenDesktop }] : []),
     ...(onNewBeside ? [{ id: 'new-beside', label: t('actions.newBeside'), icon: IconPlus, onSelect: () => onNewBeside(thread) }] : []),
     ...(!thread.archivedAt ? [{ id: 'done', label: thread.doneAt ? t('actions.unmarkDone') : t('actions.markDone'), icon: IconCheck, onSelect: () => run('done', thread) }] : []),
+    ...pageGoalLoopEntry(thread, onGoalLoop, activeThreadId),
     { id: 'pin', label: thread.pinned ? t('actions.unpin') : t('actions.pin'), icon: IconPin, onSelect: () => run('pin', thread) },
     {
       id: 'unread',

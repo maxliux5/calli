@@ -790,6 +790,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [goalFetched, setGoalFetched] = useState<GoalView | null>(null);
   const [goalLoop, setGoalLoop] = useState<GoalLoopRecord | null>(null);
   const [goalLoopDialogOpen, setGoalLoopDialogOpen] = useState(false);
+  const [goalLoopOpenNonce, setGoalLoopOpenNonce] = useState(0);
   const goalView = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].type === 'goal.updated') return (events[i].data.goal as GoalView | null) ?? null;
@@ -1275,7 +1276,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // The card reads the goal from events once they arrive; this covers goals older than the page.
   useEffect(() => {
     setGoalFetched(null);
-    setGoalLoop(null);
+    setGoalLoop(null); setGoalLoopOpenNonce(0);
     if (!api || !selectedId || isOptimisticThreadId(selectedId)) return;
     let active = true;
     api.threadGoal(selectedId).then(value => { if (active) setGoalFetched(value.goal); }).catch(() => undefined);
@@ -1814,7 +1815,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const autotitleExt = extensions?.find((e) => e.manifest.id === 'autotitle');
   const boardExt = extensions?.find((e) => e.manifest.id === 'board');
   const threadActions = useThreadActions({
-    api, routerThreadId,
+    api, routerThreadId, activeThreadId: selectedId,
+    onGoalLoop: (thread) => { if (thread.id === selectedId && !thread.archivedAt) setGoalLoopDialogOpen(true); },
     autotitle: Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled),
     board: Boolean(boardExt?.source === 'builtin' && boardExt.installed && boardExt.enabled),
     agents, threads,
@@ -3423,7 +3425,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           writingMode={draftTeam ? undefined : { active: !!writing, disabled: writingBusy, onChange: active => void changeWriting(active ? 'draft' : null) }}
           takeover={outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.forkContinue(selected!, { agent }, note || undefined) } : undefined}
           banner={<>
-            {goalLoop && selectedId && api && !draftTeam && <GoalLoopPanel api={api} threadId={selectedId} loop={goalLoop} onChange={setGoalLoop} onOpenWorker={openThreadById} onEdit={() => setGoalLoopDialogOpen(true)} onError={handleError} />}
+            {goalLoop && selectedId && api && !draftTeam && <GoalLoopPanel api={api} threadId={selectedId} loop={goalLoop} openNonce={goalLoopOpenNonce} onChange={setGoalLoop} onOpenWorker={openThreadById} onEdit={() => setGoalLoopDialogOpen(true)} onError={handleError} />}
             {writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
             onOpen={file => void openFileLink(file).catch(handleError)}
             habits={habitsPath ? { path: habitsPath, ready: habitsReady } : null}
@@ -3449,6 +3451,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           goal={activeCaps?.goal}
           goalState={goalView}
           supervise={selected && !selected.archivedAt && !draftTeam && !isPureWorkerBranch(selected) && !selected.coordination ? { hasBranches: topicFamilyBuckets(selected, threads).total > 0 } : undefined}
+          goalLoop={selected && !selected.archivedAt && !draftTeam && api ? { active: Boolean(goalLoop), onOpen: () => setGoalLoopDialogOpen(true) } : undefined}
           persistentDelegate={!demo && selected ? { api, thread: selected } : undefined}
           actions={hubActions}
           hiddenCommands={hiddenCommands}
@@ -3626,8 +3629,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           initial={goalLoop}
           onCancel={() => setGoalLoopDialogOpen(false)}
           onSave={(draft) => {
+            const tid = selectedId, isNew = !goalLoop;
             setGoalLoopDialogOpen(false);
-            void api.saveGoalLoop(selectedId, draft).then((res) => setGoalLoop(res.goalLoop)).catch(handleError);
+            void api.saveGoalLoop(tid, draft).then((res) => { if (shownThread.current !== tid) return; setGoalLoop(res.goalLoop); if (isNew) setGoalLoopOpenNonce((n) => n + 1); }).catch(handleError);
           }}
         />
       )}

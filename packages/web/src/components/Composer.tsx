@@ -361,6 +361,8 @@ interface Props {
   goalState?: import('../api').GoalView | null;
   /** Topic supervision entry in the '+' menu (invoke only: pre-fills a supervision prompt). */
   supervise?: { hasBranches: boolean };
+  /** Externalized Goal Loop modal entry in the '+' menu (phone and desktop). */
+  goalLoop?: { active: boolean; onOpen: () => void };
   /** Current root thread for the persistent default-delegate override; absent on child/new chats. */
   persistentDelegate?: PersistentDelegateTarget;
   /** Things the hub does itself, offered in the same menu. */
@@ -413,6 +415,7 @@ const ACTION_ICONS: Record<string, (p: { size?: number }) => JSX.Element> = {
   pin: IconPin,
   archive: IconArchive,
   fork: IconFork,
+  'goal-loop': IconTarget,
   import: IconImport,
   status: IconInfo,
   export: IconCopy,
@@ -428,6 +431,15 @@ export function delegateModeReducer(active: boolean, action: DelegateModeAction)
   if (action === 'toggle') return !active;
   if (action === 'failed') return active;
   return false;
+}
+
+export function composerGoalLoopAction(goalLoop: { active: boolean; onOpen: () => void }): HubAction {
+  return {
+    id: 'composer:goal-loop',
+    label: goalLoop.active ? t('goalLoop.edit') : t('goalLoop.menuLabel'),
+    hint: t('goalLoop.menuHint'),
+    keywords: ['goal', 'loop', 'todo', '目标', '循环', '数据源', '信号源'],
+  };
 }
 
 export function turnSendOptions(delegate: boolean): { delegate: true } | undefined {
@@ -483,6 +495,7 @@ export function Composer({
   goal,
   goalState,
   supervise,
+  goalLoop,
   persistentDelegate: persistentDelegateTarget,
   actions,
   hiddenCommands,
@@ -685,13 +698,16 @@ export function Composer({
       additions.push({ id: 'composer:delegate', label: t('composer.delegateMenu'), hint: t('composer.delegateHint'), keywords: ['dispatch', 'delegate', 'subagent', 'spawn', '派发', '派给', '派活', '子分支', 'agent'] });
       additions.push({ id: 'composer:supervise', label: t('supervise.menuLabel'), hint: t('supervise.menuHint'), keywords: ['supervise', 'watch', 'loop', 'takeover', '督办', '督促', '接手', '子分支'] });
     }
+    if (goalLoop) {
+      additions.push(composerGoalLoopAction(goalLoop));
+    }
     const group = (label: string, entries: HubAction[]): MenuRow[] => searchCommands(query, entries, []).map(row => row.type === 'heading' ? { ...row, label } : row);
     // Both desktop entry points share one catalog, ordering and filtering behavior.
     return [
       ...(!narrow ? group(t('composer.add'), additions) : []),
-      ...searchCommands(query, actions, commands, hiddenCommands),
+      ...searchCommands(query, goalLoop && !narrow ? actions.filter(a => a.id !== 'goal-loop') : actions, commands, hiddenCommands),
     ];
-  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, supervise, delegateMode, running, collaboration, referenceSource, persistentDelegate.supported, persistentDelegate.active, persistentDelegate.loaded, persistentDelegate.busy, persistentDelegate.overridden]);
+  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, supervise, goalLoop, delegateMode, running, collaboration, referenceSource, persistentDelegate.supported, persistentDelegate.active, persistentDelegate.loaded, persistentDelegate.busy, persistentDelegate.overridden]);
   const selectable = useMemo(() => rows.filter((r): r is Selectable => r.type !== 'heading' && !(r.type === 'action' && r.action.disabled)), [rows]);
   const menuOpen = addOpen || (rows.length > 0 && !dismissed);
 
@@ -1122,6 +1138,7 @@ export function Composer({
       else if (id === 'composer:writing') writingMode?.onChange(!writingMode.active);
       else if (id.startsWith('composer:goal:')) chooseGoal(id.slice('composer:goal:'.length) as GoalAction);
       else if (id === 'composer:supervise') chooseSupervise();
+      else if (id === 'composer:goal-loop') goalLoop?.onOpen();
       else if (id === 'composer:delegate') dispatchDelegateMode('toggle');
       else if (id === 'composer:default-delegate') void persistentDelegate.setActive(!persistentDelegate.active);
       else if (id === 'composer:default-delegate-inherit') void persistentDelegate.setActive(null);
@@ -1550,8 +1567,9 @@ export function Composer({
               const delegateAction = isAction && row.action.id === 'composer:delegate';
               const persistentAction = isAction && row.action.id === 'composer:default-delegate';
               const inheritAction = isAction && row.action.id === 'composer:default-delegate-inherit';
-              const checked = plan ? planMode?.active : writing ? writingMode?.active : delegateAction ? delegateMode : persistentAction ? persistentDelegate.active : undefined;
-              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : delegateAction || persistentAction ? IconFork : row.action.id.startsWith('composer:goal:') ? IconTarget : row.action.id === 'composer:supervise' || inheritAction ? IconRefresh : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
+              const goalLoopAction = isAction && row.action.id === 'composer:goal-loop';
+              const checked = plan ? planMode?.active : writing ? writingMode?.active : delegateAction ? delegateMode : persistentAction ? persistentDelegate.active : goalLoopAction ? goalLoop?.active : undefined;
+              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : delegateAction || persistentAction ? IconFork : row.action.id.startsWith('composer:goal:') || goalLoopAction ? IconTarget : row.action.id === 'composer:supervise' || inheritAction ? IconRefresh : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
               return (
                 <button
                   key={isAction ? `a-${row.action.id}` : `c-${row.command.name}`}
@@ -1945,7 +1963,7 @@ export function Composer({
                 onReference={referenceSource ? () => openReferences() : undefined}
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} delegateMode={supervise ? { active: delegateMode, onChange: active => dispatchDelegateMode({ type: 'set', active }) } : undefined}
                 defaultDelegateMode={persistentDelegate.supported ? { active: persistentDelegate.active, disabled: persistentDelegate.busy || !persistentDelegate.loaded, onChange: active => void persistentDelegate.setActive(active), overridden: persistentDelegate.overridden, onInherit: () => void persistentDelegate.setActive(null) } : undefined}
-                onSupervise={supervise ? chooseSupervise : undefined} onBrowse={browse} />}
+                onSupervise={supervise ? chooseSupervise : undefined} goalLoop={goalLoop} onBrowse={browse} />}
             </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
               onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}><IconPlus size={20} /></button>}
