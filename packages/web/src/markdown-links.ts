@@ -7,7 +7,18 @@ import type { Root, Content, PhrasingContent } from 'mdast';
 // Full-width punctuation as escapes, so the source itself stays free of interface text.
 const CJK_STOP = '\uff08\uff09\uff3b\uff3d\u3010\u3011\u300a\u300b\u3008\u3009\u300c\u300d\u300e\u300f'
   + '\uff1a\uff0c\u3002\uff1b\uff01\uff1f\u3001\u00b7\u2026\u2014\uff5e\u201c\u201d\u2018\u2019';
-const TRAILING_JUNK = new Set([...'()[]{}<>,;:!?']);
+const TRAILING_JUNK = new Set([...'.,;:!?<>']);
+const CLOSE_TO_OPEN: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+const OPEN_BRACKETS = new Set(['(', '[', '{']);
+
+function hasMoreCloses(text: string, close: string, open: string): boolean {
+  let balance = 0;
+  for (const ch of text) {
+    if (ch === open) balance += 1;
+    else if (ch === close) balance -= 1;
+  }
+  return balance < 0;
+}
 
 type TextNode = Extract<PhrasingContent, { type: 'text' }>;
 
@@ -22,15 +33,62 @@ const firstStop = (value: string) => {
 };
 
 /** The URL with the prose junk autolinking added cut off, plus the junk itself. */
-function splitAddress(value: string): [string, string] {
+export function splitAddress(value: string): [string, string] {
   let kept = value;
   // Emphasis markers and full-width punctuation are never part of an address here.
   const star = kept.indexOf('*');
   if (star > 0) kept = kept.slice(0, star);
   const stop = firstStop(kept);
   if (stop > 0 && stop < kept.length) kept = kept.slice(0, stop);
-  while (kept.length > 1 && TRAILING_JUNK.has(kept[kept.length - 1]!)) kept = kept.slice(0, -1);
+  while (kept.length > 1) {
+    const last = kept[kept.length - 1]!;
+    const open = CLOSE_TO_OPEN[last];
+    if (TRAILING_JUNK.has(last) || OPEN_BRACKETS.has(last) || (open && hasMoreCloses(kept, last, open))) {
+      kept = kept.slice(0, -1);
+      continue;
+    }
+    break;
+  }
   return [kept, value.slice(kept.length)];
+}
+
+export interface TextPart {
+  kind: 'text' | 'url';
+  value: string;
+}
+
+// Match ASCII HTTP(S) addresses only; stop at whitespace, delimiters, and non-ASCII prose (CJK, full-width marks, emoji).
+const PLAIN_URL = /(?<![A-Za-z0-9])https?:\/\/[^\s<>"'`\u0080-\uffff]+/gi;
+
+function isValidHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Splits plain text into literal segments and safe HTTP(S) URLs using the same tail-trimming
+ * rules as markdown autolinks, without interpreting any markdown syntax.
+ */
+export function splitPlainUrls(text: string): TextPart[] {
+  if (!text) return [];
+  if (!/https?:\/\//i.test(text)) return [{ kind: 'text', value: text }];
+  const parts: TextPart[] = [];
+  let at = 0;
+  for (const match of text.matchAll(PLAIN_URL)) {
+    const start = match.index!;
+    const [kept] = splitAddress(match[0]);
+    if (!isValidHttpUrl(kept)) continue;
+    if (start > at) parts.push({ kind: 'text', value: text.slice(at, start) });
+    parts.push({ kind: 'url', value: kept });
+    at = start + kept.length;
+  }
+  if (parts.length === 0) return [{ kind: 'text', value: text }];
+  if (at < text.length) parts.push({ kind: 'text', value: text.slice(at) });
+  return parts;
 }
 
 /**

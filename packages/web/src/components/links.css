@@ -7,16 +7,43 @@
 
 @media (hover: hover) {
   .markdown a:hover,
+  .bubble-link:hover,
   .step-open:hover {
     color: var(--link-hover);
   }
 
-  .markdown a:hover {
+  .markdown a:hover,
+  .bubble-link:hover {
     text-decoration: underline;
     text-decoration-color: var(--link);
     text-decoration-thickness: 1px;
     text-underline-offset: 3px;
   }
+
+  .row.user.voice .bubble .bubble-link:hover {
+    color: inherit;
+    text-decoration-color: currentColor;
+  }
+}
+
+.bubble-link {
+  color: var(--link);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.row.user.voice .bubble .bubble-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.bubble-link:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
 }
 
 /* A tool row's line, in order: what the call was, the way into its file when it is about one, how it went. */

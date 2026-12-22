@@ -36,6 +36,12 @@ test('trailing CJK punctuation is handed back to the text', () => {
   assert.ok(html.includes('8899/</a>，然后继续。'), html);
 });
 
+test('balanced parentheses inside autolinks are preserved while wrapping parens stay outside', () => {
+  const wiki = 'https://en.wikipedia.org/wiki/Foo_(bar)';
+  assert.equal(render(`见 ${wiki}，继续`), `<p>见 <a href="${wiki}">${wiki}</a>，继续</p>`);
+  assert.equal(render(`(${wiki})`), `<p>(<a href="${wiki}">${wiki}</a>)</p>`);
+});
+
 test('an explicit document link keeps its full label and HTTPS destination', () => {
   const label = '项目 Advisor / SystemOne 实验交接：换机器恢复与继续操作';
   const html = render(`交接文档：[${label}](https://docs.example.com/docx/handover)。`);

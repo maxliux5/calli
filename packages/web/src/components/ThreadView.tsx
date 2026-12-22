@@ -13,6 +13,7 @@ import { Children, createContext, Fragment, isValidElement, memo, useCallback, u
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
+import { LinkifiedText } from './LinkifiedText';
 import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import { remarkCalliMath } from '../markdown-math';
 import { placeImages, stripPaths } from '../image-places';
@@ -624,7 +625,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
             return channelRows(item.channel, item.text).map((row, index) => row.kind === 'person'
             ? <div key={`${item.key}:${index}`} className="row user" data-turn={item.turnId}>
               {index === 0 && item.attachedContext && <ContextGroup items={item.attachedContext} origin={originForUserItem(item)} />}
-              <div className="bubble">{row.text}</div><UserOrigin item={item} />
+              <div className="bubble"><LinkifiedText text={row.text} /></div><UserOrigin item={item} />
             </div>
             : <div key={`${item.key}:${index}`} className="row channel-note" data-turn={item.turnId}>{item.channel!.kind === 'supervise' ? <IconRefresh size={13} /> : <IconTray size={13} />}<span>{row.text}</span></div>);
           }
@@ -649,13 +650,13 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
               {item.videos?.map(video => <SentVideo key={video.id} video={video} load={loadImage} />)}
               {quote !== null && (
                 <div className="bubble-quote" title={quote}>
-                  {quote}
+                  <LinkifiedText text={quote} />
                 </div>
               )}
               {body && (
                 <div className="bubble">
                   {item.workMode === 'plan' && <span className="term-chip">{t('view.plan')}</span>}
-                  {body}
+                  <LinkifiedText text={body} />
                 </div>
               )}
               {!body && item.workMode === 'plan' && (
