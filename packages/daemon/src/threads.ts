@@ -1,3 +1,12 @@
+import {
+  extractGoalLoopDraft,
+  formatAuiReplyText,
+  summarizeAuiResolution,
+  validateAuiCardSpec,
+  validateAuiResponse,
+  type AuiCardSpec,
+  type AuiResolution,
+} from './aui.js';
 import { SessionWarmups, type WarmSession } from './session-warmups.js';
 import { applyModelPreference, readModelPreferences, type DraftModelPreference, type DraftModelPreferences, type ModelPreferencePatch } from './model-preferences.js';
 import { PreviewNotes } from './preview-notes.js';
@@ -686,6 +695,84 @@ export class ThreadManager {
   emitGoalLoopUpdated(threadId: string, goalLoop: GoalLoopRecord | null): void {
     const ev: StoredEvent = { threadId, seq: 0, turnId: null, type: 'goal_loop.updated', ts: new Date().toISOString(), data: { goalLoop } };
     for (const l of this.listeners) l(ev);
+  }
+
+  /** Validates and persists a declarative AUI card event in the thread timeline. */
+  emitAuiCard(threadId: string, rawSpec: unknown): { card: AuiCardSpec; seq: number } {
+    this.getThread(threadId);
+    const card = validateAuiCardSpec(rawSpec);
+    const turnId = this.activeTurnId(threadId);
+    const ev = this.emitThreadEvent(threadId, turnId, 'aui.card', { card });
+    return { card, seq: ev.seq };
+  }
+
+  /** Handles submit/cancel for a persisted AUI card with idempotency and intent routing. */
+  async respondAuiCard(
+    threadId: string,
+    cardId: string,
+    input: { action?: unknown; values?: unknown },
+  ): Promise<{ ok: true; resolution: AuiResolution; goalLoop?: GoalLoopRecord | null; turn?: { turnId: string } | { queued: true; id: string } }> {
+    const thread = this.getThread(threadId);
+    const action = input.action;
+    if (action !== 'submit' && action !== 'cancel') {
+      throw new HttpError(400, 'action must be submit or cancel');
+    }
+    const cardEvent = this.store
+      .listEventsOfType(threadId, 'aui.card')
+      .find((ev) => (ev.data.card as AuiCardSpec | undefined)?.id === cardId);
+    if (!cardEvent) throw new HttpError(404, `AUI card not found: ${cardId}`);
+    const card = cardEvent.data.card as AuiCardSpec;
+
+    const existingResolved = this.store
+      .listEventsOfType(threadId, 'aui.resolved')
+      .find((ev) => ev.data.cardId === cardId);
+    if (existingResolved) throw new HttpError(409, 'AUI card already resolved');
+
+    if (action === 'cancel') {
+      const resolution: AuiResolution = { cardId, action: 'cancel' };
+      this.emitThreadEvent(threadId, cardEvent.turnId, 'aui.resolved', { ...resolution });
+      return { ok: true, resolution };
+    }
+
+    const values = validateAuiResponse(card, input.values);
+    const summary = summarizeAuiResolution(card, values);
+
+    if (card.intent === 'goal_loop_create') {
+      const draft = extractGoalLoopDraft(values, thread.cwd);
+      let goalLoop = this.goalLoop.put(threadId, {
+        objective: draft.objective,
+        doneWhen: draft.doneWhen,
+        autoAdvance: draft.autoAdvance,
+        items: draft.todos.map((title) => ({ title })),
+        status: 'planning',
+      });
+      for (const source of draft.sources) {
+        try {
+          goalLoop = this.goalLoop.addSource(threadId, source).goalLoop;
+        } catch {
+          // Skip invalid or duplicate source entries without blocking Goal Loop creation.
+        }
+      }
+      if (draft.startNow && goalLoop.items.length > 0) {
+        const started = await this.goalLoop.action(threadId, 'start');
+        goalLoop = started.goalLoop ?? goalLoop;
+      }
+      const resolution: AuiResolution = {
+        cardId,
+        action: 'submit',
+        values,
+        summary,
+        goalLoopStatus: goalLoop.status,
+      };
+      this.emitThreadEvent(threadId, cardEvent.turnId, 'aui.resolved', { ...resolution });
+      return { ok: true, resolution, goalLoop };
+    }
+
+    const resolution: AuiResolution = { cardId, action: 'submit', values, summary };
+    this.emitThreadEvent(threadId, cardEvent.turnId, 'aui.resolved', { ...resolution });
+    const replyText = formatAuiReplyText(card, values);
+    const turn = await this.startTurn(threadId, { text: replyText, queue: true });
+    return { ok: true, resolution, turn };
   }
 
   /** Global non-redline recommendation countdown for ordinary question cards. */

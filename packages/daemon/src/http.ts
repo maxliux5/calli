@@ -1752,6 +1752,16 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, { goal: await manager.goalView(threadId) });
       }
 
+      if (sub === 'aui') {
+        manager.getThread(threadId);
+        if (!parts[4] && method === 'POST') {
+          return sendJson(res, 201, manager.emitAuiCard(threadId, await readJson(req)));
+        }
+        if (parts[4] && parts[5] === 'respond' && !parts[6] && method === 'POST') {
+          return sendJson(res, 200, await manager.respondAuiCard(threadId, parts[4], await readJson(req)));
+        }
+      }
+
       if (sub === 'goal-loop') {
         manager.getThread(threadId);
         if (!parts[4]) {

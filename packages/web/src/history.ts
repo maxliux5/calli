@@ -66,6 +66,8 @@ const MILESTONE_EVENTS = new Set([
   'approval.resolved',
   'input.request',
   'input.resolved',
+  'aui.card',
+  'aui.resolved',
   'message.replace',
 ]);
 

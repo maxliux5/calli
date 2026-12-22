@@ -13,6 +13,7 @@ if (!args.length || (args[0] !== 'browser' && ownArgs.includes('--help'))) {
 calli north-star [--days 1|7] [--json]
 calli rsi-report [--hours 24] [--json]
 calli goal-loop show | init --objective TEXT [--done TEXT] [--todo TEXT ...] [--auto|--no-auto] [--max-rounds N] [--max-attempts N] | add --title TEXT [--detail TEXT] [--verify CMD] [--depends a,b] | done ITEM_ID [--evidence TEXT] | block ITEM_ID --reason TEXT | source add|list|remove [...] | collect [--source ID] | suggest --title TEXT [--detail TEXT] [--evidence TEXT] [--source LABEL] [--source-id ID] [--priority high|medium|low] [--fingerprint KEY] | adopt SUGGESTION_ID | dismiss SUGGESTION_ID | step | pause | resume | clear [--thread ID]
+calli aui show --spec-file FILE|- [--thread ID]
 calli worktree prune [--repo DIR] [--older-than-days N] [--apply] [--json]
 calli worktree restore RECORD_ID [--json]
 calli spawn --agent ID --name NAME [--cwd DIR] [--model ID] [--effort LEVEL] --message-file FILE [--handoff-file FILE] --request-id KEY
@@ -346,6 +347,49 @@ try {
       throw new Error('Use calli goal-loop show|init|add|done|block|source|collect|suggest|adopt|dismiss|start|step|pause|resume|clear.');
     }
     console.log(JSON.stringify(out, null, 2));
+    process.exit(0);
+  }
+  if (args[0] === 'aui') {
+    const sub = args[1];
+    if (sub !== 'show') throw new Error('Use calli aui show --spec-file FILE|- [--thread ID].');
+    const rest = args.slice(2);
+    const host = !process.env.CALLI_HOST || ['0.0.0.0', '::'].includes(process.env.CALLI_HOST) ? '127.0.0.1' : process.env.CALLI_HOST;
+    const base = process.env.CALLI_URL || `http://${host.includes(':') ? `[${host}]` : host}:${process.env.CALLI_PORT || 8787}`;
+    const token = process.env.CALLI_TOKEN;
+    if (!token) throw new Error('Set CALLI_TOKEN for aui commands.');
+    let threadId = process.env.CALLI_THREAD_ID || '';
+    let specFile = '';
+    while (rest.length) {
+      const flag = rest.shift();
+      const val = rest.shift();
+      if (flag === '--thread') {
+        if (!val) throw new Error('Missing value: --thread');
+        threadId = val;
+      } else if (flag === '--spec-file') {
+        if (!val) throw new Error('Missing value: --spec-file');
+        specFile = val;
+      } else {
+        throw new Error(`Invalid argument: ${flag}`);
+      }
+    }
+    if (!threadId) throw new Error('Set CALLI_THREAD_ID or pass --thread THREAD_ID.');
+    if (!specFile) throw new Error('Use calli aui show --spec-file FILE|- [--thread ID].');
+    const raw = specFile === '-' ? readFileSync(0, 'utf8') : readFileSync(resolve(specFile), 'utf8');
+    let spec;
+    try {
+      spec = JSON.parse(raw);
+    } catch {
+      throw new Error('AUI spec file must contain valid JSON.');
+    }
+    const response = await fetch(new URL(`/api/threads/${encodeURIComponent(threadId)}/aui`, base), {
+      method: 'POST',
+      signal: AbortSignal.timeout(60000),
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(spec),
+    });
+    const value = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+    console.log(JSON.stringify(value, null, 2));
     process.exit(0);
   }
   if (args[0] === 'north-star') {

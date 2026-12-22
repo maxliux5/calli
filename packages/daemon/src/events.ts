@@ -55,6 +55,9 @@ export type EventType =
   | 'approval.resolved'
   /** Topic main-chat supervision action (auto-answer, push/interrupt instruction, watch toggle, silent finish). */
   | 'supervision.action'
+  /** Declarative lightweight AUI card shown inline or in a modal, resolved deterministically on submit/cancel. */
+  | 'aui.card'
+  | 'aui.resolved'
   /** Deferred model capabilities changed. Broadcast only, never stored in an event log. */
   | 'agent.modelsChanged'
   /** An account's plan usage moved. Broadcast only, never stored in an event log. */

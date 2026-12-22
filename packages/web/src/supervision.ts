@@ -197,6 +197,7 @@ export function supervisionTurnHasBlocker(items: readonly Item[]): boolean {
     if (it.kind === 'proposal' && !it.done) return true;
     if (it.kind === 'input' && it.answer === null) return true;
     if (it.kind === 'approval' && it.decision === null) return true;
+    if (it.kind === 'aui' && it.resolution === null) return true;
     if (it.kind === 'supervision' && it.data.action === 'finish' && it.data.visibility === 'user') return true;
     return false;
   });

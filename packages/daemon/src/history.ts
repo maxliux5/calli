@@ -211,7 +211,7 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
       summary.push(ev);
       continue;
     }
-    if (ev.type === 'supervision.action') { flushAnswer(); summary.push(ev); continue; }
+    if (ev.type === 'supervision.action' || ev.type === 'aui.card' || ev.type === 'aui.resolved') { flushAnswer(); summary.push(ev); continue; }
     if (ev.type === 'turn.done' || ev.type === 'turn.error') finish(ev.type === 'turn.done' && ev.data.stopReason === 'cancelled');
     summary.push(ev);
   }

@@ -644,6 +644,86 @@ export function GoalLoopCard({
   );
 }
 
+export function buildGoalLoopChatPrompt(idea: string): string {
+  return t('goalLoop.chatPrompt', idea.trim());
+}
+
+export interface GoalLoopStartDialogProps {
+  onStartChat: (prompt: string, rawIdea: string) => void;
+  onManual: () => void;
+  onCancel: () => void;
+}
+
+/** One-field conversational entry dialog for Goal Loop creation, with a fallback to the manual form. */
+export function GoalLoopStartDialog({ onStartChat, onManual, onCancel }: GoalLoopStartDialogProps) {
+  const [idea, setIdea] = useState('');
+  const trimmed = idea.trim();
+
+  const submit = () => {
+    if (!trimmed) return;
+    onStartChat(buildGoalLoopChatPrompt(trimmed), trimmed);
+  };
+
+  return (
+    <Dialog
+      title={t('goalLoop.startTitle')}
+      message={t('goalLoop.startSubtitle')}
+      confirmLabel={t('goalLoop.startSubmit')}
+      confirmDisabled={!trimmed}
+      className="goal-loop-start-dialog"
+      onCancel={onCancel}
+      onConfirm={submit}
+    >
+      <div className="goal-loop-form">
+        <textarea
+          rows={3}
+          autoFocus
+          value={idea}
+          placeholder={t('goalLoop.startPlaceholder')}
+          aria-label={t('goalLoop.startTitle')}
+          onChange={(e) => setIdea(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+              e.preventDefault();
+              submit();
+            }
+          }}
+        />
+        <div className="goal-loop-start-foot">
+          <button type="button" className="goal-loop-link-btn" onClick={onManual}>
+            {t('goalLoop.startManual')}
+          </button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+/** Routes new Goal Loop creation through conversational planning, while edits open the manual dialog directly. */
+export function GoalLoopModal({
+  initial,
+  onSave,
+  onStartChat,
+  onCancel,
+}: {
+  initial?: GoalLoopRecord | null;
+  onSave: GoalLoopDialogProps['onSave'];
+  onStartChat: (prompt: string) => void;
+  onCancel: () => void;
+}) {
+  const [manual, setManual] = useState(false);
+  if (initial || manual) {
+    return <GoalLoopDialog initial={initial} onSave={onSave} onCancel={onCancel} />;
+  }
+  return (
+    <GoalLoopStartDialog
+      onCancel={onCancel}
+      onManual={() => setManual(true)}
+      onStartChat={(prompt) => onStartChat(prompt)}
+    />
+  );
+}
+
 export interface GoalLoopDialogProps {
   initial?: GoalLoopRecord | null;
   onSave: (draft: { objective: string; doneWhen: string; autoAdvance: boolean; items?: Array<{ title: string }> }) => void;

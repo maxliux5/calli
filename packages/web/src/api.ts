@@ -676,6 +676,43 @@ export interface GoalLoopRecord {
   updatedAt: string;
 }
 
+export type AuiSurface = 'inline' | 'modal';
+export type AuiIntent = 'reply' | 'goal_loop_create';
+
+export interface AuiOption {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+export type AuiBlock =
+  | { type: 'callout'; tone?: 'info' | 'warn'; text: string }
+  | { type: 'text'; name: string; label: string; placeholder?: string; value?: string; required?: boolean }
+  | { type: 'textarea'; name: string; label: string; placeholder?: string; value?: string; rows?: number; required?: boolean }
+  | { type: 'select'; name: string; label: string; options: AuiOption[]; value?: string; required?: boolean }
+  | { type: 'multiselect'; name: string; label: string; options: AuiOption[]; values?: string[] }
+  | { type: 'toggle'; name: string; label: string; description?: string; checked?: boolean }
+  | { type: 'list'; name: string; label: string; items?: string[]; placeholder?: string; addLabel?: string };
+
+export interface AuiCardSpec {
+  id: string;
+  title: string;
+  subtitle?: string;
+  surface: AuiSurface;
+  intent: AuiIntent;
+  submitLabel?: string;
+  cancelLabel?: string;
+  blocks: AuiBlock[];
+}
+
+export interface AuiResolution {
+  cardId: string;
+  action: 'submit' | 'cancel';
+  values?: Record<string, unknown>;
+  summary?: string;
+  goalLoopStatus?: string;
+}
+
 /** What forking a thread can offer. The worktree is there for a thread in a git repository, with an agent that can move a copy. */
 export interface ForkOptions {
   worktree: { available: boolean; reason?: string; branch?: string | null; changes?: number };
@@ -2701,6 +2738,16 @@ export class Api {
   }
   dismissGoalLoopSuggestion(id: string, suggestionId: string): Promise<{ suggestion: GoalSuggestion; goalLoop: GoalLoopRecord }> {
     return this.request('POST', `/api/threads/${id}/goal-loop/suggestions/${encodeURIComponent(suggestionId)}/dismiss`, {});
+  }
+  emitAuiCard(id: string, spec: Omit<AuiCardSpec, 'id'>): Promise<{ card: AuiCardSpec; seq: number }> {
+    return this.request('POST', `/api/threads/${id}/aui`, spec);
+  }
+  respondAuiCard(
+    id: string,
+    cardId: string,
+    body: { action: 'submit' | 'cancel'; values?: Record<string, unknown> },
+  ): Promise<{ ok: true; resolution: AuiResolution; goalLoop?: GoalLoopRecord | null; turn?: { turnId: string } | { queued: true; id: string } }> {
+    return this.request('POST', `/api/threads/${id}/aui/${encodeURIComponent(cardId)}/respond`, body);
   }
   setAutoHandover(id: string, enabled: boolean | null): Promise<AutoHandoverView> { return this.request('PATCH', `/api/threads/${id}/auto-handover`, { enabled }); }
   setResume(id: string, armed: boolean): Promise<AutoHandoverView> { return this.request('PATCH', `/api/threads/${id}/auto-handover`, { resume: armed }); }

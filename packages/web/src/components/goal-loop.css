@@ -793,3 +793,53 @@
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
+
+.goal-loop-start-dialog textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 84px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.goal-loop-start-dialog textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.goal-loop-start-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-top: 6px;
+  margin-bottom: 4px;
+}
+
+.goal-loop-link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 4px 2px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.goal-loop-link-btn:hover {
+  color: var(--text);
+}
+
+@media (max-width: 899.98px) {
+  .goal-loop-start-dialog textarea {
+    font-size: 16px;
+  }
+}

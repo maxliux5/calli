@@ -19,7 +19,7 @@ import { useReadingPosition } from './use-reading-position';
 import type { WorkMode, WritingStage } from './api';
 import { forkBlocked, useThreadActions } from './components/ThreadActions';
 import { HandoffComposer, type HandoffTarget } from './components/HandoffComposer';
-import { GoalLoopDialog, GoalLoopPanel } from './components/GoalCard';
+import { GoalLoopModal, GoalLoopPanel } from './components/GoalCard';
 import './components/goal-loop.css';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ComponentProps, type ReactNode } from 'react';
 import type { Theme } from './appearance';
@@ -3268,6 +3268,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               agents={agents}
               supervising={Boolean(selected.supervision?.active)}
               onOpenThread={openThreadById}
+              onGoalLoopCreated={(gl) => { setGoalLoop(gl); setGoalLoopOpenNonce((n) => n + 1); }}
               hasOlder={hasOlder}
               loadingOlder={loadingOlder}
               onLoadOlder={loadOlder}
@@ -3625,9 +3626,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         />
       )}
       {goalLoopDialogOpen && selectedId && api && (
-        <GoalLoopDialog
+        <GoalLoopModal
           initial={goalLoop}
           onCancel={() => setGoalLoopDialogOpen(false)}
+          onStartChat={(prompt) => { setGoalLoopDialogOpen(false); void send(prompt, []).catch(handleError); }}
           onSave={(draft) => {
             const tid = selectedId, isNew = !goalLoop;
             setGoalLoopDialogOpen(false);

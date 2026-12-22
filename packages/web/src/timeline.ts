@@ -5,7 +5,7 @@
 import type { ContextReference } from './context-references';
 import { diffStats } from './diff';
 import { IMAGE_FILE, relativePath } from './paths';
-import type { AttachedContextItem, ApprovalAttribution, MessageOrigin, SupervisorAttribution, TurnChannel, TurnPart, VideoRef } from './api';
+import type { AttachedContextItem, ApprovalAttribution, AuiCardSpec, AuiResolution, MessageOrigin, SupervisorAttribution, TurnChannel, TurnPart, VideoRef } from './api';
 import { formatDate, formatList, t } from './i18n';
 import { withVoiceItems, type VoiceTranscript } from './voice-timeline';
 
@@ -512,6 +512,8 @@ export type Item =
   | InputItem
   /** Structured topic main-chat supervision event (auto-answer, push instruction, watch toggle, silent finish). */
   | { kind: 'supervision'; key: string; turnId: string; data: SupervisionAction }
+  /** Declarative lightweight AUI card rendered inline or in a modal, paired with its resolution. */
+  | { kind: 'aui'; key: string; turnId: string; card: AuiCardSpec; resolution: AuiResolution | null }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
   | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel; origin?: MessageOrigin; attachedContext?: AttachedContextItem[] }
   /** The turn's answer: the text after everything the agent did. */
@@ -976,6 +978,31 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         // Keep chronological order with streamed text identical to daemon partitionHistory().
         open.answer = null;
         items.push({ kind: 'supervision', key, turnId: turn, data: action });
+      }
+      continue;
+    }
+    if (ev.type === 'aui.card') {
+      const card = ev.data.card as AuiCardSpec | undefined;
+      if (card && typeof card.id === 'string' && Array.isArray(card.blocks)) {
+        open.answer = null;
+        items.push({ kind: 'aui', key, turnId: turn, card, resolution: null });
+      }
+      continue;
+    }
+    if (ev.type === 'aui.resolved') {
+      const cardId = typeof ev.data.cardId === 'string' ? ev.data.cardId : '';
+      const action = ev.data.action === 'cancel' ? 'cancel' : ev.data.action === 'submit' ? 'submit' : null;
+      if (cardId && action) {
+        const resolution: AuiResolution = {
+          cardId,
+          action,
+          ...(ev.data.values && typeof ev.data.values === 'object' ? { values: ev.data.values as Record<string, unknown> } : {}),
+          ...(typeof ev.data.summary === 'string' ? { summary: ev.data.summary } : {}),
+          ...(typeof ev.data.goalLoopStatus === 'string' ? { goalLoopStatus: ev.data.goalLoopStatus } : {}),
+        };
+        for (const it of items) {
+          if (it.kind === 'aui' && it.card.id === cardId) it.resolution = resolution;
+        }
       }
       continue;
     }

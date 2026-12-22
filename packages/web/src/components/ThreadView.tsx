@@ -88,6 +88,7 @@ import {
   SupervisionWatchLine,
 } from './SupervisionFeed';
 import { MarkdownTable } from './MarkdownTable';
+import { AuiCard } from './AuiCard';
 import { t } from '../i18n';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
@@ -179,6 +180,8 @@ interface Props {
   onOpenThread?: (threadId: string) => void;
   /** The history this view was built from; an edit is sent against it. */
   revision?: number;
+  /** Called after an inline/modal AUI card creates or updates a Goal Loop. */
+  onGoalLoopCreated?: (goalLoop: import('../api').GoalLoopRecord | null) => void;
 }
 
 /** Lines of one diff shown before the rest is folded away. */
@@ -191,7 +194,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onQuoteImage, quotedImageNumbers, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, agents, supervising, onOpenThread }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onQuoteImage, quotedImageNumbers, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, agents, supervising, onOpenThread, onGoalLoopCreated }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -473,6 +476,13 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   }, []);
   // A fork from the last answer copies the whole thread (or starts a lightweight branch while a
   // newer turn is running). Where the agent can end a copy at an earlier turn, every answer offers one.
+  const latestPendingAuiModalKey = useMemo(() => {
+    for (let i = originalItems.length - 1; i >= 0; i--) {
+      const it = originalItems[i];
+      if (it.kind === 'aui' && it.resolution === null && it.card.surface === 'modal') return it.key;
+    }
+    return null;
+  }, [originalItems]);
   const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;
 
   const renderItems = (list: Item[], supervision?: SupervisionTurnModel) => {
@@ -614,6 +624,21 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           return <TraceLine key={item.key} mark={questionTrace(item)} />;
         case 'proposal':
           return <ProposalCard key={item.key} text={item.text} streaming={!item.done} />;
+        case 'aui':
+          return (
+            <AuiCard
+              key={item.key}
+              card={item.card}
+              resolution={item.resolution}
+              autoOpenModal={item.key === latestPendingAuiModalKey}
+              onRespond={async (cardId, payload) => {
+                if (!historyApi || !historyThreadId) throw new Error(t('aui.submitFailed'));
+                const res = await historyApi.respondAuiCard(historyThreadId, cardId, payload);
+                if (res.goalLoop) onGoalLoopCreated?.(res.goalLoop);
+                return res;
+              }}
+            />
+          );
         case 'assistant': {
           if (!item.text) return null;
           return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} threadLinks={threadLinks} supervision={supervision?.wake === true} />;
