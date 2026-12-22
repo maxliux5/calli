@@ -535,3 +535,122 @@ test('HistoryStore projects local tool image paths onto history.work.data.images
     assert.deepEqual(work.data.images, ['/tmp/a.png', '/tmp/b.webp']);
   } finally { f.close(); }
 });
+
+test('first page backtracks past trailing silent supervise turns to return two visible turns', async () => {
+  const f = fixture();
+  try {
+    const turnsOf = (page: Awaited<ReturnType<typeof f.store.history.page>>) =>
+      page.events.filter(e => e.type === 'turn.started').map(e => e.turnId);
+
+    // Scenario A: 3 ordinary turns + 5 trailing silent supervise turns.
+    for (let i = 0; i < 3; i++) {
+      f.add(`q${i}`, 'turn.started', { text: `question ${i}` });
+      f.add(`q${i}`, 'message.delta', { text: `answer ${i}` });
+      f.add(`q${i}`, 'turn.done', {});
+    }
+    for (let i = 0; i < 5; i++) {
+      const turn = `s${i}`;
+      f.add(turn, 'turn.started', { text: `patrol ${i}`, channel: { kind: 'supervise', count: 1, mode: 'watch' } });
+      f.add(turn, 'tool.start', { id: `t-${i}`, kind: 'execute', title: 'check' });
+      f.add(turn, 'tool.end', { id: `t-${i}`, status: 'completed' });
+      if (i % 2 === 0) {
+        f.add(turn, 'supervision.action', { action: 'finish', visibility: 'silent', summary: `ok ${i}`, at: '2026-12-22T00:00:00.000Z' });
+        f.add(turn, 'message.delta', { text: '常规巡检（静默模式）：无新增阻塞。' });
+      }
+      f.add(turn, 'turn.done', {});
+    }
+
+    const first = await f.store.history.page('thread');
+    assert.deepEqual(turnsOf(first), ['q1', 'q2', 's0', 's1', 's2', 's3', 's4']);
+    assert.equal(first.hasOlder, true);
+    assert.deepEqual(first.turnIds, ['q0', 'q1', 'q2', 's0', 's1', 's2', 's3', 's4']);
+    const q1Start = first.events.find(e => e.type === 'turn.started' && e.turnId === 'q1')!.seq;
+    assert.equal(first.nextCursor, q1Start);
+
+    const older = await f.store.history.page('thread', first.nextCursor!);
+    assert.deepEqual(turnsOf(older), ['q0']);
+    assert.equal(older.hasOlder, false);
+    assert.equal(older.nextCursor, null);
+  } finally { f.close(); }
+});
+
+test('first page caps backtracking at 20 turns on an all-silent supervise chain and keeps blockers visible', async () => {
+  const f = fixture();
+  try {
+    const turnsOf = (page: Awaited<ReturnType<typeof f.store.history.page>>) =>
+      page.events.filter(e => e.type === 'turn.started').map(e => e.turnId);
+
+    // Scenario C: 25 consecutive silent supervise turns -> safely capped at 20 with hasOlder: true.
+    for (let i = 0; i < 25; i++) {
+      const turn = `s${i}`;
+      f.add(turn, 'turn.started', { text: `patrol ${i}`, channel: { kind: 'supervise', count: 1, mode: 'loop' } });
+      f.add(turn, 'supervision.action', { action: 'finish', visibility: 'silent', summary: `ok ${i}`, at: '2026-12-22T00:00:00.000Z' });
+      f.add(turn, 'turn.done', {});
+    }
+    const capped = await f.store.history.page('thread');
+    assert.equal(turnsOf(capped).length, 20);
+    assert.deepEqual(turnsOf(capped), Array.from({ length: 20 }, (_, i) => `s${i + 5}`));
+    assert.equal(capped.hasOlder, true);
+    assert.ok(capped.nextCursor !== null);
+    const rest = await f.store.history.page('thread', capped.nextCursor!);
+    assert.deepEqual(turnsOf(rest), ['s0', 's1', 's2', 's3', 's4']);
+    assert.equal(rest.hasOlder, false);
+
+    // Supervise turns with blockers / user visibility / branch cards / running state count as visible.
+    f.make('mixed');
+    const addM = (turn: string, type: EventType, data: Record<string, unknown>) => f.store.appendEvent('mixed', turn, type, data);
+    addM('old', 'turn.started', { text: 'old' }); addM('old', 'message.delta', { text: 'old ans' }); addM('old', 'turn.done', {});
+    addM('err', 'turn.started', { text: 'p', channel: { kind: 'supervise', count: 1, mode: 'watch' } });
+    addM('err', 'supervision.action', { action: 'finish', visibility: 'silent', summary: 's', at: '2026-12-22T00:00:00.000Z' });
+    addM('err', 'turn.error', { message: 'boom' });
+    addM('user-fin', 'turn.started', { text: 'p', channel: { kind: 'supervise', count: 1, mode: 'watch' } });
+    addM('user-fin', 'supervision.action', { action: 'finish', visibility: 'user', summary: 'need you', at: '2026-12-22T00:00:00.000Z' });
+    addM('user-fin', 'turn.done', {});
+    addM('tail-silent', 'turn.started', { text: 'p', channel: { kind: 'supervise', count: 1, mode: 'watch' } });
+    addM('tail-silent', 'supervision.action', { action: 'finish', visibility: 'silent', summary: 'ok', at: '2026-12-22T00:00:00.000Z' });
+    addM('tail-silent', 'turn.done', {});
+
+    const mixed = await f.store.history.page('mixed');
+    assert.deepEqual(turnsOf(mixed), ['err', 'user-fin', 'tail-silent']);
+    assert.equal(mixed.hasOlder, true);
+  } finally { f.close(); }
+});
+
+test('first page with exactly 20 silent turns returns all 20 with hasOlder false', async () => {
+  const f = fixture();
+  try {
+    for (let i = 0; i < 20; i++) {
+      const turn = `s${i}`;
+      f.add(turn, 'turn.started', { text: `patrol ${i}`, channel: { kind: 'supervise', count: 1, mode: 'loop' } });
+      f.add(turn, 'supervision.action', { action: 'finish', visibility: 'silent', summary: `ok ${i}`, at: '2026-12-22T00:00:00.000Z' });
+      f.add(turn, 'turn.done', {});
+    }
+    const page = await f.store.history.page('thread');
+    assert.equal(page.events.filter(e => e.type === 'turn.started').length, 20);
+    assert.equal(page.hasOlder, false);
+    assert.equal(page.nextCursor, null);
+  } finally { f.close(); }
+});
+
+test('first page treats supervise turns with unresolved approval or branch card or active state as visible', async () => {
+  const f = fixture();
+  try {
+    const turnsOf = (page: Awaited<ReturnType<typeof f.store.history.page>>) =>
+      page.events.filter(e => e.type === 'turn.started').map(e => e.turnId);
+    f.add('old', 'turn.started', { text: 'old' });
+    f.add('old', 'message.delta', { text: 'old ans' });
+    f.add('old', 'turn.done', {});
+    f.add('ap', 'turn.started', { text: 'p', channel: { kind: 'supervise', count: 1, mode: 'watch' } });
+    f.add('ap', 'approval.request', { approvalId: 'a1', title: 'run', options: [] });
+    f.add('ap', 'turn.done', {});
+    f.add('br', 'turn.started', { text: 'p', channel: { kind: 'supervise', count: 1, mode: 'watch' } });
+    f.add('br', 'supervision.action', { action: 'branch', targetId: 'b1', targetTitle: 'branch', wake: 'created', at: '2026-12-22T00:00:00.000Z' });
+    f.add('br', 'supervision.action', { action: 'finish', visibility: 'silent', summary: 's', at: '2026-12-22T00:00:00.000Z' });
+    f.add('br', 'turn.done', {});
+    f.add('live', 'turn.started', { text: 'p', channel: { kind: 'supervise', count: 1, mode: 'watch' } });
+    f.add('live', 'supervision.action', { action: 'finish', visibility: 'silent', summary: 's', at: '2026-12-22T00:00:00.000Z' });
+    const page = await f.store.history.page('thread');
+    assert.deepEqual(turnsOf(page), ['br', 'live']);
+    assert.equal(page.hasOlder, true);
+  } finally { f.close(); }
+});

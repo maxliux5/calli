@@ -20,6 +20,7 @@ import {
 } from '../src/supervision';
 import { groupByTurn, type Item } from '../src/timeline';
 import { SupervisionTurnHeader, TopicSupervisionDock } from '../src/components/SupervisionFeed';
+import { AUTO_OLDER_SLACK_PX, MAX_AUTO_OLDER_FILLS, shouldAutoLoadOlderPage } from '../src/components/ThreadView';
 
 const answerItem = (key: string, turnId: string, targetId: string, targetTitle: string, idx: number): Item => ({
   kind: 'supervision',
@@ -900,4 +901,32 @@ test('P1-2/P1-3: process contrast and compact left-aligned mobile dock CSS remai
     if (!selector.includes('tsup-dock')) continue;
     assert.doesNotMatch(body, /width:\s*100%|flex:\s*1(?:\s|;|$)/, `${selector.trim()} must not stretch dock controls on mobile`);
   }
+});
+
+test('shouldAutoLoadOlderPage bounds automatic older-page fills on short viewports', () => {
+  const base = {
+    observeOlder: true,
+    hasOlder: true,
+    loadingOlder: false,
+    olderError: undefined as string | undefined,
+    hasOnLoadOlder: true,
+    folded: false,
+    scrollHeight: 600,
+    clientHeight: 600,
+    attempts: 0,
+  };
+
+  assert.equal(MAX_AUTO_OLDER_FILLS, 2);
+  assert.equal(shouldAutoLoadOlderPage(base), true);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, scrollHeight: 600 + AUTO_OLDER_SLACK_PX }), true);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, attempts: 1 }), true);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, attempts: MAX_AUTO_OLDER_FILLS }), false);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, scrollHeight: 600 + AUTO_OLDER_SLACK_PX + 1 }), false);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, loadingOlder: true }), false);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, olderError: 'network failed' }), false);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, hasOlder: false }), false);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, observeOlder: false }), false);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, hasOnLoadOlder: false }), false);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, folded: true }), false);
+  assert.equal(shouldAutoLoadOlderPage({ ...base, clientHeight: 0 }), false);
 });

@@ -193,6 +193,35 @@ const RECENT_TURNS = 30;
 const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
+/** Maximum automatic older-page fetches performed to fill a short initial viewport per thread. */
+export const MAX_AUTO_OLDER_FILLS = 2;
+/** Extra height slack when checking whether the initial viewport is filled enough to scroll. */
+export const AUTO_OLDER_SLACK_PX = 24;
+
+export interface AutoLoadOlderState {
+  observeOlder: boolean;
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  olderError?: string;
+  hasOnLoadOlder: boolean;
+  folded: boolean;
+  scrollHeight: number;
+  clientHeight: number;
+  attempts: number;
+}
+
+/**
+ * Decides whether a short initial viewport should automatically request one more older page
+ * so users are never stranded on a blank screen showing only "Load earlier messages".
+ */
+export function shouldAutoLoadOlderPage(state: AutoLoadOlderState): boolean {
+  if (!state.observeOlder || !state.hasOlder || state.loadingOlder || state.olderError || !state.hasOnLoadOlder || state.folded) {
+    return false;
+  }
+  if (state.attempts >= MAX_AUTO_OLDER_FILLS) return false;
+  if (state.clientHeight <= 0) return false;
+  return state.scrollHeight <= state.clientHeight + AUTO_OLDER_SLACK_PX;
+}
 
 export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onQuoteImage, quotedImageNumbers, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, agents, supervising, onOpenThread, onGoalLoopCreated }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
@@ -406,6 +435,45 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     if (folded) expand();
     else if (hasOlder && !loadingOlder) onLoadOlder?.();
   };
+  const onLoadOlderRef = useRef(onLoadOlder);
+  onLoadOlderRef.current = onLoadOlder;
+  const hasLoadOlder = Boolean(onLoadOlder);
+  const autoFillRef = useRef<{ key: string; attempts: number }>({ key: '', attempts: 0 });
+  // When a short first page does not fill the viewport (e.g. folded silent background turns),
+  // automatically fetch up to MAX_AUTO_OLDER_FILLS older pages so real messages appear immediately.
+  useEffect(() => {
+    if (autoFillRef.current.key !== threadKey) {
+      autoFillRef.current = { key: threadKey, attempts: 0 };
+    }
+    if (!observeOlder || !hasOlder || loadingOlder || olderError || !hasLoadOlder || folded) return;
+    if (autoFillRef.current.attempts >= MAX_AUTO_OLDER_FILLS) return;
+    const scroller = threadRef.current?.closest<HTMLElement>(THREAD_SCROLLER);
+    if (!scroller) return;
+    let cancelled = false;
+    const frame = requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (autoFillRef.current.key !== threadKey) {
+        autoFillRef.current = { key: threadKey, attempts: 0 };
+      }
+      if (!shouldAutoLoadOlderPage({
+        observeOlder,
+        hasOlder: Boolean(hasOlder),
+        loadingOlder: Boolean(loadingOlder),
+        olderError,
+        hasOnLoadOlder: Boolean(onLoadOlderRef.current),
+        folded,
+        scrollHeight: scroller.scrollHeight,
+        clientHeight: scroller.clientHeight,
+        attempts: autoFillRef.current.attempts,
+      })) return;
+      autoFillRef.current = { key: threadKey, attempts: autoFillRef.current.attempts + 1 };
+      onLoadOlderRef.current?.();
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [threadKey, observeOlder, hasOlder, loadingOlder, olderError, hasLoadOlder, folded, items.length]);
   // Unfolded turns land above the viewport; keep the same content in view.
   useLayoutEffect(() => {
     const scroller = threadRef.current?.closest<HTMLElement>(THREAD_SCROLLER);

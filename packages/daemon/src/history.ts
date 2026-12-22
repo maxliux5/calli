@@ -245,6 +245,7 @@ export function compactHistory(events: HistoryEvent[]): HistoryEvent[] {
 
 const PAGE_TURNS = 8;
 const FIRST_PAGE_TURNS = 2;
+const MAX_FIRST_PAGE_SCAN = 20;
 
 /**
  * Usage readings keep only their latest value (the meter and the request composition show one reading),
@@ -495,9 +496,93 @@ export class HistoryStore {
     for (const e of view) if (e.type === 'history.work') e.data.version = end - 1;
     return view;
   }
+  /** Returns true when a turn is a settled, blocker-free silent supervision wake that the UI folds away. */
+  private isSilentSuperviseTurn(thread: string, startSeq: number, endSeq: number): boolean {
+    const startRow = this.db.prepare(
+      "SELECT json_extract(data, '$.channel.kind') AS kind FROM events WHERE thread_id=? AND seq=? AND type='turn.started'"
+    ).get(thread, startSeq) as { kind: string | null } | undefined;
+    if (startRow?.kind !== 'supervise') return false;
+
+    const rows = this.db.prepare(`
+      SELECT type,
+        CASE WHEN type IN ('supervision.action', 'approval.request', 'approval.resolved', 'input.request', 'input.resolved', 'message.delta', 'message.replace')
+          THEN data ELSE NULL END AS data
+      FROM events
+      WHERE thread_id=? AND seq>=? AND seq<?
+        AND type NOT IN ('tool.start', 'tool.update', 'tool.end', 'reasoning.delta', 'usage.updated', 'usage.sample', 'turn.phase', 'session.lifecycle', 'context.compaction')
+      ORDER BY seq
+    `).all(thread, startSeq, endSeq) as { type: string; data: string | null }[];
+
+    let done = false;
+    let lastFinishVisibility: string | null = null;
+    let hasVisibleText = false;
+    const pendingApprovals = new Set<string>();
+    const pendingInputs = new Set<string>();
+
+    for (const row of rows) {
+      if (row.type === 'turn.started') continue;
+      if (row.type === 'turn.done') { done = true; continue; }
+      if (
+        row.type === 'turn.error'
+        || row.type === 'turn.interrupted'
+        || row.type === 'agent.notice'
+        || row.type === 'agent.warning'
+        || row.type === 'handover.model'
+        || row.type === 'handover.resume'
+        || row.type === 'turn.retry'
+        || row.type === 'turn.failover'
+        || row.type === 'plan.updated'
+        || row.type === 'plan.delta'
+        || row.type === 'plan.completed'
+        || row.type === 'voice.closed'
+        || row.type === 'voice.summary.error'
+        || row.type === 'aui.card'
+      ) {
+        return false;
+      }
+      if (row.type === 'message.delta' || row.type === 'message.replace') {
+        if (row.data) {
+          const parsed = JSON.parse(row.data) as { text?: unknown };
+          if (typeof parsed.text === 'string' && parsed.text.trim()) hasVisibleText = true;
+        }
+        continue;
+      }
+      if (row.type === 'supervision.action') {
+        const parsed = row.data ? JSON.parse(row.data) as { action?: unknown; visibility?: unknown } : {};
+        if (parsed.action === 'branch') return false;
+        if (parsed.action === 'finish') {
+          if (parsed.visibility === 'user') return false;
+          if (parsed.visibility === 'silent') lastFinishVisibility = 'silent';
+        }
+        continue;
+      }
+      if (row.type === 'approval.request') {
+        const parsed = row.data ? JSON.parse(row.data) as { approvalId?: unknown } : {};
+        pendingApprovals.add(String(parsed.approvalId ?? ''));
+        continue;
+      }
+      if (row.type === 'approval.resolved') {
+        const parsed = row.data ? JSON.parse(row.data) as { approvalId?: unknown } : {};
+        pendingApprovals.delete(String(parsed.approvalId ?? ''));
+        continue;
+      }
+      if (row.type === 'input.request') {
+        const parsed = row.data ? JSON.parse(row.data) as { inputId?: unknown } : {};
+        pendingInputs.add(String(parsed.inputId ?? ''));
+        continue;
+      }
+      if (row.type === 'input.resolved') {
+        const parsed = row.data ? JSON.parse(row.data) as { inputId?: unknown } : {};
+        pendingInputs.delete(String(parsed.inputId ?? ''));
+        continue;
+      }
+    }
+
+    if (!done || pendingApprovals.size > 0 || pendingInputs.size > 0) return false;
+    return lastFinishVisibility === 'silent' || !hasVisibleText;
+  }
   /** Page boundaries: voice-only conversations have no task turns, so each committed utterance is one too. */
-  private starts(thread: string, end: number, after: number, order: 'ASC' | 'DESC'): { seq: number; turn_id: string | null }[] {
-    const limit = PAGE_TURNS + 1;
+  private starts(thread: string, end: number, after: number, order: 'ASC' | 'DESC', limit = PAGE_TURNS + 1): { seq: number; turn_id: string | null }[] {
     // The two partial indexes cannot serve one OR-ed type list. Read each shape from its own
     // index and merge; every branch applies the same visibility and active-turn predicate.
     const activeTurn = `COALESCE((
@@ -528,9 +613,32 @@ export class HistoryStore {
       const ahead = this.starts(thread, end, after, 'ASC');
       if (ahead.length > PAGE_TURNS) { end = ahead[PAGE_TURNS].seq; hasNewer = true; }
     }
-    const starts = this.starts(thread, end, after, 'DESC');
+    let starts = this.starts(thread, end, after, 'DESC');
     // Voice utterances are short: only task turns get the smaller first page.
-    const take = before === undefined && !after && !forward && starts[0]?.turn_id ? FIRST_PAGE_TURNS : PAGE_TURNS;
+    const isFirstTaskPage = before === undefined && !after && !forward && Boolean(starts[0]?.turn_id);
+    let take = isFirstTaskPage ? FIRST_PAGE_TURNS : PAGE_TURNS;
+    if (isFirstTaskPage && starts.length > 0) {
+      let visible = 0;
+      let scanned = 0;
+      let fetchedMax = false;
+      while (visible < FIRST_PAGE_TURNS && scanned < starts.length && scanned < MAX_FIRST_PAGE_SCAN) {
+        const current = starts[scanned];
+        const currentEnd = scanned === 0 ? end : starts[scanned - 1].seq;
+        const silent = current.turn_id ? this.isSilentSuperviseTurn(thread, current.seq, currentEnd) : false;
+        if (!silent) visible++;
+        scanned++;
+        if (visible < FIRST_PAGE_TURNS && scanned === starts.length && scanned < MAX_FIRST_PAGE_SCAN && !fetchedMax) {
+          fetchedMax = true;
+          const more = this.starts(thread, end, after, 'DESC', MAX_FIRST_PAGE_SCAN + 1);
+          if (more.length <= starts.length) break;
+          starts = more;
+        }
+      }
+      if (scanned >= MAX_FIRST_PAGE_SCAN && visible < FIRST_PAGE_TURNS && !fetchedMax) {
+        starts = this.starts(thread, end, after, 'DESC', MAX_FIRST_PAGE_SCAN + 1);
+      }
+      take = Math.max(FIRST_PAGE_TURNS, scanned);
+    }
     const selected = starts.slice(0, take).reverse();
     const hasOlder = starts.length > take;
     const start = hasOlder ? selected[0].seq : after + 1;
