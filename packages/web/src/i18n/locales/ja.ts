@@ -237,7 +237,7 @@ export const ja: Messages = {
   'drift.openChecker': '逸脱チェック分岐を開く',
   'sidebar.parallel': (n: number) => `並行 ${n}`,
   'sidebar.research.badge': '調査',
-  'sidebar.research.fallback': 'Lark 調査',
+  'sidebar.research.fallback': 'Feishu 調査',
   'sidebar.research.group': (title: string, count: number) => `${title}、${count} 件の調査`,
   'sidebar.research.unread': (n: number) => `${n} 件未読`,
   'sidebar.research.expandMore': (n: number) => `ほか ${n} 件を展開`,

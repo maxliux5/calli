@@ -239,7 +239,7 @@ export const en: Messages = {
   'drift.openChecker': 'Open drift-check branch',
   'sidebar.parallel': (n: number) => `Parallel ${n}`,
   'sidebar.research.badge': 'Research',
-  'sidebar.research.fallback': 'Lark research',
+  'sidebar.research.fallback': 'Feishu research',
   'sidebar.research.group': (title: string, count: number) => `${title}, ${count} research ${count === 1 ? 'thread' : 'threads'}`,
   'sidebar.research.unread': (n: number) => `${n} unread ${n === 1 ? 'thread' : 'threads'}`,
   'sidebar.research.expandMore': (n: number) => `Show ${n} more ${n === 1 ? 'thread' : 'threads'}`,

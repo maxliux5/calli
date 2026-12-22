@@ -655,9 +655,11 @@ function research(id: string, over: Partial<Thread> = {}): Thread {
 
 const storedPhrase = (phrase = '严肃学习') => ({ researchTrigger: { phrase, kind: 'self_trigger' as const } });
 
-test('research group attribution prefers the stored phrase and excludes done, pinned, archived and nested threads', () => {
-  assert.equal(researchTriggerGroupOf(research('a', storedPhrase())), '严肃学习');
-  assert.equal(researchTriggerGroupOf(research('a', { researchTrigger: { phrase: '  我看看  ' } })), '我看看');
+test('research group attribution unifies eligible research threads and excludes done, pinned, archived and nested threads', () => {
+  assert.equal(researchTriggerGroupOf(research('a', storedPhrase())), RESEARCH_FALLBACK_KEY);
+  assert.equal(researchTriggerGroupOf(research('a', { researchTrigger: { phrase: '  我看看  ', kind: 'mention_draft' } })), RESEARCH_FALLBACK_KEY);
+  assert.equal(researchTriggerGroupOf(research('a', { title: '无前缀但带元数据', researchTrigger: { phrase: '我看看', kind: 'mention_draft' } })), RESEARCH_FALLBACK_KEY);
+  assert.equal(researchTriggerGroupOf(research('a', { researchTrigger: null, title: '[调研] 历史旧线程' })), RESEARCH_FALLBACK_KEY);
   assert.equal(researchTriggerGroupOf(thread('ordinary', { title: '普通会话' })), null);
 
   for (const over of [
@@ -671,45 +673,63 @@ test('research group attribution prefers the stored phrase and excludes done, pi
   }
 });
 
-test('legacy research rows group by a short clean preview or title, with one bounded fallback bucket', () => {
-  const legacy = (over: Partial<Thread>) => research('old', { researchTrigger: null, title: '[调研] 这是一个很长的研究主题标题', ...over });
-  assert.equal(researchTriggerGroupOf(legacy({ preview: ' 严肃学习 ' })), '严肃学习');
-  assert.equal(researchTriggerGroupOf(legacy({ preview: '我看看\n第二行' })), RESEARCH_FALLBACK_KEY);
-  assert.equal(researchTriggerGroupOf(legacy({ preview: 'https://example.com/owner/repo' })), RESEARCH_FALLBACK_KEY);
-  assert.equal(researchTriggerGroupOf(legacy({ preview: '这是一个超过十六个字的很长预览句子' })), RESEARCH_FALLBACK_KEY);
-  assert.equal(researchTriggerGroupOf(legacy({ preview: null, title: '[调研] 严肃学习' })), '严肃学习');
-  assert.equal(researchTriggerGroupOf(legacy({ preview: null, title: '[调研] https://example.com/owner/repo' })), RESEARCH_FALLBACK_KEY);
+test('five distinct mention_draft threads, self_trigger and legacy [调研] rows all fold into one unified group', () => {
+  const drafts = [
+    research('d1', { title: '[调研] @江昊东 方案评审排期', preview: '@刘化东 帮看排期', researchTrigger: { phrase: '@刘化东 帮看排期', kind: 'mention_draft' } }),
+    research('d2', { title: '[调研] @江昊东 接口超时排查', preview: '@刘化东 查一下超时', researchTrigger: { phrase: '@刘化东 查一下超时', kind: 'mention_draft' } }),
+    research('d3', { title: '[调研] @江昊东 灰度比例确认', preview: '@刘化东 应该可以改', researchTrigger: { phrase: '@刘化东 应该可以改', kind: 'mention_draft' } }),
+    research('d4', { title: '[调研] @江昊东 数据口径核对', preview: '@刘化东 口径对齐下', researchTrigger: { phrase: '@刘化东 口径对齐下', kind: 'mention_draft' } }),
+    research('d5', { title: '[调研] @江昊东 压测结论汇总', preview: '@刘化东 发我结论', researchTrigger: { phrase: '@刘化东 发我结论', kind: 'mention_draft' } }),
+  ];
+  const projectModel = buildSidebar(drafts, [], '');
+  assert.deepEqual(projectModel.projects[0].rows.map((row) => row.kind), ['research']);
+  assert.equal(projectModel.projects[0].researchGroups.length, 1);
+  assert.equal(projectModel.projects[0].researchGroups[0].fallback, true);
+  assert.equal(projectModel.projects[0].researchGroups[0].key, RESEARCH_FALLBACK_KEY);
+  assert.equal(projectModel.projects[0].researchGroups[0].threads.length, 5);
+
+  const mixed = [
+    drafts[0],
+    research('self-1', { ...storedPhrase('严肃学习'), cwd: '/work/agent-assets', cwdReal: '/work/agent-assets' }),
+    research('legacy-short', { researchTrigger: null, preview: '@刘化东 应该可以改', title: '[调研] 历史短预览', cwd: '/work/2026-notes', cwdReal: '/work/2026-notes' }),
+    research('legacy-url', { researchTrigger: null, preview: 'https://example.com/owner/repo', title: '[调研] 历史链接', cwd: '/work/alliance_ai_biz', cwdReal: '/work/alliance_ai_biz' }),
+  ];
+  const now = new Date(2026, 11, 18, 15, 0);
+  const activity = buildActivity(mixed.map((t, i) => ({ ...t, updatedAt: new Date(2026, 11, 18, 14 - i, 0).toISOString() })), '', now, null);
+  assert.equal(activity.groups.length, 1);
+  assert.deepEqual(activity.groups[0].rows.map((row) => row.kind), ['research']);
+  assert.equal(activity.groups[0].researchGroups[0].threads.length, 4, 'self_trigger, mention_draft and legacy threads across different projects collapse together');
   assert.equal(researchRowTitle('[调研] 某篇文章'), '某篇文章');
 });
 
-test('project, section and scratch lists fold only two or more same-phrase research rows in that list', () => {
+test('project, section and scratch lists fold two or more research rows into one unified group per list', () => {
   const a = research('a', { ...storedPhrase(), cwd: '/work/alpha', cwdReal: '/work/alpha', updatedAt: '2026-12-18T10:00:00Z' });
-  const b = research('b', { ...storedPhrase(), cwd: '/work/alpha', cwdReal: '/work/alpha', updatedAt: '2026-12-18T09:00:00Z' });
-  const single = research('single', { ...storedPhrase('我看看'), cwd: '/work/alpha', cwdReal: '/work/alpha' });
-  const model = buildSidebar([a, b, single], [], '');
+  const b = research('b', { ...storedPhrase('我看看'), cwd: '/work/alpha', cwdReal: '/work/alpha', updatedAt: '2026-12-18T09:00:00Z' });
+  const c = research('c', { researchTrigger: { phrase: '@刘化东 看看', kind: 'mention_draft' }, cwd: '/work/alpha', cwdReal: '/work/alpha', updatedAt: '2026-12-18T08:00:00Z' });
+  const model = buildSidebar([a, b, c], [], '');
   const project = model.projects[0];
   assert.equal(project.threads.length, 3, 'the original thread list remains available for counts and locate');
-  assert.deepEqual(project.rows.map((row) => row.kind), ['research', 'thread']);
+  assert.deepEqual(project.rows.map((row) => row.kind), ['research']);
   assert.equal(project.researchGroups.length, 1);
-  assert.deepEqual(project.researchGroups[0].threads.map((t) => t.id), ['a', 'b']);
+  assert.deepEqual(project.researchGroups[0].threads.map((t) => t.id), ['a', 'b', 'c']);
   assert.equal(project.researchGroups[0].latest.id, 'a');
 
   const onlyOne = buildSidebar([a], [], '');
   assert.deepEqual(onlyOne.projects[0].rows.map((row) => row.kind), ['thread']);
 
   const sectionA = research('sa', { ...storedPhrase(), sectionId: 's1' });
-  const sectionB = research('sb', { ...storedPhrase(), sectionId: 's1' });
+  const sectionB = research('sb', { ...storedPhrase('其他词'), sectionId: 's1' });
   const sectionModel = buildSidebar([sectionA, sectionB], sections, '');
   assert.equal(sectionModel.sections[0].researchGroups.length, 1);
   assert.equal(sectionModel.sections[0].rows[0].kind, 'research');
 
   const scratchA = research('ca', { ...storedPhrase(), scratch: true, cwd: '/scratch/a' });
-  const scratchB = research('cb', { ...storedPhrase(), scratch: true, cwd: '/scratch/b' });
+  const scratchB = research('cb', { researchTrigger: null, title: '[调研] 历史', scratch: true, cwd: '/scratch/b' });
   const scratchModel = buildSidebar([scratchA, scratchB], [], '');
   assert.equal(scratchModel.scratchResearchGroups.length, 1);
   assert.equal(scratchModel.scratchRows[0].kind, 'research');
 
-  // Pinned rows stay independent even when they share a phrase.
+  // Pinned rows stay independent even when they share a research trigger.
   const pinned = buildSidebar([
     research('pa', { ...storedPhrase(), pinned: true }),
     research('pb', { ...storedPhrase(), pinned: true }),
@@ -718,19 +738,21 @@ test('project, section and scratch lists fold only two or more same-phrase resea
   assert.equal(pinned.researchGroups.length, 0);
 });
 
-test('activity treats a research parent as one unit with inherited urgency and latest activity', () => {
+test('activity treats the unified research parent as one unit with inherited urgency and latest activity', () => {
   const now = new Date(2026, 11, 18, 15, 0);
-  const quiet = research('quiet', { ...storedPhrase(), updatedAt: '2026-12-18T10:00:00Z' });
-  const unread = research('unread', { ...storedPhrase(), unread: true, updatedAt: '2026-12-18T11:00:00Z' });
-  const running = research('running', { ...storedPhrase('我看看'), status: 'running', updatedAt: '2026-12-18T09:30:00Z' });
+  const quiet = research('quiet', { ...storedPhrase(), cwd: '/work/a', cwdReal: '/work/a', updatedAt: '2026-12-18T10:00:00Z' });
+  const unread = research('unread', { ...storedPhrase(), cwd: '/work/b', cwdReal: '/work/b', unread: true, updatedAt: '2026-12-18T11:00:00Z' });
+  const running = research('running', { ...storedPhrase('我看看'), cwd: '/work/c', cwdReal: '/work/c', status: 'running', updatedAt: '2026-12-18T09:30:00Z' });
   const model = buildActivity([quiet, unread, running], '', now, null);
   const priority = model.groups.find((g) => g.key === 'priority')!;
-  assert.deepEqual(priority.rows.map((row) => row.kind), ['research', 'thread']);
+  assert.deepEqual(priority.rows.map((row) => row.kind), ['research']);
   const group = priority.researchGroups[0];
-  assert.equal(group.key, '严肃学习');
-  assert.equal(group.urgent, 1, 'unread outranks the running group of the other phrase');
+  assert.equal(group.key, RESEARCH_FALLBACK_KEY);
+  assert.equal(group.fallback, true);
+  assert.equal(group.urgent, 1, 'highest urgency across all folded research threads wins');
   assert.equal(group.activityAt, unread.updatedAt);
   assert.equal(group.latest.id, 'unread');
+  assert.equal(group.threads.length, 3);
   assert.equal(model.count, 3);
 
   // Search matches the stored trigger even when the titles describe different subjects.
@@ -771,25 +793,30 @@ test('research drawer peeks only selected, running or waiting rows; unread stays
   assert.equal(sidebarAttentionCount(group.threads, 'unread'), 1, 'the open unread thread is being read');
 });
 
-test('merged research groups stay per host and locate reveals the selected child group', () => {
+test('merged research groups combine across hosts with per-thread host ownership and locate reveals the unified group', () => {
   const now = new Date('2026-12-18T12:00:00Z');
-  const a = research('a', { ...storedPhrase(), cwd: '/work/a' });
-  const b = research('b', { ...storedPhrase(), cwd: '/work/a' });
-  const c = research('c', { ...storedPhrase(), cwd: '/work/a' });
-  const d = research('d', { ...storedPhrase(), cwd: '/work/a' });
+  const a = research('a', { ...storedPhrase(), cwd: '/work/a', updatedAt: '2026-12-18T11:00:00Z' });
+  const b = research('b', { ...storedPhrase('我看看'), cwd: '/work/b', updatedAt: '2026-12-18T10:00:00Z' });
+  const c = research('c', { researchTrigger: { phrase: '@刘化东 查一下', kind: 'mention_draft' }, cwd: '/work/c', updatedAt: '2026-12-18T09:00:00Z' });
+  const d = research('d', { researchTrigger: null, title: '[调研] 旧线程', cwd: '/work/d', updatedAt: '2026-12-18T08:00:00Z' });
   const merged = buildMerged([
     { hostId: null, label: 'local', state: 'live', at: null, threads: [a, b] },
     { hostId: 'devbox', label: 'devbox', state: 'live', at: null, threads: [c, d] },
   ], '', now, null);
   const groups = merged.groups.flatMap((g) => g.researchGroups);
-  assert.equal(groups.length, 2, 'same phrase on two machines never mixes');
-  assert.deepEqual(groups.map((g) => g.hostId), [null, 'devbox']);
+  assert.equal(groups.length, 1, 'local and remote research threads fold into one unified group');
+  assert.equal(groups[0].key, RESEARCH_FALLBACK_KEY);
+  assert.equal(groups[0].threads.length, 4);
+  assert.equal(groups[0].hosts.get('a'), null);
+  assert.equal(groups[0].hosts.get('b'), null);
+  assert.equal(groups[0].hosts.get('c'), 'devbox');
+  assert.equal(groups[0].hosts.get('d'), 'devbox');
   assert.ok(merged.groups.every((g) => g.rowItems.some((row) => row.kind === 'research')));
 
-  const model = buildSidebar([a, b], [], '', 'b');
+  const model = buildSidebar([a, { ...b, cwd: '/work/a', cwdReal: '/work/a' }], [], '', 'b');
   const location = locateThreadInSidebar(model, 'b');
   assert.equal(location?.groupKey, 'project:/work/a');
-  assert.equal(location?.researchGroupKey, '严肃学习');
+  assert.equal(location?.researchGroupKey, RESEARCH_FALLBACK_KEY);
 });
 
 test('external sessions and research roots with fork or team trees never fold into a research parent', () => {

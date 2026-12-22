@@ -662,9 +662,12 @@ export function Sidebar({
 
   // One run of overlapping agent marks, the frontmost carrying the most urgency; the words stay in
   // the button's label. Like Orca's crew stack. Null when any agent has no mark, so text takes over.
-  const stackLine = (list: Thread[], dimQuiet = true, on?: Elsewhere) => {
-    const byId = on && on.agents !== undefined ? on.agents ?? new Map<string, AgentMarkInfo>() : agentById;
-    const chips = list.map((m) => ({ id: m.id, mark: byId.get(m.agent)?.icon, quiet: busy(m) === 0 && !threadMark(m, m.id === selectedId) }));
+  const stackLine = (list: Thread[], dimQuiet = true, on?: Elsewhere, onOf?: (thread: Thread) => Elsewhere | undefined) => {
+    const chips = list.map((m) => {
+      const target = onOf ? onOf(m) : on;
+      const byId = target && target.agents !== undefined ? target.agents ?? new Map<string, AgentMarkInfo>() : agentById;
+      return { id: m.id, mark: byId.get(m.agent)?.icon, quiet: busy(m) === 0 && !threadMark(m, m.id === selectedId) };
+    });
     if (chips.some((c) => !c.mark)) return null;
     const shown = chips.slice(0, 3);
     return <span className="stack-line">
@@ -673,18 +676,21 @@ export function Sidebar({
     </span>;
   };
   // One dot stands for the whole run: waiting, then error, unread, running, draft; none when all is quiet.
-  const runDot = (list: Thread[], on?: Elsewhere) => {
-    const draftHost = on ? (on.hostId ?? null) : hostId;
-    const marks = [...new Set(list.map((m) => threadMark(m, m.id === selectedId, hasDraft(m.id, draftHost))).filter(Boolean))] as ThreadMark[];
+  const runDot = (list: Thread[], on?: Elsewhere, onOf?: (thread: Thread) => Elsewhere | undefined) => {
+    const marks = [...new Set(list.map((m) => {
+      const target = onOf ? onOf(m) : on;
+      const draftHost = target ? (target.hostId ?? null) : hostId;
+      return threadMark(m, m.id === selectedId, hasDraft(m.id, draftHost));
+    }).filter(Boolean))] as ThreadMark[];
     const mark = (['waiting', 'error', 'unread', 'running', 'draft'] as const).find((m) => marks.includes(m));
     return mark ? <span className={`dot ${mark}`} role="img" aria-label={MARK_LABELS[mark]} title={MARK_LABELS[mark]} /> : null;
   };
 
   /**
-   * One trigger word's independent research threads. Quiet unread results stay folded into the
-   * parent dot; only the selected, running or waiting conversations peek out by themselves.
+   * Compact folder for Lark research threads. Quiet unread results stay folded into the parent dot;
+   * only the selected, running or waiting conversations peek out by themselves.
    */
-  const researchGroupRow = (group: ResearchGroup, scope: string, on?: Elsewhere) => {
+  const researchGroupRow = (group: ResearchGroup, scope: string, on?: Elsewhere, onOf?: (thread: Thread) => Elsewhere | undefined) => {
     const stateKey = researchStateKey(scope, group.identity);
     const manual = researchOpen.get(stateKey);
     const searching = query.length > 0;
@@ -718,7 +724,7 @@ export function Sidebar({
             <span className="thread-text">
               <span className="thread-head">
                 <span className="thread-title">{label}</span>
-                <span className="research-kind">{t('sidebar.research.badge')}</span>
+                {!group.fallback && <span className="research-kind">{t('sidebar.research.badge')}</span>}
                 <span className="research-count">{summaryThreads.length}</span>
                 {on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
               </span>
@@ -730,15 +736,21 @@ export function Sidebar({
                   {unread}
                 </span>
               )}
-              {runDot(summaryThreads, on)}
-              {stackLine(summaryThreads, true, on)}
+              {runDot(summaryThreads, on, onOf)}
+              {stackLine(summaryThreads, true, on, onOf)}
               <IconChevron size={13} open={allOpen} />
             </span>
           </button>
         </div>
         {!closed && children.length > 0 && (
           <div className="research-children">
-            {children.map((thread) => row(thread, researchRowTitle(thread.title), null, on, false, true))}
+            {children.map((thread) => {
+              const title = researchRowTitle(thread.title);
+              const trimmedPreview = thread.preview?.trim() ?? '';
+              const preview = trimmedPreview && trimmedPreview !== title.trim() ? trimmedPreview : null;
+              const childOn = onOf ? onOf(thread) : on;
+              return row(thread, title, preview, childOn, false, true);
+            })}
             {hiddenCount > 0 && children.length > 0 && (
               <button type="button" className="research-more" onClick={() => setOpen(true)}>
                 <span>{t('sidebar.research.expandMore', hiddenCount)}</span>
@@ -1081,21 +1093,29 @@ export function Sidebar({
         <section key={g.key} className="thread-group" aria-label={g.label}>
           <div className="group-label">{g.label}</div>
           {g.rowItems.map((item) => {
-            const on = item.hostId;
-            const elsewhere: Elsewhere = {
+            const elsewhereFor = (on: string | null): Elsewhere => ({
               hostId: on,
               // The hub's own machine is the usual one; only threads elsewhere are named.
               label: on === null ? undefined : labelOf.get(on),
               offline: unavailableOf.get(on),
               open: on === hostId ? undefined : (threadId) => onOpenElsewhere?.(on, threadId),
               agents: on === hostId ? undefined : agentsOf.get(on) ?? null,
-            };
-            const key = item.kind === 'thread' ? item.thread.id : `research:${item.group.identity}`;
+            });
+            if (item.kind === 'thread') {
+              const on = item.hostId;
+              return (
+                <Fragment key={`${on ?? ''}:${item.thread.id}`}>
+                  {entry(item.thread, elsewhereFor(on))}
+                </Fragment>
+              );
+            }
+            const distinctHosts = [...new Set([...item.group.hosts.values()])];
+            const singleHost = distinctHosts.length === 1 ? distinctHosts[0] : undefined;
+            const parentOn = singleHost !== undefined ? elsewhereFor(singleHost) : undefined;
+            const onForThread = (thread: Thread) => elsewhereFor(item.group.hosts.get(thread.id) ?? null);
             return (
-              <Fragment key={`${on ?? ''}:${key}`}>
-                {item.kind === 'thread'
-                  ? entry(item.thread, elsewhere)
-                  : researchGroupRow(item.group, `merged:${on ?? 'local'}`, elsewhere)}
+              <Fragment key={`research:${item.group.identity}`}>
+                {researchGroupRow(item.group, 'merged:all', parentOn, onForThread)}
               </Fragment>
             );
           })}

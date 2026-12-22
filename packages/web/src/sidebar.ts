@@ -67,7 +67,7 @@ export function projectDir(t: Pick<Thread, 'cwd' | 'cwdReal' | 'worktree'>): { c
   return t.worktree ? { cwd: t.worktree.of, real: t.worktree.ofReal || t.worktree.of } : { cwd: t.cwd, real: t.cwdReal || t.cwd };
 }
 
-/** Historical research threads without stored metadata all share this one fallback bucket. */
+/** Every eligible research thread shares this single compact group bucket. */
 export const RESEARCH_FALLBACK_KEY = '__research__';
 /** The daemon's legacy research title prefix, as code points because it is stored data rather than UI copy. */
 const RESEARCH_TITLE_PREFIX = String.fromCharCode(0x5b, 0x8c03, 0x7814, 0x5d, 0x20);
@@ -76,41 +76,22 @@ type ResearchGroupable = Partial<Pick<Thread,
   'title' | 'preview' | 'researchTrigger' | 'archivedAt' | 'doneAt' | 'pinned' | 'forkGroup' | 'coordination' | 'external'
 >>;
 
-const chars = (value: string) => [...value].length;
-
 /**
- * The trigger word a research thread belongs to, or null when it must stay a normal top-level row.
- * New threads carry the phrase directly. Older rows are recognised from their preview or short
- * research title; everything else with that prefix lands in one local fallback bucket.
+ * Every eligible research thread collapses into the single unified research group, or returns null
+ * when it must stay an ordinary top-level row (external, archived, done, pinned, or nested).
  */
 export function researchTriggerGroupOf(thread: ResearchGroupable): string | null {
   if (thread.external) return null;
   if (thread.archivedAt || thread.doneAt || thread.pinned || thread.forkGroup || thread.coordination) return null;
-  const stored = thread.researchTrigger?.phrase?.trim();
-  if (stored) return stored;
-  const title = thread.title ?? '';
-  if (!title.startsWith(RESEARCH_TITLE_PREFIX)) return null;
-
-  const preview = thread.preview?.trim();
-  if (preview
-    && chars(preview) >= 1 && chars(preview) <= 16
-    && !/[\r\n]|https?:\/\//i.test(preview)
-    && (preview.match(/[。！？!?；;，,、]/g) ?? []).length < 2) {
-    return preview;
+  if (thread.researchTrigger || (thread.title ?? '').startsWith(RESEARCH_TITLE_PREFIX)) {
+    return RESEARCH_FALLBACK_KEY;
   }
-  const titleSubject = title.slice(RESEARCH_TITLE_PREFIX.length).trim();
-  if (titleSubject
-    && chars(titleSubject) >= 1 && chars(titleSubject) <= 12
-    && !/[。！？!?；;，,：:·]|https?:\/\//i.test(titleSubject)) {
-    return titleSubject;
-  }
-  return RESEARCH_FALLBACK_KEY;
+  return null;
 }
 
-/** Case-folded identity for grouping; the display key comes from the newest/first row. */
+/** Grouping identity; all research threads share the single unified bucket. */
 export function researchGroupIdentityOf(thread: ResearchGroupable): string | null {
-  const key = researchTriggerGroupOf(thread);
-  return key === null ? null : key === RESEARCH_FALLBACK_KEY ? key : key.toLocaleLowerCase();
+  return researchTriggerGroupOf(thread);
 }
 
 /** The child row title without the redundant research prefix. */
@@ -122,7 +103,7 @@ export interface ResearchGroup {
   /** Phrase shown on the parent row; `__research__` means the localized fallback label. */
   key: string;
   identity: string;
-  /** Host/list scope, so the merged view never folds two machines together. */
+  /** Scope key for the sidebar list containing this group. */
   scope: string;
   fallback: boolean;
   threads: Thread[];
@@ -248,10 +229,10 @@ export function sliceResearchGroup(
   };
 }
 
-/** The stored phrase plus the phrase derived for an older daemon's row, for title/folder search. */
+/** Stored trigger phrase and preview for research rows, so search still finds folded threads. */
 function researchSearchText(thread: Thread): string {
-  const derived = researchTriggerGroupOf(thread);
-  return [thread.researchTrigger?.phrase ?? '', derived === RESEARCH_FALLBACK_KEY ? '' : derived ?? ''].join('\0');
+  if (!thread.researchTrigger && !(thread.title ?? '').startsWith(RESEARCH_TITLE_PREFIX)) return '';
+  return [thread.researchTrigger?.phrase ?? '', thread.preview ?? ''].join('\0');
 }
 
 /** The threads a search leaves: title, directory or the stored/derived trigger phrase. All of them when nothing is typed. */
@@ -903,6 +884,8 @@ export interface HostSource {
 
 export interface MergedResearchGroup extends ResearchGroup {
   hostId: string | null;
+  /** Per-thread owning hostId so cross-machine children route clicks and badges individually. */
+  hosts: Map<string, string | null>;
 }
 
 export type MergedRow =
@@ -965,8 +948,10 @@ export function buildMerged(
       all.push(thread);
     }
   }
-  const activity = buildActivity(all, search, now, selectedId, { forks, members }, (thread) => owner.get(thread) ?? 'local', researchChildren);
+  const activity = buildActivity(all, search, now, selectedId, { forks, members }, () => '', researchChildren);
   const hostOf = (thread: Thread): string | null => owner.get(thread) ?? null;
+  const hostsOfGroup = (group: ResearchGroup): Map<string, string | null> =>
+    new Map(group.threads.map((thread) => [thread.id, hostOf(thread)]));
   return {
     groups: activity.groups.map((g) => ({
       key: g.key,
@@ -974,8 +959,8 @@ export function buildMerged(
       items: g.threads.map((thread) => ({ thread, hostId: hostOf(thread) })),
       rowItems: g.rows.map((row): MergedRow => row.kind === 'thread'
         ? { kind: 'thread', thread: row.thread, hostId: hostOf(row.thread) }
-        : { kind: 'research', group: { ...row.group, hostId: hostOf(row.group.latest) }, hostId: hostOf(row.group.latest) }),
-      researchGroups: g.researchGroups.map((group) => ({ ...group, hostId: hostOf(group.latest) })),
+        : { kind: 'research', group: { ...row.group, hostId: hostOf(row.group.latest), hosts: hostsOfGroup(row.group) }, hostId: hostOf(row.group.latest) }),
+      researchGroups: g.researchGroups.map((group) => ({ ...group, hostId: hostOf(group.latest), hosts: hostsOfGroup(group) })),
     })),
     done: activity.done.map((thread) => ({ thread, hostId: owner.get(thread) ?? null })),
     count: activity.count,

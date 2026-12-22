@@ -40,3 +40,49 @@
 .sidebar-inner.compact .sidebar-focus-reset {
   min-height: 44px;
 }
+
+/* Compact Feishu research group: single-line folded summary and readable expanded child metadata. */
+.thread-groups.activity .research-group-row .research-latest {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.research-children .thread-item,
+.thread-groups.activity .research-children .thread-item {
+  min-height: 36px;
+}
+
+.research-children .thread-preview,
+.thread-groups.activity .research-children .thread-preview {
+  display: block;
+  margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.78em;
+  line-height: 1.3;
+  color: var(--faint);
+}
+
+.research-children .thread-dir {
+  display: inline-block;
+  font-size: 0.78em;
+}
+
+.research-children .thread-host {
+  display: inline-block;
+  font-size: 0.74em;
+  line-height: 16px;
+}
+
+.compact .research-children .thread-item,
+.compact .thread-groups.activity .research-children .thread-item {
+  min-height: 46px;
+}
+
+.compact .research-children .thread-preview,
+.compact .thread-groups.activity .research-children .thread-preview {
+  font-size: 0.8em;
+}
