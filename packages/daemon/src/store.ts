@@ -1040,6 +1040,7 @@ export class Store {
             AND json_extract(p.value, '$.type')='diff'`).all(threadId, r.seq) as Array<{ created: number }>;
           data.files.forEach((f, i) => { f.created = Boolean(flags[i]?.created); });
           this.db.prepare('UPDATE history_rows SET data=? WHERE thread_id=? AND seq=?').run(JSON.stringify(data), threadId, r.seq);
+          this.db.prepare('DELETE FROM history_turns WHERE thread_id=? AND turn_id=?').run(threadId, r.turn_id);
         }
         return { turnId: r.turn_id, seq: r.seq, ts: r.ts, data };
       });
@@ -2342,6 +2343,7 @@ export class Store {
         }
         this.db.prepare('DELETE FROM events WHERE thread_id = ? AND seq = ?').run(threadId, prior.seq);
         this.db.prepare('DELETE FROM history_rows WHERE thread_id = ? AND seq = ?').run(threadId, prior.seq);
+        this.db.prepare('DELETE FROM history_turns WHERE thread_id = ? AND turn_id = ?').run(threadId, turnId);
       }
     }
     return stored;
@@ -2376,6 +2378,7 @@ export class Store {
           this.db.prepare('DELETE FROM events WHERE thread_id = ? AND seq = ?').run(id, seq);
           this.db.prepare('DELETE FROM history_rows WHERE thread_id = ? AND seq = ?').run(id, seq);
         }
+        if (drop.length) this.db.prepare('DELETE FROM history_turns WHERE thread_id = ?').run(id);
         // Cap what survived, in place: the cap keeps head and tail, so nothing is re-collapsed.
         for (const { seq } of kept.values()) {
           const row = this.db.prepare('SELECT data FROM events WHERE thread_id = ? AND seq = ?').get(id, seq) as { data: string } | undefined;

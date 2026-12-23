@@ -2117,6 +2117,23 @@ export class Api {
     return this.request('GET', `/api/threads/${id}/history${params.size ? `?${params}` : ''}`, undefined, { signal });
   }
 
+  /** Batch-fetch lightweight latest-turn summaries for completed threads; older daemons return 404 and degrade silently. */
+  async prefetchHistory(threadIds: string[], signal?: AbortSignal): Promise<{ pages: Record<string, HistoryPage> }> {
+    if (this.demo || threadIds.length === 0) return { pages: {} };
+    try {
+      const result = await this.request<{ pages?: Record<string, HistoryPage> }>(
+        'POST',
+        '/api/threads/prefetch',
+        { threadIds },
+        { signal },
+      );
+      return { pages: result?.pages && typeof result.pages === 'object' ? result.pages : {} };
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return { pages: {} };
+      throw error;
+    }
+  }
+
   historySummary(id: string, turn: string, cursor?: number, version?: number): Promise<{ prompt: string; text: string; snapshotSeq: number; nextOffset: number | null }> {
     return this.request('GET', `/api/threads/${id}/history/summary?turn=${encodeURIComponent(turn)}${cursor ? `&cursor=${cursor}&version=${version}` : ''}`);
   }

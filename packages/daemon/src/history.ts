@@ -16,6 +16,8 @@ export interface HistoryPage {
   hasOlder: boolean;
   /** Only for a forward read: more turns follow, and `nextCursor` is the `after` to read them with. */
   hasNewer?: boolean;
+  /** True when a prefetched first page carries fewer visible turns than a full first page. */
+  partialFirstPage?: boolean;
   turnIds?: string[];
 }
 interface Row { thread_id: string; turn_id: string | null; seq: number; type: string; ts: string; data: string }
@@ -246,6 +248,8 @@ export function compactHistory(events: HistoryEvent[]): HistoryEvent[] {
 const PAGE_TURNS = 8;
 const FIRST_PAGE_TURNS = 2;
 const MAX_FIRST_PAGE_SCAN = 20;
+const TURN_CACHE_SCHEMA = 1;
+const MAX_TURN_CACHE_BYTES = 512 * 1024;
 
 /**
  * Usage readings keep only their latest value (the meter and the request composition show one reading),
@@ -315,6 +319,8 @@ export class HistoryStore {
   record(ev: StoredEvent): HistoryEvent {
     const { threadId, turnId, seq, data } = ev;
     if (turnId) this.db.prepare('DELETE FROM history_turns WHERE thread_id=? AND turn_id=?').run(threadId, turnId);
+    // Closing a voice range retroactively hides earlier voice.message rows, which may sit in cached turns.
+    if (ev.type === 'voice.closed') this.db.prepare('DELETE FROM history_turns WHERE thread_id=?').run(threadId);
     let view: HistoryEvent = ev;
     if (ev.type.startsWith('tool.') && turnId) {
       let detail = this.db.prepare('SELECT * FROM history_details WHERE thread_id=? AND turn_id=? AND tool_id=?')
@@ -483,17 +489,50 @@ export class HistoryStore {
     // Existing projections are optional. Missing ones must never delay the first response.
     const covered = this.db.prepare('SELECT 1 FROM history_coverage WHERE thread_id=? AND start_seq<=? AND end_seq>=?').get(thread, start, end - 1);
     if (!covered) return this.directSummary(thread, start, end);
+    const cacheVersion = end - 1;
+    if (turn) {
+      const cached = this.db.prepare('SELECT data FROM history_turns WHERE thread_id=? AND turn_id=? AND version=?')
+        .get(thread, turn, cacheVersion) as { data: string } | undefined;
+      if (cached) {
+        try {
+          const parsed = JSON.parse(cached.data) as { schema?: unknown; events?: unknown };
+          if (parsed?.schema === TURN_CACHE_SCHEMA && Array.isArray(parsed.events)) {
+            return parsed.events as HistoryEvent[];
+          }
+        } catch {
+          // Corrupt cache entry: recompute and replace below.
+        }
+      }
+    }
     const rows = compactHistory(thinUsage(this.rows(thread, start, end)));
     const done = rows.some(e => e.type === 'turn.done' || e.type === 'turn.error');
+    const pendingApprovals = new Set<unknown>();
+    const pendingInputs = new Set<unknown>();
+    const pendingAui = new Set<unknown>();
+    for (const e of rows) {
+      if (e.type === 'approval.request') pendingApprovals.add(e.data.approvalId);
+      else if (e.type === 'approval.resolved') pendingApprovals.delete(e.data.approvalId);
+      else if (e.type === 'input.request') pendingInputs.add(e.data.inputId);
+      else if (e.type === 'input.resolved') pendingInputs.delete(e.data.inputId);
+      else if (e.type === 'aui.card') {
+        const cardId = (e.data.card as { id?: unknown } | undefined)?.id ?? e.data.cardId;
+        if (cardId !== undefined) pendingAui.add(cardId);
+      } else if (e.type === 'aui.resolved') pendingAui.delete(e.data.cardId);
+    }
     if (!done) {
-      const resolved = new Set(rows.filter(e => e.type === 'approval.resolved').map(e => e.data.approvalId));
-      for (const e of rows) if (e.type === 'approval.request' && !resolved.has(e.data.approvalId)) {
+      for (const e of rows) if (e.type === 'approval.request' && pendingApprovals.has(e.data.approvalId)) {
         const raw = this.db.prepare('SELECT data FROM events WHERE thread_id=? AND seq=?').get(thread, e.seq);
         if (raw) e.data = JSON.parse(String(raw.data));
       }
     }
     const view = partitionHistory(rows).summary;
-    for (const e of view) if (e.type === 'history.work') e.data.version = end - 1;
+    for (const e of view) if (e.type === 'history.work') e.data.version = cacheVersion;
+    if (turn && done && pendingApprovals.size === 0 && pendingInputs.size === 0 && pendingAui.size === 0) {
+      const encoded = JSON.stringify({ schema: TURN_CACHE_SCHEMA, events: view });
+      if (Buffer.byteLength(encoded, 'utf8') <= MAX_TURN_CACHE_BYTES) {
+        this.db.prepare('INSERT OR REPLACE INTO history_turns VALUES (?, ?, ?, ?)').run(thread, turn, cacheVersion, encoded);
+      }
+    }
     return view;
   }
   /** Returns true when a turn is a settled, blocker-free silent supervision wake that the UI folds away. */
@@ -600,6 +639,85 @@ export class HistoryStore {
       UNION ALL SELECT seq, turn_id FROM (${closed})
       ORDER BY seq ${order} LIMIT ${limit}`).all(thread, end, after, thread, end, after) as { seq: number; turn_id: string | null }[];
   }
+  private selectFirstVisibleTurns(
+    thread: string,
+    initialStarts: { seq: number; turn_id: string | null }[],
+    end: number,
+    targetVisible: number,
+  ): { starts: { seq: number; turn_id: string | null }[]; take: number } {
+    let starts = initialStarts;
+    if (!starts.length) return { starts, take: targetVisible };
+    let visible = 0;
+    let scanned = 0;
+    let fetchedMax = false;
+    while (visible < targetVisible && scanned < starts.length && scanned < MAX_FIRST_PAGE_SCAN) {
+      const current = starts[scanned];
+      const currentEnd = scanned === 0 ? end : starts[scanned - 1].seq;
+      const silent = current.turn_id ? this.isSilentSuperviseTurn(thread, current.seq, currentEnd) : false;
+      if (!silent) visible++;
+      scanned++;
+      if (visible < targetVisible && scanned === starts.length && scanned < MAX_FIRST_PAGE_SCAN && !fetchedMax) {
+        fetchedMax = true;
+        const more = this.starts(thread, end, 0, 'DESC', MAX_FIRST_PAGE_SCAN + 1);
+        if (more.length <= starts.length) break;
+        starts = more;
+      }
+    }
+    const take = Math.max(targetVisible, scanned);
+    if (take >= starts.length && starts.length > PAGE_TURNS && !fetchedMax) {
+      starts = this.starts(thread, end, 0, 'DESC', take + 1);
+    }
+    return { starts, take };
+  }
+  private buildPageEvents(
+    thread: string,
+    selected: { seq: number; turn_id: string | null }[],
+    start: number,
+    end: number,
+    after: number,
+  ): HistoryEvent[] {
+    const events: HistoryEvent[] = [];
+    // A usage reading can precede all visible turns; paging must not erase the meter.
+    // Find the position through the compact covering index, then fetch that one row by primary key:
+    // with no older reading, selecting the payload directly makes SQLite scan the whole log table.
+    const usageSeq = this.db.prepare("SELECT seq FROM events INDEXED BY idx_events_cover WHERE thread_id=? AND type='usage.updated' AND seq<? ORDER BY seq DESC LIMIT 1").get(thread, start) as { seq: number } | undefined;
+    const usage = usageSeq
+      ? this.db.prepare('SELECT * FROM events WHERE thread_id=? AND seq=?').get(thread, usageSeq.seq) as unknown as Row | undefined
+      : undefined;
+    if (usage && !after) events.push(eventOf(usage));
+    if (!selected.length) events.push(...this.directSummary(thread, start, end));
+    else {
+      events.push(...this.directSummary(thread, start, selected[0].seq));
+      selected.forEach((s, i) => events.push(...this.turnView(thread, s.turn_id, s.seq, selected[i + 1]?.seq ?? end)));
+    }
+    return thinUsage(events);
+  }
+  /** Lightweight first-screen summary carrying only the newest visible turn (skipping silent supervise wakes). */
+  latestSummaryPage(thread: string): HistoryPage {
+    const snapshotSeq = this.latest(thread);
+    const end = snapshotSeq + 1;
+    let starts = this.starts(thread, end, 0, 'DESC', MAX_FIRST_PAGE_SCAN + 1);
+    let take = 1;
+    if (starts[0]?.turn_id) {
+      const picked = this.selectFirstVisibleTurns(thread, starts, end, 1);
+      starts = picked.starts;
+      take = picked.take;
+    }
+    const selected = starts.slice(0, take).reverse();
+    const hasOlder = starts.length > take;
+    const start = hasOlder ? selected[0].seq : 1;
+    const events = this.buildPageEvents(thread, selected, start, end, 0);
+    const turnIds = (this.db.prepare("SELECT turn_id FROM events INDEXED BY idx_events_turn_starts WHERE thread_id=? AND type='turn.started' AND seq<=? ORDER BY seq")
+      .all(thread, snapshotSeq) as { turn_id: string }[]).map(row => row.turn_id);
+    return {
+      events,
+      snapshotSeq,
+      nextCursor: hasOlder ? start : null,
+      hasOlder,
+      ...(hasOlder ? { partialFirstPage: true } : {}),
+      turnIds,
+    };
+  }
   /**
    * The newest turns before `before` (the first page of a thread opening is just the last two, as the
    * conversation's older turns load when scrolled to; later ones are eight each), or with `forward` the eight right after `after`.
@@ -618,50 +736,20 @@ export class HistoryStore {
     const isFirstTaskPage = before === undefined && !after && !forward && Boolean(starts[0]?.turn_id);
     let take = isFirstTaskPage ? FIRST_PAGE_TURNS : PAGE_TURNS;
     if (isFirstTaskPage && starts.length > 0) {
-      let visible = 0;
-      let scanned = 0;
-      let fetchedMax = false;
-      while (visible < FIRST_PAGE_TURNS && scanned < starts.length && scanned < MAX_FIRST_PAGE_SCAN) {
-        const current = starts[scanned];
-        const currentEnd = scanned === 0 ? end : starts[scanned - 1].seq;
-        const silent = current.turn_id ? this.isSilentSuperviseTurn(thread, current.seq, currentEnd) : false;
-        if (!silent) visible++;
-        scanned++;
-        if (visible < FIRST_PAGE_TURNS && scanned === starts.length && scanned < MAX_FIRST_PAGE_SCAN && !fetchedMax) {
-          fetchedMax = true;
-          const more = this.starts(thread, end, after, 'DESC', MAX_FIRST_PAGE_SCAN + 1);
-          if (more.length <= starts.length) break;
-          starts = more;
-        }
-      }
-      take = Math.max(FIRST_PAGE_TURNS, scanned);
-      if (take >= starts.length && starts.length > PAGE_TURNS && !fetchedMax) {
-        starts = this.starts(thread, end, after, 'DESC', take + 1);
-      }
+      const picked = this.selectFirstVisibleTurns(thread, starts, end, FIRST_PAGE_TURNS);
+      starts = picked.starts;
+      take = picked.take;
     }
     const selected = starts.slice(0, take).reverse();
     const hasOlder = starts.length > take;
     const start = hasOlder ? selected[0].seq : after + 1;
-    const events: HistoryEvent[] = [];
-    // A usage reading can precede all eight visible turns; paging must not erase the meter.
-    // Find the position through the compact covering index, then fetch that one row by primary key:
-    // with no older reading, selecting the payload directly makes SQLite scan the whole log table.
-    const usageSeq = this.db.prepare("SELECT seq FROM events INDEXED BY idx_events_cover WHERE thread_id=? AND type='usage.updated' AND seq<? ORDER BY seq DESC LIMIT 1").get(thread, start) as { seq: number } | undefined;
-    const usage = usageSeq
-      ? this.db.prepare('SELECT * FROM events WHERE thread_id=? AND seq=?').get(thread, usageSeq.seq) as unknown as Row | undefined
-      : undefined;
-    if (usage && !after) events.push(eventOf(usage));
-    if (!selected.length) events.push(...this.directSummary(thread, start, end));
-    else {
-      events.push(...this.directSummary(thread, start, selected[0].seq));
-      selected.forEach((s, i) => events.push(...this.turnView(thread, s.turn_id, s.seq, selected[i + 1]?.seq ?? end)));
-    }
+    const events = this.buildPageEvents(thread, selected, start, end, after);
     // Read only the indexed turn boundaries, never the message/tool payloads. Paging keeps
     // the initial index; live turn.started events extend it in the client.
     const turnIds = before === undefined ? (this.db.prepare("SELECT turn_id FROM events INDEXED BY idx_events_turn_starts WHERE thread_id=? AND type='turn.started' AND seq<=? ORDER BY seq")
       .all(thread, snapshotSeq) as { turn_id: string }[]).map(row => row.turn_id) : undefined;
-    if (forward) return { events: thinUsage(events), snapshotSeq, nextCursor: hasNewer ? end - 1 : null, hasOlder: false, hasNewer, turnIds };
-    return { events: thinUsage(events), snapshotSeq, nextCursor: hasOlder ? start : null, hasOlder, turnIds };
+    if (forward) return { events, snapshotSeq, nextCursor: hasNewer ? end - 1 : null, hasOlder: false, hasNewer, turnIds };
+    return { events, snapshotSeq, nextCursor: hasOlder ? start : null, hasOlder, turnIds };
   }
   voiceStats(thread: string, start: number) {
     const row = this.db.prepare(`WITH latest AS (

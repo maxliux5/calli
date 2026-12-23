@@ -1493,6 +1493,29 @@ export function createHttpServer(deps: HttpDeps): Server {
       throw new HttpError(404, 'not found');
     }
 
+    // POST /api/threads/prefetch: lightweight latest visible turn summaries for completed threads.
+    if (method === 'POST' && path === '/api/threads/prefetch') {
+      const body = await readJson(req, 16 * 1024);
+      const rawIds = body?.threadIds;
+      if (!Array.isArray(rawIds) || !rawIds.every((id) => typeof id === 'string' && id.trim().length > 0)) {
+        throw new HttpError(400, 'threadIds must be an array of non-empty strings');
+      }
+      const uniqueIds = [...new Set(rawIds.map((id) => id.trim()))];
+      if (uniqueIds.length > 20) {
+        throw new HttpError(400, 'too many threadIds (max 20)');
+      }
+      const pages: Record<string, ReturnType<ReturnType<typeof manager.history>['latestSummaryPage']>> = {};
+      for (const id of uniqueIds) {
+        try {
+          pages[id] = manager.history(id).latestSummaryPage(id);
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 404) continue;
+          throw err;
+        }
+      }
+      return sendJson(res, 200, { pages });
+    }
+
     // /api/threads/:id ...
     if (parts[0] === 'api' && parts[1] === 'threads' && parts[2]) {
       const threadId = parts[2];

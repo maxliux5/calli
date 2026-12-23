@@ -13,6 +13,7 @@ import { PendingDecisionBar } from './components/PendingDecisionBar';
 import { useWorkSources, WorkSummary } from './extensions/work';
 import { HostIcon } from './extensions/ui';
 import { historyPage, mergeHistory, mergeHistoryPage, peekCachedPage, prependHistory, refreshHistoryPage, watchHistory } from './history';
+import { useCompletedThreadPrefetch } from './history-prefetch';
 import { isOptimisticThreadId, mergeOptimisticEvents, mergeServerThreads, OptimisticSendCancelledError, runOptimisticMainSend, useOptimisticTurns, type PendingThreadCreation } from './optimistic';
 import { cachedRouterThreadId, rememberRouterThreadId } from './history-cache';
 import { useReadingPosition } from './use-reading-position';
@@ -886,6 +887,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     state: connectionShown === 'offline' ? 'offline' : connectionShown === 'live' ? 'live' : threadsKnown ? 'cached' : 'loading',
     at: observedAt ?? (keepThreads ? cachedThreads(hostId)?.at ?? null : null),
   }, ...(merging ? elsewhere : [])], [hostId, host?.label, threads, sidebarAgents, connectionShown, threadsKnown, observedAt, keepThreads, merging, elsewhere]);
+  const onPrefetchThread = useCompletedThreadPrefetch({ api, threads, selectedId, enabled: !demo && threadsKnown && !(host && !hostUp), token, hostId, merging, elsewhere });
   const extInputs = useMemo(
     () => (onExt ? { workSources, threads: machineSummaries(machineSources, selectedId, merging),
       machines: machineSources.map((source): MachineState => ({ id: source.hostId, label: source.label, state: source.state, observedAt: source.at })),
@@ -1310,6 +1312,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         setHistoryRevision(page.snapshotSeq);
         historyCursor.current = page.nextCursor; setHasOlder(page.hasOlder);
       },
+      upgradePage: page => { readingPosition.preparePrepend((page.events.find(e => e.type === 'turn.started') ?? page.events[0])?.seq); setEvents(prev => prependHistory(page.events, prev)); setHistoryTurnIds(page.turnIds ?? []); setHistoryRevision(page.snapshotSeq); historyCursor.current = page.nextCursor; setHasOlder(page.hasOlder); },
       events: batch => {
         // An edit replaced the conversation behind this page: read the current one from the start.
         if (batch.some((ev) => ev.type === 'thread.historyChanged')) {
@@ -1596,14 +1599,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (!api || !selectedId || !selected?.agentSessionId || running || pageHidden) return;
     let stopped = false;
     const check = () => api.syncThread(selectedId).catch(() => undefined);
-    void check();
-    const timer = setInterval(() => {
-      if (!stopped && !document.hidden) void check();
-    }, 30_000);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
+    const first = setTimeout(() => { if (!stopped) void check(); }, 1_200);
+    const timer = setInterval(() => { if (!stopped && !document.hidden) void check(); }, 30_000);
+    return () => { stopped = true; clearTimeout(first); clearInterval(timer); };
     // `selected` is read for agentSessionId only; the poll itself only needs the id.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, selectedId, selected?.agentSessionId, running, pageHidden]);
@@ -2908,6 +2906,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           schedulesActive={onSchedules}
           extensionNav={extensionNav}
           draftKeys={draftKeys}
+          onPrefetch={onPrefetchThread}
           notice={demo && compact ? showcase ? showcase.notice(selectedId, extWant) : <DemoBar compact onConnect={askToConnect} /> : undefined}
         />
       </aside>

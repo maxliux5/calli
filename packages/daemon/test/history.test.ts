@@ -682,3 +682,189 @@ test('first page preserves hasOlder when exactly PAGE_TURNS+1 scanned turns reac
     assert.equal(older.hasOlder, false);
   } finally { f.close(); }
 });
+
+test('history_turns caches settled turns, skips pending interactions and oversized payloads, and invalidates on writes and edits', async () => {
+  const f = fixture();
+  const db = (f.store as any).db;
+  try {
+    // Settled turn with work block is cached with schema: 1 and served directly from history_turns.
+    f.add('t1', 'turn.started', { text: 'hello' });
+    f.add('t1', 'reasoning.delta', { text: 'think deep' });
+    f.add('t1', 'tool.start', { id: 'tool1', title: 'ls', kind: 'execute', input: { cmd: 'ls' } });
+    f.add('t1', 'tool.end', { id: 'tool1', status: 'completed', output: 'secret out' });
+    f.add('t1', 'message.delta', { text: 'done 1' });
+    f.add('t1', 'turn.done', {});
+
+    const first = await f.store.history.page('thread');
+    const row = db.prepare('SELECT version, data FROM history_turns WHERE thread_id=? AND turn_id=?').get('thread', 't1') as { version: number; data: string } | undefined;
+    assert.ok(row, 'settled covered turn should be persisted in history_turns');
+    const envelope = JSON.parse(row.data);
+    assert.equal(envelope.schema, 1);
+    assert.ok(Array.isArray(envelope.events));
+
+    // Prove second read hits history_turns rather than rescanning history_rows.
+    const origRows = (f.store.history as any).rows;
+    let rowScans = 0;
+    (f.store.history as any).rows = (...args: unknown[]) => {
+      rowScans++;
+      return origRows.apply(f.store.history, args);
+    };
+    const second = await f.store.history.page('thread');
+    (f.store.history as any).rows = origRows;
+    assert.equal(rowScans, 0);
+    assert.deepEqual(second, first);
+
+    // A stale schema envelope is ignored and refreshed on read.
+    db.prepare('UPDATE history_turns SET data=? WHERE thread_id=? AND turn_id=?').run(JSON.stringify({ schema: 99, events: [] }), 'thread', 't1');
+    const refreshed = await f.store.history.page('thread');
+    assert.deepEqual(refreshed, first);
+    assert.equal(JSON.parse((db.prepare('SELECT data FROM history_turns WHERE thread_id=? AND turn_id=?').get('thread', 't1') as any).data).schema, 1);
+
+    // Unresolved approval.request / input.request / aui.card must NOT be cached.
+    f.make('pending');
+    for (const [turn, type, data] of [
+      ['ap', 'turn.started', { text: 'q' }],
+      ['ap', 'approval.request', { approvalId: 'a1', title: 'approve', options: [] }],
+      ['ap', 'turn.done', {}],
+      ['in', 'turn.started', { text: 'q' }],
+      ['in', 'input.request', { inputId: 'i1', title: 'ask', questions: [] }],
+      ['in', 'turn.done', {}],
+      ['ui', 'turn.started', { text: 'q' }],
+      ['ui', 'aui.card', { card: { id: 'c1', blocks: [] } }],
+      ['ui', 'turn.done', {}],
+    ] as Array<[string, EventType, Record<string, unknown>]>) {
+      f.store.appendEvent('pending', turn, type, data);
+    }
+    await f.store.history.page('pending');
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM history_turns WHERE thread_id=?').get('pending') as any).n, 0);
+
+    // Oversized summary (> 512 KB) is not cached.
+    f.make('huge');
+    f.store.appendEvent('huge', 'turn.started', 'turn.started', { text: 'q' });
+    f.store.appendEvent('huge', 'turn.started', 'message.delta', { text: 'x'.repeat(520 * 1024) });
+    f.store.appendEvent('huge', 'turn.started', 'turn.done', {});
+    await f.store.history.page('huge');
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM history_turns WHERE thread_id=?').get('huge') as any).n, 0);
+
+    // New event in the same turn invalidates its cache row.
+    f.add('t1', 'usage.updated', { used: 10, size: 100 });
+    assert.equal(db.prepare('SELECT 1 FROM history_turns WHERE thread_id=? AND turn_id=?').get('thread', 't1'), undefined);
+    await f.store.history.page('thread');
+    assert.ok(db.prepare('SELECT 1 FROM history_turns WHERE thread_id=? AND turn_id=?').get('thread', 't1'));
+
+    // voice.closed invalidates thread cache rows.
+    f.add(null, 'voice.closed', { sessionId: 'v1', startSeq: 1, endSeq: 2 });
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM history_turns WHERE thread_id=?').get('thread') as any).n, 0);
+
+    // Repopulate and verify message-edits archive() clears history_turns.
+    await f.store.history.page('thread');
+    assert.ok(db.prepare('SELECT 1 FROM history_turns WHERE thread_id=? AND turn_id=?').get('thread', 't1'));
+    f.store.messageEdits.archive('thread', 'edit-req-1', 1);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM history_turns WHERE thread_id=?').get('thread') as any).n, 0);
+  } finally { f.close(); }
+});
+
+test('latestSummaryPage returns only newest visible turn, skips silent supervise wakes, and preserves usage.updated', async () => {
+  const f = fixture();
+  try {
+    f.add('t0', 'turn.started', { text: 'older question' });
+    f.add('t0', 'usage.updated', { used: 42, size: 200 });
+    f.add('t0', 'message.delta', { text: 'older final' });
+    f.add('t0', 'turn.done', {});
+
+    const single = f.store.history.latestSummaryPage('thread');
+    assert.equal(single.hasOlder, false);
+    assert.equal(single.partialFirstPage, undefined);
+    assert.equal(single.nextCursor, null);
+
+    f.add('t1', 'turn.started', { text: 'latest question' });
+    f.add('t1', 'reasoning.delta', { text: 'HIDDEN_THOUGHT' });
+    f.add('t1', 'tool.start', { id: 'tool', title: 'read', kind: 'read', input: { path: 'secret' } });
+    f.add('t1', 'tool.end', { id: 'tool', status: 'completed', output: 'HIDDEN_OUTPUT' });
+    f.add('t1', 'message.delta', { text: 'latest final answer' });
+    f.add('t1', 'turn.done', {});
+
+    // Trailing silent supervise wakes must be skipped so we still return t1.
+    for (let i = 0; i < 3; i++) {
+      const turn = `s${i}`;
+      f.add(turn, 'turn.started', { text: `patrol ${i}`, channel: { kind: 'supervise', count: i + 1, mode: 'watch' } });
+      f.add(turn, 'supervision.action', { action: 'finish', visibility: 'silent', summary: 'ok', at: '2026-12-23T00:00:00.000Z' });
+      f.add(turn, 'turn.done', {});
+    }
+
+    const summary = f.store.history.latestSummaryPage('thread');
+    assert.equal(summary.hasOlder, true);
+    assert.equal(summary.partialFirstPage, true);
+    assert.notEqual(summary.nextCursor, null);
+    assert.deepEqual(summary.events.filter(e => e.type === 'turn.started').map(e => e.turnId), ['t1', 's0', 's1', 's2']);
+    assert.ok(summary.events.some(e => e.type === 'usage.updated' && e.data.used === 42));
+    assert.ok(summary.events.some(e => e.type === 'history.work' && e.turnId === 't1'));
+    assert.ok(summary.events.some(e => e.type === 'message.delta' && e.data.text === 'latest final answer'));
+    const raw = JSON.stringify(summary);
+    assert.ok(!raw.includes('HIDDEN_THOUGHT'));
+    assert.ok(!raw.includes('HIDDEN_OUTPUT'));
+    assert.ok(!raw.includes('older question'));
+  } finally { f.close(); }
+});
+
+test('POST /api/threads/prefetch validates input, dedupes, skips 404s, and works through host proxy', async () => {
+  const { createHttpServer } = await import('../src/http.js');
+  const { ThreadManager } = await import('../src/threads.js');
+  const { Workdirs } = await import('../src/workdirs.js');
+  const { AttachmentStore } = await import('../src/attachments.js');
+  const f = fixture();
+  const dir = mkdtempSync(join(tmpdir(), 'calli-prefetch-api-'));
+  const manager = new ThreadManager(f.store, new Map(), new Workdirs([dir], join(dir, 'workdirs.json'), join(dir, 'scratch')), new AttachmentStore(dir));
+  const proxied: string[] = [];
+  const fakeHosts = {
+    list: () => [],
+    proxy: async (hostId: string, apiPath: string, _req: any, res: any) => {
+      proxied.push(`${hostId}:${apiPath}`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ pages: { remote1: { events: [], snapshotSeq: 1, nextCursor: null, hasOlder: false } } }));
+    },
+  } as any;
+  const server = createHttpServer({ manager, hosts: fakeHosts, token: 'prefetch-token', webDir: null, version: 'test' });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
+  const post = (path: string, body: unknown, auth = true) => fetch(base + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: 'Bearer prefetch-token' } : {}) },
+    body: JSON.stringify(body),
+  });
+  try {
+    f.make('t-a');
+    f.store.appendEvent('t-a', 'a1', 'turn.started', { text: 'old q' });
+    f.store.appendEvent('t-a', 'a1', 'message.delta', { text: 'old a' });
+    f.store.appendEvent('t-a', 'a1', 'turn.done', {});
+    f.store.appendEvent('t-a', 'a2', 'turn.started', { text: 'new q' });
+    f.store.appendEvent('t-a', 'a2', 'reasoning.delta', { text: 'PRIVATE_THOUGHT' });
+    f.store.appendEvent('t-a', 'a2', 'message.delta', { text: 'new a' });
+    f.store.appendEvent('t-a', 'a2', 'turn.done', {});
+
+    assert.equal((await post('/api/threads/prefetch', { threadIds: ['t-a'] }, false)).status, 401);
+    assert.equal((await post('/api/threads/prefetch', { threadIds: 'bad' })).status, 400);
+    assert.equal((await post('/api/threads/prefetch', { threadIds: Array.from({ length: 21 }, (_, i) => `id-${i}`) })).status, 400);
+
+    const empty = await (await post('/api/threads/prefetch', { threadIds: [] })).json() as any;
+    assert.deepEqual(empty, { pages: {} });
+
+    const res = await post('/api/threads/prefetch', { threadIds: ['t-a', 't-a', 'missing-id'] });
+    assert.equal(res.status, 200);
+    const data = await res.json() as any;
+    assert.deepEqual(Object.keys(data.pages), ['t-a']);
+    assert.equal(data.pages['t-a'].partialFirstPage, true);
+    assert.ok(JSON.stringify(data.pages['t-a']).includes('new a'));
+    assert.ok(!JSON.stringify(data.pages['t-a']).includes('PRIVATE_THOUGHT'));
+    assert.ok(!JSON.stringify(data.pages['t-a']).includes('old q'));
+
+    // Cross-machine proxy forwards /api/hosts/:id/proxy/threads/prefetch -> /api/threads/prefetch.
+    const proxyRes = await post('/api/hosts/devbox/proxy/threads/prefetch', { threadIds: ['remote1'] });
+    assert.equal(proxyRes.status, 200);
+    assert.deepEqual(proxied, ['devbox:/api/threads/prefetch']);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    f.close(); rmSync(dir, { recursive: true, force: true });
+  }
+});

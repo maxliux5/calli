@@ -119,6 +119,8 @@ interface Props {
   onImportExternal?: (session: ExternalSession) => Promise<void> | void;
   /** Composer draft keys that currently hold unsent content, for the quiet grey draft dot. */
   draftKeys?: ReadonlySet<string>;
+  /** Low-priority prefetch hook fired on hover/press of completed thread rows. */
+  onPrefetch?: (thread: Thread, hostId: string | null | undefined, mode: 'hover' | 'down' | 'leave') => void;
   /** A line over the list, such as the demo's way to connect. */
   notice?: ReactNode;
 }
@@ -198,6 +200,7 @@ export function Sidebar({
   onSearchExternal,
   onImportExternal,
   draftKeys,
+  onPrefetch,
 }: Props) {
   const [search, setSearch] = useState('');
   // What was said, looked up a moment after the typing stops. `for` is the search the hits answer.
@@ -609,6 +612,9 @@ export function Sidebar({
         className="thread-item"
         style={activeSwipe ? { transform: `translateX(${activeSwipe.dx}px)` } : undefined}
         onClick={() => (open ? open(thread.id) : onSelect(thread.id))}
+        onPointerEnter={() => onPrefetch?.(thread, on ? (on.hostId ?? null) : hostId, 'hover')}
+        onPointerLeave={() => onPrefetch?.(thread, on ? (on.hostId ?? null) : hostId, 'leave')}
+        onPointerDown={() => onPrefetch?.(thread, on ? (on.hostId ?? null) : hostId, 'down')}
         title={[on?.label && open ? t('sidebar.merged.openOn', on.label) : null, hint].filter(Boolean).join(' · ') || undefined}
       >
         <span className="thread-text">
@@ -954,6 +960,9 @@ export function Sidebar({
             aria-current={f.id === selectedId ? 'true' : undefined}
             title={[kindLabel, agent?.label ?? f.agent, f.forkTag, f.title].filter(Boolean).join(' · ')}
             onClick={() => pickChild(f.id)}
+            onPointerEnter={() => onPrefetch?.(f, draftHost, 'hover')}
+            onPointerLeave={() => onPrefetch?.(f, draftHost, 'leave')}
+            onPointerDown={() => onPrefetch?.(f, draftHost, 'down')}
             onContextMenu={on?.open ? undefined : (e) => { e.preventDefault(); onThreadMenu(f, e.clientX, e.clientY); }}
             {...(on?.open ? {} : longPress(f))}
           >
@@ -985,6 +994,9 @@ export function Sidebar({
           aria-current={m.id === selectedId ? 'true' : undefined}
           title={m.title}
           onClick={() => pickChild(m.id)}
+          onPointerEnter={() => onPrefetch?.(m, draftHost, 'hover')}
+          onPointerLeave={() => onPrefetch?.(m, draftHost, 'leave')}
+          onPointerDown={() => onPrefetch?.(m, draftHost, 'down')}
           onContextMenu={on?.open ? undefined : (e) => { e.preventDefault(); onThreadMenu(m, e.clientX, e.clientY); }}
           {...(on?.open ? {} : longPress(m))}
         >

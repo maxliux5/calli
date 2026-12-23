@@ -5,8 +5,8 @@ import type { StoredEvent } from './timeline';
  * Cold-start conversation cache persisted in localStorage:
  * - The assistant's current router thread id per machine (so opening Assistant never waits on
  *   `/api/personal/router` or flashes the empty welcome screen).
- * - The assistant's pinned first page (last 2 turns) plus an LRU of the 8 most recently opened
- *   normal threads, so F5 reloads render immediately while live history revalidates in parallel.
+ * - The assistant's pinned first page (last 2 turns) plus an LRU of the 24 most recently opened
+ *   or prefetched normal threads, so F5 reloads render immediately while live history revalidates in parallel.
  */
 
 const ROUTER_KEY = 'calli.router.v1';
@@ -14,11 +14,11 @@ const HISTORY_KEY = 'calli.history.v1';
 const TOKEN_KEY = 'calli.token';
 
 const MAX_HOSTS = 8;
-const MAX_NORMAL_ENTRIES = 8;
+const MAX_NORMAL_ENTRIES = 24;
 const MAX_PINNED_ENTRIES = 4;
 const MAX_PINNED_BYTES = 256 * 1024;
 const MAX_NORMAL_BYTES = 160 * 1024;
-const MAX_TOTAL_BYTES = 1500 * 1024;
+const MAX_TOTAL_BYTES = 2400 * 1024;
 
 interface StoredRouter {
   at: number;
@@ -92,6 +92,7 @@ function isValidPage(value: unknown): value is HistoryPage {
     typeof page.snapshotSeq !== 'number' ||
     !Number.isFinite(page.snapshotSeq) ||
     typeof page.hasOlder !== 'boolean' ||
+    (page.partialFirstPage !== undefined && typeof page.partialFirstPage !== 'boolean') ||
     !(page.nextCursor === null || (typeof page.nextCursor === 'number' && Number.isFinite(page.nextCursor))) ||
     !Array.isArray(page.events) ||
     page.events.length === 0

@@ -67,21 +67,42 @@ test('persists assistant router thread id per host and clears on null or sign-ou
   assert.equal(cachedRouterThreadId('devbox'), null);
 });
 
-test('pins assistant page while capping normal conversations to 8 recent entries', () => {
+test('pins assistant page while capping normal conversations to 24 recent entries', () => {
   rememberRouterThreadId(null, 'assistant-1');
   rememberHistoryPage(null, 'assistant-1', makePage('assistant-1', 1, 'hello assistant'), { pinned: true });
 
-  for (let i = 1; i <= 10; i++) {
+  for (let i = 1; i <= 26; i++) {
     rememberHistoryPage(null, `thread-${i}`, makePage(`thread-${i}`, i, `normal ${i}`));
   }
 
-  // Assistant pinned slot survives even after 10 normal conversations are cached.
+  // Assistant pinned slot survives even after 26 normal conversations are cached.
   assert.equal(cachedHistoryPage(null, 'assistant-1')?.snapshotSeq, 1);
-  // The 8 newest normal conversations remain; the oldest 2 are evicted.
-  assert.equal(cachedHistoryPage(null, 'thread-10')?.snapshotSeq, 10);
+  // The 24 newest normal conversations remain; the oldest 2 are evicted.
+  assert.equal(cachedHistoryPage(null, 'thread-26')?.snapshotSeq, 26);
   assert.equal(cachedHistoryPage(null, 'thread-3')?.snapshotSeq, 3);
   assert.equal(cachedHistoryPage(null, 'thread-1'), null);
   assert.equal(cachedHistoryPage(null, 'thread-2'), null);
+});
+
+test('persists partialFirstPage boolean flag and rejects non-boolean values', () => {
+  const id = 'th-partial';
+  rememberHistoryPage(null, id, { ...makePage(id, 5, 'latest'), hasOlder: true, partialFirstPage: true });
+  const hit = cachedHistoryPage(null, id);
+  assert.equal(hit?.partialFirstPage, true);
+  assert.equal(hit?.hasOlder, true);
+
+  clearHistoryCache();
+  localStorage.setItem('calli.history.v1', JSON.stringify([{
+    key: `\u0000th-bad\u00000`,
+    host: '',
+    threadId: 'th-bad',
+    chain: false,
+    pinned: false,
+    at: Date.now(),
+    bytes: 100,
+    page: { ...makePage('th-bad', 1, 'bad'), partialFirstPage: 'yes' },
+  }]));
+  assert.equal(cachedHistoryPage(null, 'th-bad'), null);
 });
 
 test('never persists empty pages, credentials, or bulky inline image data', () => {

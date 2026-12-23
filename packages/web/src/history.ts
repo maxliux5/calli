@@ -2,7 +2,7 @@ import { Api, ApiError, AuthError } from './api';
 import { cachedHistoryPage, forgetStoredHistoryPage, rememberHistoryPage } from './history-cache';
 import type { DetailRef, StoredEvent, Item } from './timeline';
 
-export interface HistoryPage { turnIds?: string[]; events: StoredEvent[]; snapshotSeq: number; nextCursor: number | null; hasOlder: boolean; hasNewer?: boolean }
+export interface HistoryPage { turnIds?: string[]; events: StoredEvent[]; snapshotSeq: number; nextCursor: number | null; hasOlder: boolean; hasNewer?: boolean; partialFirstPage?: boolean }
 export interface CachedPageHit { page: HistoryPage; source: 'memory' | 'storage' }
 export interface HistoryDetail { version: number; text?: string; input?: unknown; output?: string; content?: unknown; nextCursor: number | null; toolId?: string | null; outputTruncated?: boolean; outputOmitted?: number; fullAvailable?: boolean }
 export type WorkFiles = NonNullable<Extract<Item, { kind: 'work' }>['files']>;
@@ -97,6 +97,18 @@ function rememberPage(api: Api, id: string, page: HistoryPage, before?: number, 
   trimPageCache(cache);
 }
 
+/** Store a prefetched lightweight page without ever downgrading a newer or complete first page. */
+export function rememberPrefetchedPage(api: Api, id: string, page: HistoryPage): boolean {
+  if (!page.events.length) return false;
+  const existing = peekCachedPage(api, id)?.page;
+  if (existing) {
+    if (!existing.partialFirstPage && existing.snapshotSeq >= page.snapshotSeq) return false;
+    if (existing.snapshotSeq > page.snapshotSeq) return false;
+  }
+  rememberPage(api, id, page);
+  return true;
+}
+
 function forgetThreadPages(api: Api, id: string) {
   if (!api.demo) forgetStoredHistoryPage(api.host, id);
   const cache = pageCaches.get(api);
@@ -187,7 +199,7 @@ export function prependHistory(older: StoredEvent[], loaded: StoredEvent[]): Sto
 
 export async function historyPage(api: Api, id: string, before?: number, after?: number, pinned = false): Promise<HistoryPage> {
   const cached = readCachedPage(api, id, before, after);
-  if (cached) return cached;
+  if (cached && !cached.partialFirstPage) return cached;
   if (api.demo) {
     const events = before ? await api.eventsBefore(id, before) : await api.eventsTail(id);
     const nextCursor = (events[0]?.seq ?? 0) > 1 ? events[0].seq : null;
@@ -227,6 +239,7 @@ export function mergeHistoryPage(previous: StoredEvent[], page: HistoryPage): St
 /** All conversation surfaces share snapshot/stream ordering and batched delivery. */
 export async function watchHistory(api: Api, id: string, signal: AbortSignal, callbacks: {
   page: (page: HistoryPage) => void;
+  upgradePage?: (page: HistoryPage, previous: HistoryPage) => void;
   events: (events: StoredEvent[]) => void;
   error: (error: unknown) => void;
   connection?: (connected: boolean) => void;
@@ -236,6 +249,7 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
   let after = 0;
   let loaded = false;
   let shownStored = false;
+  let shownPartial: HistoryPage | null = null;
   let buffer: StoredEvent[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   const flush = () => {
@@ -250,16 +264,29 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
     while (!signal.aborted) {
       try {
         if (!loaded) {
-          if (!shownStored && !readCachedPage(api, id, undefined, callbacks.minimumSeq) && !api.demo && callbacks.minimumSeq === undefined) {
-            const stored = cachedHistoryPage(api.host, id);
-            if (stored && !signal.aborted) {
+          const hit = peekCachedPage(api, id, undefined, callbacks.minimumSeq);
+          if (hit?.page.partialFirstPage) {
+            shownPartial = hit.page;
+            if (!shownStored && !signal.aborted) {
               shownStored = true;
-              callbacks.page(stored);
+              callbacks.page(hit.page);
+            }
+          } else if (hit?.source === 'storage' && !shownStored && callbacks.minimumSeq === undefined && !api.demo) {
+            if (!signal.aborted) {
+              shownStored = true;
+              callbacks.page(hit.page);
             }
           }
           const page = await historyPage(api, id, undefined, callbacks.minimumSeq, callbacks.pinned);
           if (signal.aborted) return;
-          after = page.snapshotSeq; callbacks.page(page); loaded = true;
+          after = page.snapshotSeq;
+          if (shownPartial && page.snapshotSeq === shownPartial.snapshotSeq && callbacks.upgradePage) {
+            callbacks.upgradePage(page, shownPartial);
+          } else {
+            callbacks.page(page);
+          }
+          shownPartial = null;
+          loaded = true;
         }
         callbacks.connection?.(true);
         await api.stream(`/api/threads/${id}/stream?view=history&after=${after}`, (ev: StoredEvent) => {
